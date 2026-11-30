@@ -6,7 +6,7 @@ const PROXY = process.argv[2] || require("path").join(__dirname, "rpc-consistenc
 const SENDER = "0x" + "aa".repeat(20);
 const FAIL_SENDER = "0x" + "bb".repeat(20);                    // the fake never returns a nonce for this one
 const BASE = 20000 + Math.floor(Math.random() * 20000);        // fake = BASE, proxy = BASE + 1, proxy2 = BASE + 2
-let head = 100; const ticker = setInterval(() => head++, 1000);   // a chain at 1 block / second
+let head = 100, ticking = false; const ticker = setInterval(() => { if (ticking) head++; }, 1000);   // 1 block / second once the test lets the chain run
 const CHANGE_AT = 103;                                         // contract state changes in block 103
 let lastLogsFilter = null;                                     // what the fake last received for eth_getLogs
 const fake = http.createServer((q, r) => { let b = ""; q.on("data", c => b += c); q.on("end", () => {
@@ -31,7 +31,7 @@ const fake = http.createServer((q, r) => { let b = ""; q.on("data", c => b += c)
 const rpc = (url, method, params = []) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(r => r.json());
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const procs = [];
-const start = (port, env = {}) => { const p = spawn("node", [PROXY, "http://127.0.0.1:" + BASE, String(port)], { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, ...env } }); procs.push(p); return p; };
+const start = (port, env = {}) => { const p = spawn("node", [PROXY, "http://127.0.0.1:" + BASE, String(port)], { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, PROXY_UPSTREAMS: "", ...env } }); procs.push(p); return p; };
 const ready = async (port) => { for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${port}/stats`); return; } catch (_) { await sleep(100); } } throw new Error("proxy on port " + port + " did not come up"); };
 const stopAll = () => { for (const p of procs) { try { p.kill(); } catch (_) { /* already gone */ } } clearInterval(ticker); fake.close(); };
 
@@ -42,11 +42,13 @@ const stopAll = () => { for (const p of procs) { try { p.kill(); } catch (_) { /
     await new Promise((res, rej) => { fake.once("error", rej); fake.listen(BASE, "127.0.0.1", res); });
     start(BASE + 1); await ready(BASE + 1); const P = "http://127.0.0.1:" + (BASE + 1);
 
-    // 1) frozen-floor bug: ask for the block number ONCE, then only poll `latest`
+    // 1) frozen-floor bug: ask for the block number ONCE (the chain is held below CHANGE_AT), then only poll `latest` while it advances
     const bn = parseInt((await rpc(P, "eth_blockNumber")).result, 16);
+    const callLatest = async () => (await rpc(P, "eth_call", [{ to: "0x" + "11".repeat(20), data: "0x" }, "latest"])).result;
+    const before1 = await callLatest(); ticking = true;
     const t0 = Date.now(); let value = null, polls = 0;
-    while (Date.now() - t0 < 12000) { value = (await rpc(P, "eth_call", [{ to: "0x" + "11".repeat(20), data: "0x" }, "latest"])).result; polls++; if (value === "0x02") break; await sleep(500); }
-    check("polling `latest` sees the state change (floor follows the chain)", value === "0x02", `first block number seen=${bn}, change at ${CHANGE_AT}, final value=${value} after ${polls} polls, ${(Date.now() - t0)} ms`);
+    while (Date.now() - t0 < 12000) { value = await callLatest(); polls++; if (value === "0x02") break; await sleep(500); }
+    check("polling `latest` sees the state change (floor follows the chain)", before1 === "0x01" && value === "0x02", `first block number seen=${bn}, change at ${CHANGE_AT}, value before=${before1}, final value=${value} after ${polls} polls, ${(Date.now() - t0)} ms`);
 
     // 2) pending nonce after we sent a transaction through the proxy, upstream stays stale at 5
     const before = parseInt((await rpc(P, "eth_getTransactionCount", [SENDER, "pending"])).result, 16);

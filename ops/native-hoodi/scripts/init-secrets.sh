@@ -8,7 +8,9 @@ OUT="${ROOT}/env/secrets.env"
 [[ -n "${DEPLOYER_PRIVATE_KEY:-}" ]] || { echo "error: set DEPLOYER_PRIVATE_KEY in the environment first" >&2; exit 1; }
 [[ "${DEPLOYER_PRIVATE_KEY}" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "error: DEPLOYER_PRIVATE_KEY must be 0x followed by 64 hex characters" >&2; exit 1; }
 # the well-known Anvil / Hardhat account #0 (public address): its key is public too, so it must not own a real deployment
-[[ "$(addr_of DEPLOYER_PRIVATE_KEY | tr 'A-F' 'a-f')" != "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266" ]] || { echo "error: that is the public Anvil key; use a key only you hold" >&2; exit 1; }
+DEPLOYER_ADDR="$(addr_of DEPLOYER_PRIVATE_KEY)" || { echo "error: could not derive the deployer address (are the contracts dependencies installed? run scripts/build-all.sh)" >&2; exit 1; }
+[[ "${DEPLOYER_ADDR}" =~ ^0x[0-9a-fA-F]{40}$ ]] || { echo "error: could not derive the deployer address" >&2; exit 1; }
+[[ "$(tr 'A-F' 'a-f' <<<"${DEPLOYER_ADDR}")" != "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266" ]] || { echo "error: that is the public Anvil key; use a key only you hold" >&2; exit 1; }
 [[ ! -e "${OUT}" ]] || { echo "error: ${OUT} exists; move it away first (scripts/reset-env.sh --new-keys does that)" >&2; exit 1; }
 python3 -I - "${ROOT}/env/hoodi.env.example" "${OUT}" <<'PY'
 import json, os, re, subprocess, sys

@@ -151,7 +151,7 @@ async function recordSentTx(hash) {
     if (r.result && r.result.from) {
       const from = r.result.from.toLowerCase();
       const next = BigInt(r.result.nonce) + 1n;
-      if (next > localNext(from)) localNonce.set(from, { next, at: Date.now() });
+      if (next >= localNext(from)) localNonce.set(from, { next, at: Date.now() });
       return;
     }
     await sleep(500);
