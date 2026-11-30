@@ -32,12 +32,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MORPH="${MORPH:-$(cd "${ROOT}/../.." && pwd)}"
 BIN="${ROOT}/bin"
-L1_RUN="${L1_RUN:-${ROOT}/run/l1}"
-L2_RUN="${L2_RUN:-${ROOT}/run/l2}"
+# These can be overridden with relative paths, but `spawn` changes the working directory of this script (it runs the
+# processes from the state directory), so everything that is used afterwards has to be absolute by then.
+MORPH="$(realpath -m -- "${MORPH}")"
+L1_RUN="$(realpath -m -- "${L1_RUN:-${ROOT}/run/l1}")"
+L2_RUN="$(realpath -m -- "${L2_RUN:-${ROOT}/run/l2}")"
+SECRETS="$(realpath -m -- "${SECRETS:-${ROOT}/env/secrets.env}")"
 PIDS="${L2_RUN}/pids"
 LOGS="${L2_RUN}/logs"
 STATE="${L2_RUN}/state"
-SECRETS="${SECRETS:-${ROOT}/env/secrets.env}"
 
 ALL=(l1-proxy morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2 tx-submitter gas-price-oracle)
 OPTIONAL=(challenger)   # not started by a plain `up` unless CHALLENGER_ENABLE=1
@@ -142,7 +145,8 @@ launch() {
   local name="$1" i; i="$(idx_of "${name}")"
   case "${name}" in
     l1-proxy)
-      spawn l1-proxy -- node "${ROOT}/scripts/rpc-consistency-proxy.js" "${L1_UPSTREAM}${L1_FALLBACKS:+,${L1_FALLBACKS}}" "${L1_PROXY_PORT}"
+      # the upstream URLs usually carry an API key: they go in through the environment, not the argument list
+      spawn l1-proxy "PROXY_UPSTREAMS=${L1_UPSTREAM}${L1_FALLBACKS:+,${L1_FALLBACKS}}" -- node "${ROOT}/scripts/rpc-consistency-proxy.js" "${L1_PROXY_PORT}"
       wait_port "${L1_PROXY_PORT}" 15
       ;;
     morph-el-0|morph-el-1|morph-el-2)
