@@ -35,9 +35,14 @@ SECRETS="${SECRETS:-${ROOT}/env/secrets.env}"
 WAIT_FINALIZED="${WAIT_FINALIZED:-1}"
 FINALIZED_TIMEOUT_SEC="${FINALIZED_TIMEOUT_SEC:-1800}"
 SUBMITTER_FUND_ETH="${SUBMITTER_FUND_ETH:-0}"
+CHALLENGER_FUND_ETH="${CHALLENGER_FUND_ETH:-0.2}"; export CHALLENGER_FUND_ETH   # register-challenger.sh (s34) reads the same value
 STOP_AFTER="${STOP_AFTER:-}"
 EXPECT_L1_CHAIN_ID=560048
 
+# Artifact paths are used from other working directories (s20_genesis runs in ops/l2-genesis, hardhat in contracts/), so
+# RUN_DIR has to be absolute before any of them is derived from it.
+mkdir -p "${RUN_DIR}"
+RUN_DIR="$(cd "${RUN_DIR}" && pwd)"
 STATE="${RUN_DIR}/state"
 LOGS="${RUN_DIR}/logs"
 DEPLOY_DIR="${RUN_DIR}/deployment"
@@ -59,6 +64,9 @@ export MORPH_CONTRACTS="${MORPH}/contracts"   # send-tx.js loads ethers from her
 export MORPH_READ_RETRIES="${MORPH_READ_RETRIES:-15}"
 export MORPH_READ_RETRY_DELAY_MS="${MORPH_READ_RETRY_DELAY_MS:-2000}"
 
+# scheme and host only: an RPC URL may carry an API key or credentials, and these logs end up in terminals and CI output
+redact_url() { printf '%s' "$1" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@]*@)?([^/?\#]*).*#\1\3#'; }
+
 # ---- read-after-write consistency proxy for public RPCs ----
 USE_CONSISTENCY_PROXY="${USE_CONSISTENCY_PROXY:-auto}"
 PROXY_PORT="${PROXY_PORT:-18546}"
@@ -69,12 +77,13 @@ if [[ "${USE_CONSISTENCY_PROXY}" == "1" || ( "${USE_CONSISTENCY_PROXY}" == "auto
   fi
   # fallbacks are used when the primary is rate-limited or unreachable (public RPCs do rate-limit; see notes/issues.md I-020)
   RPC_FALLBACK_URLS="${RPC_FALLBACK_URLS-https://0xrpc.io/hoodi,https://ethereum-hoodi-rpc.publicnode.com}"
-  node "${ROOT}/scripts/rpc-consistency-proxy.js" "${UPSTREAM_RPC_URL}${RPC_FALLBACK_URLS:+,${RPC_FALLBACK_URLS}}" "${PROXY_PORT}" >"${LOGS}/rpc-proxy.log" 2>&1 &
+  # the upstream list can contain provider URLs with an API key: it goes through the environment, not the argument list
+  PROXY_UPSTREAMS="${UPSTREAM_RPC_URL}${RPC_FALLBACK_URLS:+,${RPC_FALLBACK_URLS}}" node "${ROOT}/scripts/rpc-consistency-proxy.js" "${PROXY_PORT}" >"${LOGS}/rpc-proxy.log" 2>&1 &
   PROXY_PID=$!
   trap 'kill "${PROXY_PID}" 2>/dev/null || true' EXIT
   for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/${PROXY_PORT}") 2>/dev/null && break; sleep 0.1; done
   RPC_URL="http://127.0.0.1:${PROXY_PORT}"
-  echo "$(date +%H:%M:%S) consistency proxy ${UPSTREAM_RPC_URL} -> ${RPC_URL} (pid ${PROXY_PID})"
+  echo "$(date +%H:%M:%S) consistency proxy $(redact_url "${UPSTREAM_RPC_URL}") -> ${RPC_URL} (pid ${PROXY_PID})"
 fi
 
 export HOODIDEV_RPC_URL="${RPC_URL}"
@@ -133,15 +142,29 @@ s00_preflight() {
   id="$(cast chain-id --rpc-url "${RPC_URL}")"
   [[ "${id}" == "${EXPECT_L1_CHAIN_ID}" ]] || { echo "L1 chain id is ${id}, expected ${EXPECT_L1_CHAIN_ID}"; return 1; }
   bal="$(cast balance "${DEPLOYER}" --rpc-url "${RPC_URL}")"
+  [[ "${bal}" =~ ^[0-9]+$ ]] || { echo "could not read the balance of the deployer ${DEPLOYER}"; return 1; }
   [[ "${bal}" != "0" ]] || { echo "deployer ${DEPLOYER} has no balance on this L1"; return 1; }
-  # deploy gas (~0.07 ETH, 0.1 for margin) + what this run transfers on to the submitter and the challenger
-  local need_eth need_wei
-  need_eth="$(node -e 'console.log(String(0.1 + Number(process.argv[1]) + (process.argv[2] ? Number(process.argv[2]) : 0)))' "${SUBMITTER_FUND_ETH}" "$([[ -n "${CHALLENGER_PRIVATE_KEY:-}" ]] && echo "${CHALLENGER_FUND_ETH:-0.2}")")"
-  need_wei="$(cast to-wei "${need_eth}" ether)"
+  # deploy gas (~0.07 ETH, 0.1 for margin) + what this run still has to transfer to the submitter and to the challenger.
+  # The challenger is only topped up to CHALLENGER_FUND_ETH, so an account that already holds it adds nothing.
+  local need_wei sub_wei cha_wei=0 cbal
+  sub_wei="$(cast to-wei "${SUBMITTER_FUND_ETH}" ether)"
+  if [[ -n "${CHALLENGER_PRIVATE_KEY:-}" ]]; then
+    cbal="$(cast balance "${CHALLENGER}" --rpc-url "${RPC_URL}")"
+    [[ "${cbal}" =~ ^[0-9]+$ ]] || { echo "could not read the balance of the challenger ${CHALLENGER}"; return 1; }
+    cha_wei="$(node -e 'const w=BigInt(process.argv[1]), b=BigInt(process.argv[2]); console.log((w > b ? w - b : 0n).toString())' "$(cast to-wei "${CHALLENGER_FUND_ETH}" ether)" "${cbal}")"
+  fi
+  need_wei="$(node -e 'console.log((BigInt(process.argv[1]) + BigInt(process.argv[2]) + BigInt(process.argv[3])).toString())' "$(cast to-wei 0.1 ether)" "${sub_wei}" "${cha_wei}")"
   node -e 'process.exit(BigInt(process.argv[1]) >= BigInt(process.argv[2]) ? 0 : 1)' "${bal}" "${need_wei}" ||
-    { echo "deployer ${DEPLOYER} has $(wei_to_eth "${bal}") ETH, this run needs about ${need_eth} ETH"; return 1; }
+    { echo "deployer ${DEPLOYER} has $(wei_to_eth "${bal}") ETH, this run needs about $(wei_to_eth "${need_wei}") ETH"; return 1; }
   echo "owner / admin / fee recipient of this deployment: ${DEPLOYER} (the deployer)"
   echo "challenger: ${CHALLENGER}$([[ "${CHALLENGER}" == "${DEPLOYER}" ]] && echo " (same as the deployer: no CHALLENGER_PRIVATE_KEY in ${SECRETS})")"
+  # the public addresses of this deployment's roles are saved with the run (export-deployment.sh reads them from here, so an
+  # export is not mixed up with keys that were rotated afterwards)
+  {
+    printf 'deployer\t%s\nsequencer\t%s\nbatch submitter\t%s\n' "${DEPLOYER}" "${SEQUENCER}" "${SUBMITTER}"
+    [[ -z "${L2_GAS_ORACLE_PRIVATE_KEY:-}" ]] || printf 'gas oracle\t%s\n' "$(addr_of L2_GAS_ORACLE_PRIVATE_KEY)"
+    [[ -z "${CHALLENGER_PRIVATE_KEY:-}" ]] || printf 'challenger\t%s\n' "${CHALLENGER}"
+  } >"${STATE}/accounts.tsv"
   echo "${bal}" >"${STATE}/deployer-balance-before.wei"
   cast balance "${SUBMITTER}" --rpc-url "${RPC_URL}" >"${STATE}/submitter-balance-before.wei"
   cast nonce "${DEPLOYER}" --rpc-url "${RPC_URL}" >"${STATE}/deployer-nonce-before"
@@ -169,11 +192,16 @@ s10_deploy() {
 }
 
 s11_verify_deploy() {
-  local n=0 bad=0 name addr
+  local n=0 bad=0 name addr code entries
+  # read the list first: a failure of this command stops the step (a process substitution would hide it)
+  entries="$(node -e 'for (const d of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(d.name + "\t" + d.address)' "${DEPLOY_JSON}")"
   while IFS=$'\t' read -r name addr; do
+    [[ -n "${name}" ]] || continue
     n=$((n + 1))
-    if [[ "$(cast code "${addr}" --rpc-url "${RPC_URL}")" == "0x" ]]; then echo "NO CODE: ${name} ${addr}"; bad=$((bad + 1)); fi
-  done < <(node -e 'for (const d of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(d.name + "\t" + d.address)' "${DEPLOY_JSON}")
+    # a failed read prints nothing on stdout, which must not look like "has code"
+    if ! code="$(cast code "${addr}" --rpc-url "${RPC_URL}" 2>&1)"; then echo "CODE READ FAILED: ${name} ${addr}: ${code:0:120}"; bad=$((bad + 1)); continue; fi
+    if [[ -z "${code}" || "${code}" == "0x" ]]; then echo "NO CODE: ${name} ${addr}"; bad=$((bad + 1)); fi
+  done <<<"${entries}"
   echo "${n} deployed entries, ${bad} without code"
   [[ "${n}" -gt 0 && "${bad}" -eq 0 ]]
 }
@@ -209,7 +237,7 @@ s31_register() {
   # NOT `hardhat fund`, which would send 100 ETH to the submitter.
   batchSubmitterPks="[\"${BATCH_SUBMITTER_PRIVATE_KEY}\"]" \
     hardhat register --network hoodidev --storagepath "${DEPLOY_JSON}"
-  # the task exits 0 even when it fails (for instance when the Submitter owner is not the deployer): read the result back
+  # the task exits 0 even when it prints a failure: read the result back
   local sub_proxy active
   sub_proxy="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).find(x=>x.name==="Proxy__Submitter"); if(!d){process.exit(1)} console.log(d.address)' "${DEPLOY_JSON}")"
   for _ in $(seq 1 15); do
@@ -237,13 +265,31 @@ s32_first_sequencer() {
 
 s33_fund_submitter() {
   if [[ "${SUBMITTER_FUND_ETH}" == "0" ]]; then echo "SUBMITTER_FUND_ETH=0: not funding the submitter (do it by hand)"; return 0; fi
-  local before after want
-  before="$(cast balance "${SUBMITTER}" --rpc-url "${RPC_URL}")"
-  KEY="${DEPLOYER_PRIVATE_KEY}" node "${ROOT}/scripts/send-tx.js" "${RPC_URL}" "${SUBMITTER}" --value-ether "${SUBMITTER_FUND_ETH}"
-  after="$(cast balance "${SUBMITTER}" --rpc-url "${RPC_URL}")"
+  local before after want now i
   want="$(cast to-wei "${SUBMITTER_FUND_ETH}" ether)"
-  node -e 'process.exit(BigInt(process.argv[2]) - BigInt(process.argv[1]) === BigInt(process.argv[3]) ? 0 : 1)' "${before}" "${after}" "${want}" ||
-    { echo "submitter balance ${before} -> ${after}, expected +${want}"; return 1; }
+  # The balance before the first attempt is saved. If an earlier attempt sent the payment but the step failed afterwards (for
+  # instance on a balance read), a retry sees the target already reached and does not pay a second time.
+  if [[ ! -s "${STATE}/submitter-fund-baseline.wei" ]]; then
+    before="$(cast balance "${SUBMITTER}" --rpc-url "${RPC_URL}")"
+    [[ "${before}" =~ ^[0-9]+$ ]] || { echo "could not read the submitter balance"; return 1; }
+    echo "${before}" >"${STATE}/submitter-fund-baseline.wei"
+  fi
+  before="$(cat "${STATE}/submitter-fund-baseline.wei")"
+  now="$(cast balance "${SUBMITTER}" --rpc-url "${RPC_URL}")"
+  [[ "${now}" =~ ^[0-9]+$ ]] || { echo "could not read the submitter balance"; return 1; }
+  reached() { node -e 'process.exit(BigInt(process.argv[2]) - BigInt(process.argv[1]) >= BigInt(process.argv[3]) ? 0 : 1)' "${before}" "$1" "${want}"; }
+  if reached "${now}"; then
+    echo "the submitter already holds baseline + ${SUBMITTER_FUND_ETH} ETH (an earlier attempt paid): not sending again"
+  else
+    KEY="${DEPLOYER_PRIVATE_KEY}" node "${ROOT}/scripts/send-tx.js" "${RPC_URL}" "${SUBMITTER}" --value-ether "${SUBMITTER_FUND_ETH}"
+  fi
+  # a public RPC may need a moment to show the new balance
+  for i in $(seq 1 15); do
+    after="$(cast balance "${SUBMITTER}" --rpc-url "${RPC_URL}" 2>/dev/null || true)"
+    [[ "${after}" =~ ^[0-9]+$ ]] && reached "${after}" && break
+    sleep 2
+  done
+  [[ "${after}" =~ ^[0-9]+$ ]] && reached "${after}" || { echo "submitter balance ${before} -> ${after:-?}, expected at least +${want}"; return 1; }
   echo "submitter funded: $(wei_to_eth "${before}") -> $(wei_to_eth "${after}") ETH"
 }
 
@@ -289,7 +335,7 @@ s90_summary() {
   } | tee "${STATE}/summary.txt"
 }
 
-say "RPC ${RPC_URL}   RUN_DIR ${RUN_DIR}"
+say "RPC $(redact_url "${RPC_URL}")   RUN_DIR ${RUN_DIR}"
 step s00_preflight s00_preflight
 step s10_deploy s10_deploy
 step s11_verify_deploy s11_verify_deploy
