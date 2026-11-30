@@ -48,12 +48,23 @@ CHALLENGER="$(addr_of CHALLENGER_PRIVATE_KEY)"
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 # a read right after a mined write can hit a public-RPC node that has not seen the block: poll briefly
 wait_for() { local i; for i in $(seq 1 30); do "$@" && return 0; sleep 2; done; return 1; }
-is_challenger() { [[ "$(cast call "${ROLLUP}" 'isChallenger(address)(bool)' "${CHALLENGER}" --rpc-url "${RPC_URL}")" == "true" ]]; }
+# isChallenger as true / false. A failed read (nothing on stdout, or an answer that is neither) is NOT "false": it fails, so
+# that it can never authorise a second addChallenger.
+challenger_state() {
+  local out; out="$(cast call "${ROLLUP}" 'isChallenger(address)(bool)' "${CHALLENGER}" --rpc-url "${RPC_URL}" 2>/dev/null)" || return 2
+  case "${out}" in true|false) echo "${out}" ;; *) return 2 ;; esac
+}
+is_challenger() { [[ "$(challenger_state)" == "true" ]]; }     # for wait_for: a failed read just means "not yet"
+# a balance in wei, or a failure when the read failed or the answer is not a number
+read_balance() { local b; b="$(cast balance "${CHALLENGER}" --rpc-url "${RPC_URL}" 2>/dev/null)" || return 2; [[ "${b}" =~ ^[0-9]+$ ]] && echo "${b}" || return 2; }
+# retry a read a few times (a public RPC can fail once); gives up with a failure, never with a made-up value
+retry() { local i; for i in 1 2 3 4 5; do "$@" && return 0; sleep 2; done; return 1; }
 
 owner="$(cast call "${ROLLUP}" 'owner()(address)' --rpc-url "${RPC_URL}")"
 [[ "${owner,,}" == "${DEPLOYER,,}" ]] || { echo "Rollup owner ${owner} is not the deployer ${DEPLOYER}" >&2; exit 1; }
 
-if is_challenger; then
+state="$(retry challenger_state)" || { echo "could not read isChallenger(${CHALLENGER}) on ${ROLLUP}; nothing was sent" >&2; exit 1; }
+if [[ "${state}" == "true" ]]; then
   say "challenger ${CHALLENGER} is already on Rollup ${ROLLUP}"
 else
   data="$(cast calldata 'addChallenger(address)' "${CHALLENGER}")"
@@ -63,9 +74,10 @@ else
 fi
 
 want="$(cast to-wei "${FUND_ETH}" ether)"
-has() { node -e 'process.exit(BigInt(process.argv[1]) >= BigInt(process.argv[2]) ? 0 : 1)' "$(cast balance "${CHALLENGER}" --rpc-url "${RPC_URL}")" "${want}"; }
-# one balance read decides whether to fund and how much; a second read could see a different node's view of the chain
-bal="$(cast balance "${CHALLENGER}" --rpc-url "${RPC_URL}")"
+has() { local b; b="$(read_balance)" && node -e 'process.exit(BigInt(process.argv[1]) >= BigInt(process.argv[2]) ? 0 : 1)' "${b}" "${want}"; }
+# one successful balance read decides whether to fund and how much; a second read could see a different node's view of the
+# chain, and an empty answer must not turn into a balance of 0 (that would send the whole target on top of what is there)
+bal="$(retry read_balance)" || { echo "could not read the balance of ${CHALLENGER}; nothing was sent" >&2; exit 1; }
 if node -e 'process.exit(BigInt(process.argv[1]) >= BigInt(process.argv[2]) ? 0 : 1)' "${bal}" "${want}"; then
   say "challenger balance $(cast from-wei "${bal}") ETH (>= ${FUND_ETH}): not funding"
 else

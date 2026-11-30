@@ -77,16 +77,29 @@ check "getSequencer() is the sequencer we generated" "$(call "${SEQ}" 'getSequen
 echo; echo "== every proxy: has code, implementation slot = recorded Impl__, admin slot = ProxyAdmin"
 IMPL_SLOT=0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc
 ADMIN_SLOT=0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103
+# The list is built first, in a command whose failure is checked: a record with a malformed entry must fail the verification,
+# not end the loop quietly after the entries that were fine (a process substitution would hide the failure).
+if ! PROXIES="$(node -e '
+  const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+  if (!Array.isArray(a)) throw new Error("the deployment record is not an array");
+  for (const d of a) {
+    if (!d || typeof d.name !== "string" || typeof d.address !== "string") throw new Error("malformed entry: " + JSON.stringify(d));
+    if (d.name.startsWith("Proxy__")) console.log(d.name + "\t" + d.address);
+  }' "${DEPLOY_JSON}" 2>&1)"; then
+  FAIL=$((FAIL + 1)); printf '  FAIL  %-52s %s\n' "deployment record" "${PROXIES:0:140}"; PROXIES=""
+fi
 while IFS=$'\t' read -r name addr; do
+  [[ -n "${name}" ]] || continue
   impl_name="Impl__${name#Proxy__}"
   want_impl="$(dep "${impl_name}" 2>/dev/null || true)"
-  code="$(cast code "${addr}" --rpc-url "${RPC_URL}")"
-  if [[ "${code}" == "0x" ]]; then FAIL=$((FAIL + 1)); printf '  FAIL  %-52s no code\n' "${name}"; continue; fi
+  # a failed read writes nothing to stdout: it has to count as a failure, not as "has code"
+  if ! code="$(cast code "${addr}" --rpc-url "${RPC_URL}" 2>&1)"; then FAIL=$((FAIL + 1)); printf '  FAIL  %-52s code read failed: %s\n' "${name}" "${code:0:80}"; continue; fi
+  if [[ -z "${code}" || "${code}" == "0x" ]]; then FAIL=$((FAIL + 1)); printf '  FAIL  %-52s no code\n' "${name}"; continue; fi
   got_impl="$(cast parse-bytes32-address "$(cast storage "${addr}" "${IMPL_SLOT}" --rpc-url "${RPC_URL}")" 2>/dev/null)"
   got_admin="$(cast parse-bytes32-address "$(cast storage "${addr}" "${ADMIN_SLOT}" --rpc-url "${RPC_URL}")" 2>/dev/null)"
   if [[ -n "${want_impl}" ]]; then check "${name} implementation" "${got_impl}" "${want_impl}"; else printf '  ----  %-52s no recorded Impl__ (implementation %s)\n' "${name}" "${got_impl}"; fi
   check "${name} admin" "${got_admin}" "${PADMIN}"
-done < <(node -e 'for (const d of JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))) if (d.name.startsWith("Proxy__")) console.log(d.name+"\t"+d.address)' "${DEPLOY_JSON}")
+done <<<"${PROXIES}"
 
 echo; echo "== result: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]]

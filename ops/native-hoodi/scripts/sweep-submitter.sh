@@ -10,9 +10,17 @@ RESERVE="${1:-0.01}"
 export MORPH_CONTRACTS="$(cd "${ROOT}/../../contracts" && pwd)"
 SUB="$(addr_of BATCH_SUBMITTER_PRIVATE_KEY)"
 DEP="$(addr_of DEPLOYER_PRIVATE_KEY)"
-BAL="$(cast balance "${SUB}" --ether --rpc-url "${RPC}")"
-AMT="$(awk -v b="${BAL}" -v r="${RESERVE}" 'BEGIN{printf "%.6f", b-r}')"
-echo "submitter ${SUB}: ${BAL} ETH -> sending ${AMT} to deployer ${DEP}"
+# Everything in integer wei. The submitter pays the transfer fee out of what it keeps, so the fee is taken off the amount too:
+# otherwise the balance left would be below the requested reserve. 21000 gas x 2 x the current gas price bounds the fee of a
+# plain transfer (the maximum fee per gas that ethers sets is at most twice the current price).
+BAL_WEI="$(cast balance "${SUB}" --rpc-url "${RPC}")"; [[ "${BAL_WEI}" =~ ^[0-9]+$ ]] || { echo "could not read the submitter balance" >&2; exit 1; }
+GAS_PRICE="$(cast gas-price --rpc-url "${RPC}")";       [[ "${GAS_PRICE}" =~ ^[0-9]+$ ]] || { echo "could not read the gas price" >&2; exit 1; }
+AMT_WEI="$(node -e 'const b=BigInt(process.argv[1]), r=BigInt(process.argv[2]), fee=21000n*2n*BigInt(process.argv[3]); console.log((b - r - fee).toString())' "${BAL_WEI}" "$(cast to-wei "${RESERVE}" ether)" "${GAS_PRICE}")"
+if [[ "${AMT_WEI}" == -* || "${AMT_WEI}" == "0" ]]; then
+  echo "submitter ${SUB} holds $(cast from-wei "${BAL_WEI}") ETH: nothing is left above the reserve ${RESERVE} ETH and the transfer fee; not sending"; exit 0
+fi
+AMT="$(cast from-wei "${AMT_WEI}")"
+echo "submitter ${SUB}: $(cast from-wei "${BAL_WEI}") ETH -> sending ${AMT} to deployer ${DEP} (keeps the ${RESERVE} ETH reserve after the fee)"
 echo "deployer before: $(cast balance "${DEP}" --ether --rpc-url "${RPC}")"
 KEY="${BATCH_SUBMITTER_PRIVATE_KEY}" node "${ROOT}/scripts/send-tx.js" "${RPC}" "${DEP}" --value-ether "${AMT}"
 sleep 20
