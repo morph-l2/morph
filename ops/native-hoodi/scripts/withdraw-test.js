@@ -87,14 +87,21 @@ function sparseProof(leaves, index) {
   say("AppendMessage: leaf index", index, "hash", appended.args[1].slice(0, 18) + "…", "root", appended.args[2].slice(0, 18) + "…");
 
   // 3) wait until a finalized batch lists a withdrawal root that contains our leaf
-  //    (the root grows with every later withdrawal, so try the roots of the leaf counts index+1 .. current)
-  const allLogs = await l2.getLogs({ address: L2_PASSER, fromBlock: 0, toBlock: "latest", topics: [passerIface.getEventTopic("AppendMessage")] });
-  const parsed = allLogs.map((l) => passerIface.parseLog(l).args);
-  const leaves = parsed.map((a) => a[1]);
+  //    (the root grows with every later withdrawal, so try the roots of the leaf counts index+1 .. current). The leaves are read
+  //    again in every round: another withdrawal can append a leaf before the batch that holds ours is closed, and the root that
+  //    Rollup registers then belongs to a leaf count that a single read at the start would not have covered.
+  let parsed = [], leaves = [];
+  const refreshLeaves = async () => {
+    const allLogs = await l2.getLogs({ address: L2_PASSER, fromBlock: 0, toBlock: "latest", topics: [passerIface.getEventTopic("AppendMessage")] });
+    parsed = allLogs.map((l) => passerIface.parseLog(l).args);
+    leaves = parsed.map((a) => a[1]);
+  };
+  await refreshLeaves();
   say("leaves in the L2 withdraw tree:", leaves.length);
   const t0 = Date.now();
   let usable = null;
   while (!usable) {
+    await refreshLeaves();
     for (let n = index + 1; n <= parsed.length; n++) {
       const root = parsed[n - 1][2];                                       // root after leaf n-1 was appended
       if (await rollup.withdrawalRoots(root)) { usable = { n, root }; }    // keep the newest finalized one

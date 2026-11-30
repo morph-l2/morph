@@ -8,8 +8,17 @@ const fs = require("fs")
 // Public RPC endpoints sit behind several nodes: a read issued right after a mined write can reach a node that has not
 // seen the block yet and fail (empty return data) or return stale state. Retrying the read is opt-in: with
 // MORPH_READ_RETRIES unset (the default) behaviour is exactly as before, so local devnets are unaffected.
-const READ_RETRIES = Number(process.env.MORPH_READ_RETRIES || 0)
-const READ_RETRY_DELAY_MS = Number(process.env.MORPH_READ_RETRY_DELAY_MS || 2000)
+// Unset or empty keeps the default; anything else has to be a non-negative integer. (Number("15s") is NaN, and then
+// `attempt >= READ_RETRIES` is never true: a persistent error would be retried forever.)
+const nonNegativeInt = (name: string, fallback: number): number => {
+    const raw = process.env[name]
+    if (raw === undefined || raw.trim() === '') return fallback
+    const n = Number(raw)
+    if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer, got "${raw}"`)
+    return n
+}
+const READ_RETRIES = nonNegativeInt('MORPH_READ_RETRIES', 0)
+const READ_RETRY_DELAY_MS = nonNegativeInt('MORPH_READ_RETRY_DELAY_MS', 2000)
 
 const matchesExpected = (actual: any, expected: any): boolean => {
     if (ethers.utils.isAddress(expected)) {

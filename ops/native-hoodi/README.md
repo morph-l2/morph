@@ -144,8 +144,8 @@ End-to-end tests (each uses a few mETH; read the header of each script):
 
 | | |
 |---|---|
-| `scripts/morph-native.sh status|up|down|logs NAME|kill NAME|start NAME` | operate the stack; `down` keeps chain data |
-| `scripts/reset-env.sh plan|run|restore|list` | move run data (and with `--with-build` the binaries, with `--new-keys` the keys) into `run/archive/`; nothing is deleted. A new L2 genesis needs a new L1 deployment |
+| `scripts/morph-native.sh status\|up\|down\|logs NAME\|kill NAME\|start NAME` | operate the stack; `down` keeps chain data |
+| `scripts/reset-env.sh plan\|run\|restore\|list` | move run data (and with `--with-build` the binaries, with `--new-keys` the keys) into `run/archive/`; nothing is deleted. A new L2 genesis needs a new L1 deployment |
 | `scripts/register-challenger.sh` | add `CHALLENGER_PRIVATE_KEY`'s address to `Rollup.isChallenger` and top it up (idempotent; `deploy-l1.sh` runs it as step s34) |
 | `scripts/sweep-submitter.sh` | send the submitter's remaining Hoodi ETH back to the deployer (stack must be down) |
 | `scripts/export-deployment.sh NAME` | save contract addresses, genesis files and test outputs (no private keys) to `deployments/NAME/` |

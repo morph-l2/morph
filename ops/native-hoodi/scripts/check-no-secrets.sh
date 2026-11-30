@@ -12,7 +12,7 @@ while IFS= read -r f; do
   [[ -f "$f" ]] || continue
   if hits "$f" >/dev/null 2>&1; then
     echo "possible 32-byte hex value in: $f"
-    hits "$f" | cut -c1-60 | sed 's/^/    /'
+    hits "$f" | cut -d: -f1 | sed 's/^/    line /'
     bad=1
   fi
 done < <(git ls-files -co --exclude-standard -- .)

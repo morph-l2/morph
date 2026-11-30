@@ -26,7 +26,7 @@ Basis: the whole of `scripts/deploy-l1.sh` was rehearsed on an anvil fork of Hoo
 
 **Keep 0.2 ETH on the deployer** (it covers gas rising to about 3 gwei and leaves a margin). Check the gas price again right before the real deployment.
 
-This covers the contract deployment only. A full run of `deploy-l1.sh` also sends `SUBMITTER_FUND_ETH` (1 ETH in the README flow) to the batch submitter and, when a challenger key is configured, `CHALLENGER_FUND_ETH` (0.2 ETH) to the challenger. The preflight of `deploy-l1.sh` checks that the deployer's balance covers all of it.
+This covers the contract deployment only. A full run of `deploy-l1.sh` also sends `SUBMITTER_FUND_ETH` (1 ETH in the README flow) to the batch submitter and, when a challenger key is configured, tops the challenger up to `CHALLENGER_FUND_ETH` (0.2 ETH; nothing is sent for an account that already holds it). The preflight of `deploy-l1.sh` adds all of that to the 0.1 ETH deployment allowance and refuses to start when the deployer's balance is lower. So with a challenger key and an empty challenger account the deployer needs at least 0.3 ETH even with `SUBMITTER_FUND_ETH=0`, not 0.2.
 
 ## Submitter
 
@@ -37,4 +37,4 @@ This covers the contract deployment only. A full run of `deploy-l1.sh` also send
 
 ## Conclusion
 
-**The testnet coins needed are far fewer than I first feared: about 0.3 ETH in total is enough.** A faucet can usually give an amount of that order in one claim, so the risk R2 (not getting enough testnet coins) goes down, but claiming from a faucet has not been verified yet.
+**The testnet coins needed are far fewer than I first feared: about 0.3 ETH in total is enough** (the deployment plus the submitter's running funds, without the optional challenger; with the challenger enabled add its 0.2 ETH top-up, see above). A faucet can usually give an amount of that order in one claim, so the risk R2 (not getting enough testnet coins) goes down, but claiming from a faucet has not been verified yet.
