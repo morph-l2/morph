@@ -65,7 +65,7 @@ submitter_balance_eth() {
   local key rpc addr
   key="$(secret BATCH_SUBMITTER_PRIVATE_KEY)"; rpc="${HOODI_RPC:-https://rpc.hoodi.ethpandaops.io}"
   [[ -n "${key}" ]] || { echo "?"; return; }
-  addr="$(cast wallet address --private-key "${key}" 2>/dev/null)" || { echo "?"; return; }
+  addr="$(BATCH_SUBMITTER_PRIVATE_KEY="${key}" addr_of BATCH_SUBMITTER_PRIVATE_KEY 2>/dev/null)" || { echo "?"; return; }
   cast balance "${addr}" --ether --rpc-url "${rpc}" 2>/dev/null || echo "?"
 }
 

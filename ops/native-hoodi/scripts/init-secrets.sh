@@ -29,6 +29,6 @@ fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as f: f.write(text)
 PY
 set -a; source "${OUT}"; set +a
-for r in DEPLOYER SEQUENCER BATCH_SUBMITTER L2_GAS_ORACLE CHALLENGER; do v="${r}_PRIVATE_KEY"; printf '%-16s %s\n' "${r}" "$(cast wallet address --private-key "${!v}")"; done
+for r in DEPLOYER SEQUENCER BATCH_SUBMITTER L2_GAS_ORACLE CHALLENGER; do v="${r}_PRIVATE_KEY"; printf '%-16s %s\n' "${r}" "$(addr_of "${v}")"; done
 echo "The DEPLOYER address becomes the owner, admin and fee recipient of this deployment (nothing of the kind is fixed in the repo)."
 echo "written ${OUT} (mode 600). Fund the DEPLOYER address with ~1.5 Hoodi ETH, then follow README.md."

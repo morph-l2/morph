@@ -93,13 +93,18 @@ spawn() {
   if alive "${name}"; then say "${name}: already running (pid $(cat "${PIDS}/${name}.pid"))"; return 0; fi
   # cwd = state dir, so programs that write relative files (tx-submitter: journal.rlp, leveldb) stay inside run/
   cd "${STATE}"
-  setsid bash -c '
-    echo $$ > "$1"; shift
-    while :; do
-      "$@"; rc=$?
-      echo "--- $(date +%FT%T) exited with status ${rc}; restarting in 2s"
-      sleep 2
-    done' _ "${PIDS}/${name}.pid" env "${envs[@]}" "$@" >>"${LOGS}/${name}.log" 2>&1 &
+  # The variables (they include private keys) are exported inside a subshell and reach the supervisor and the program as
+  # environment. They must not be put on the command line: arguments are visible to every user of the machine in `ps`.
+  (
+    for kv in "${envs[@]}"; do export "${kv}"; done
+    exec setsid bash -c '
+      echo $$ > "$1"; shift
+      while :; do
+        "$@"; rc=$?
+        echo "--- $(date +%FT%T) exited with status ${rc}; restarting in 2s"
+        sleep 2
+      done' _ "${PIDS}/${name}.pid" "$@" >>"${LOGS}/${name}.log" 2>&1
+  ) &
   for _ in $(seq 1 20); do [[ -s "${PIDS}/${name}.pid" ]] && break; sleep 0.1; done
   say "${name}: started (pid $(cat "${PIDS}/${name}.pid" 2>/dev/null || echo ?))"
 }

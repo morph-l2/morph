@@ -38,3 +38,10 @@ require_build_tools() {
     exit 1
   fi
 }
+
+# addr_of VARNAME: the address of the private key held in that variable. The key goes through the environment, never
+# through a command line (arguments are visible to every user of the machine in `ps`). Needs the contracts' node_modules.
+addr_of() {
+  local root="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  KEY="${!1}" MORPH_CONTRACTS="${MORPH_CONTRACTS:-${MORPH:-$(cd "${root}/../.." && pwd)}/contracts}" node "${root}/scripts/addr-of.js"
+}

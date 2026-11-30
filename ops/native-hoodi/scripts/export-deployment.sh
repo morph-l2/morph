@@ -16,11 +16,11 @@ cp "${L1}"/genesis/*.json "${D}/genesis/" 2>/dev/null || true
 cp "${ROOT}/notes/versions.md" "${D}/versions.md"
 for f in "${ROOT}"/run/*test*.out "${ROOT}"/run/verify*.out "${L1}"/../verify*.out; do [[ -f "$f" ]] && cp "$f" "${D}/verification/"; done 2>/dev/null || true
 set -a; source "${ROOT}/env/secrets.env"; set +a
-DEP="$(cast wallet address --private-key "${DEPLOYER_PRIVATE_KEY}")"
-SEQ="$(cast wallet address --private-key "${SEQUENCER_PRIVATE_KEY}")"
-SUB="$(cast wallet address --private-key "${BATCH_SUBMITTER_PRIVATE_KEY}")"
-ORA="$(cast wallet address --private-key "${L2_GAS_ORACLE_PRIVATE_KEY}")"
-CHA=""; [[ -n "${CHALLENGER_PRIVATE_KEY:-}" ]] && CHA="$(cast wallet address --private-key "${CHALLENGER_PRIVATE_KEY}")"
+DEP="$(addr_of DEPLOYER_PRIVATE_KEY)"
+SEQ="$(addr_of SEQUENCER_PRIVATE_KEY)"
+SUB="$(addr_of BATCH_SUBMITTER_PRIVATE_KEY)"
+ORA="$(addr_of L2_GAS_ORACLE_PRIVATE_KEY)"
+CHA=""; [[ -n "${CHALLENGER_PRIVATE_KEY:-}" ]] && CHA="$(addr_of CHALLENGER_PRIVATE_KEY)"
 {
   echo "# Deployment ${NAME}"; echo
   echo "- exported: $(date -Is)"
