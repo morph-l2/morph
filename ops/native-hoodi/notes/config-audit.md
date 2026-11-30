@@ -1,43 +1,44 @@
-# 配置审计(P3-4 ~ P3-7)
+# Configuration audit (P3-4 ~ P3-7)
 
-结论先行:**Hoodi 上不需要给任何 staking 地址或 BLOCK_SIGNER 打币;但 deployer 要多备一笔 submitter 的质押。**
+Conclusion first: **nobody needs to send coins to any staking address or to BLOCK_SIGNER on Hoodi; the deployer, however, must keep extra funds for the submitter's stake.**
 
-## 1. 配置里的密钥与地址
+## 1. Keys and addresses in the configuration
 
-| 配置项 | 性质 | 在哪里用 | Hoodi 上怎么办 |
+| Config item | Nature | Where it is used | What to do on Hoodi |
 |---|---|---|---|
-| `BLOCK_SIGNER_PRIVATE_KEY` | **Anvil 公开私钥** | 只在 `ops/devnet-morph/devnet/__init__.py:190`,用来在 devnet 的 L1 上给 `l2StakingAddresses` 打 10 ETH;Go 创世工具**完全不读它** | 删除 |
-| `BLOCK_SIGNER_ADDRESS` | 地址 | 代码里没有任何读取 | 保留字段,换成 sequencer 地址,无实际作用 |
-| `l2StakingAddresses / Pks / TmKeys / BlsKeys` | 地址与**公钥** | 只进入 **L2 创世**(`immutables.go`,L2Staking 合约的序列器集合);从不在 L1 发交易 | 沿用;**不需要在 Hoodi 上给它们打币** |
-| `finalSystemOwner / proxyAdminOwner / gasPriceOracleOwner / recordOracleAddress / morphTokenOwner` | L2 合约的 owner | L2 创世 | 全部换成 deployer 地址 |
-| `l1FeeVaultRecipient / sequencerFeeVaultRecipient / l2BridgeFeeVaultRecipient` | 费用接收地址 | L2 创世 | 换成 deployer 地址 |
+| `BLOCK_SIGNER_PRIVATE_KEY` | **public Anvil key** | only in `ops/devnet-morph/devnet/__init__.py:190`, to send 10 ETH to `l2StakingAddresses` on the devnet's L1; the Go genesis tool **does not read it at all** | remove |
+| `BLOCK_SIGNER_ADDRESS` | address | nothing in the code reads it | keep the field, put the sequencer address in it; no real effect |
+| `l2StakingAddresses / TmKeys / BlsKeys` | addresses and **public keys** | only go into the **L2 genesis** (`immutables.go`, the sequencer set of the L2Staking contract); never used to send a transaction on L1 | keep as is; **no need to fund them on Hoodi** |
+| `l2StakingPks` | upstream devnet test private keys | nothing in this repository reads it (the devnet driver used it for the funding above) | **removed from `hoodidev-deploy-config.json`**, so that no private key is stored in this configuration |
+| `finalSystemOwner / proxyAdminOwner / gasPriceOracleOwner / recordOracleAddress / morphTokenOwner` | owners of L2 contracts | L2 genesis | the deployer address, filled in by `deploy-l1.sh` (placeholder `REPLACE_WITH_DEPLOYER_ADDRESS` in the tracked file) |
+| `l1FeeVaultRecipient / sequencerFeeVaultRecipient / l2BridgeFeeVaultRecipient` | fee recipient addresses | L2 genesis | the deployer address, filled in the same way |
 
-## 2. `l1StartingBlockTag`(P3-5)
+## 2. `l1StartingBlockTag` (P3-5)
 
-- 格式:geth 的 `rpc.BlockNumberOrHash`,可以是 `"earliest"` / `"latest"` 等标签、十六进制块号字符串(如 `"0x3da3eb"`),或 `{"blockHash": ...}`。
-- 创世工具(`cmd/genesis/cmd.go`)用 `BlockByNumber` / `BlockByHash` 取这个 L1 区块,取其**哈希、高度、时间戳**写进 `rollup.json`(`L2Time = l1StartBlock.Time()`)。
-- 默认 `earliest` = Hoodi 第 0 块,会让 rollup.json 的 L1 起点是 2025 年 3 月的创世块。
-- **取值方式:** 部署第一笔交易之前,取当时 Hoodi 的最新块号(十六进制),写进配置后再跑创世工具。
-- 当前文件里放的是**故意无法解析**的占位符 `REPLACE_WITH_HOODI_START_BLOCK_HEX`,忘记替换会立刻报错,而不会静默用错值。
-- 节点的 `MORPH_NODE_SYNC_START_HEIGHT` 也用这个块号。
+- Format: geth's `rpc.BlockNumberOrHash`. It can be a label such as `"earliest"` / `"latest"`, a hexadecimal block number string (for example `"0x3da3eb"`), or `{"blockHash": ...}`.
+- The genesis tool (`cmd/genesis/cmd.go`) fetches this L1 block with `BlockByNumber` / `BlockByHash` and writes its **hash, height and timestamp** into `rollup.json` (`L2Time = l1StartBlock.Time()`).
+- The default `earliest` is block 0 of Hoodi, which would make the L1 starting point of rollup.json the genesis block of March 2025.
+- **How to set it:** before sending the first deployment transaction, take the latest Hoodi block number at that moment (hexadecimal), write it into the configuration, then run the genesis tool.
+- The tracked file holds a placeholder that **cannot be parsed on purpose**, `REPLACE_WITH_HOODI_START_BLOCK_HEX`, so forgetting to replace it fails at once instead of silently using a wrong value.
+- The node's `MORPH_NODE_SYNC_START_HEIGHT` uses the same block number.
 
-## 3. main.py 运行时注入的字段(我们的 driver 要自己处理)
+## 3. Fields that main.py injects at run time (our driver has to handle them itself)
 
-| main.py 写入的字段 | 实际是否有效 | 我们怎么做 |
+| Field written by main.py | Does it take effect | What we do |
 |---|---|---|
-| `l1GenesisBlockTimestamp` | **无效**。`DeployConfig` 结构里没有这个字段,会被忽略 | 不写 |
-| `l1StartingBlockTag = earliest` | 有效,但不适合 Hoodi | 部署时替换为起始块号 |
-| `l1StakingProxy = 0x...dEaD` | **必需**。为 0 时 `config.go` 先去找已部署的 L1Staking,找不到就报错;L1Staking 已退役 | 直接写进 `hoodidev-deploy-config.json`(已写) |
+| `l1GenesisBlockTimestamp` | **No.** The `DeployConfig` struct has no such field, so it is ignored | do not write it |
+| `l1StartingBlockTag = earliest` | Yes, but it does not suit Hoodi | replace it with the starting block number at deployment time |
+| `l1StakingProxy = 0x...dEaD` | **Required.** When it is 0, `config.go` first looks for a deployed L1Staking and fails if it finds none; L1Staking is retired | written straight into `hoodidev-deploy-config.json` (done) |
 
-## 4. `register` 与质押(P3-6)
+## 4. `register` and staking (P3-6)
 
-- `hardhat register`(`contracts/deploy/021-SubmitterRegister.ts`):owner 先 `addSubmitter(submitter)`,再调用 `stake(submitter, {value: minimumStake - currentStake})`。
-- **质押的钱由 owner(deployer)付**,不是 submitter。
-- 配置里 `submitterMinimumStake`、`submitterChallengeDeposit` 默认都是 **1 ETH**。合约只要求它们大于 0。
-- 我们改成 **0.01 ETH**(`hoodidev.ts` 里),所以 deployer 额外只需要约 0.01 ETH 的质押。
-- 这个小数值能否被 `parseEther` 之类的换算正确处理,会在 anvil 分叉干跑时实测。
+- `hardhat register` (`contracts/deploy/021-SubmitterRegister.ts`): the owner first calls `addSubmitter(submitter)`, then `stake(submitter, {value: minimumStake - currentStake})`.
+- **The owner (deployer) pays the stake**, not the submitter.
+- `submitterMinimumStake` and `submitterChallengeDeposit` default to **1 ETH** each in the configuration. The contract only requires them to be greater than 0.
+- We set both to **0.01 ETH** (in `hoodidev.ts`), so the deployer needs only about 0.01 ETH extra for the stake.
+- Whether such a small value is converted correctly by `parseEther` and the like was checked in the anvil fork dry run.
 
-## 5. `hardhat fund`(P3-7)
+## 5. `hardhat fund` (P3-7)
 
-- 会给每个 `batchSubmitterPks` 里的账户转 **100 ETH**(余额低于约 10 ETH 时)。Hoodi 上不可行。
-- **driver 不调用它。** 需要时手动向 submitter 转小额(额度由 P2-5 的干跑确定)。
+- It sends **100 ETH** to every account in `batchSubmitterPks` (when the balance is below about 10 ETH). That is not feasible on Hoodi.
+- **The driver does not call it.** When needed, send the submitter a small amount by hand (the amount is determined by the dry run of P2-5).
