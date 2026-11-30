@@ -14,16 +14,24 @@
  * client that polls for a future block is not held up. Writes and everything else pass through untouched.
  *
  * Usage: rpc-consistency-proxy.js UPSTREAM_URL[,FALLBACK_URL...] [PORT=18546]      (listens on 127.0.0.1)
+ *        PROXY_UPSTREAMS=UPSTREAM_URL[,FALLBACK_URL...] rpc-consistency-proxy.js [PORT=18546]
+ * The second form keeps the URLs (which often carry an API key) out of the argument list, where every user of the machine
+ * can read them in `ps`. Log lines show only scheme and host.
  * GET /stats returns counters, including requests per method and rate-limit / failover counts.
  */
 const http = require("http");
 
-const upstreams = (process.argv[2] || "").split(",").map((u) => u.trim()).filter(Boolean);
-const port = Number(process.argv[3] || 18546);
-if (upstreams.length === 0) { console.error("usage: rpc-consistency-proxy.js UPSTREAM_URL[,FALLBACK_URL...] [PORT]"); process.exit(2); }
+const fromEnv = Boolean(process.env.PROXY_UPSTREAMS);
+const upstreams = (fromEnv ? process.env.PROXY_UPSTREAMS : (process.argv[2] || "")).split(",").map((u) => u.trim()).filter(Boolean);
+const port = Number((fromEnv ? process.argv[2] : process.argv[3]) || 18546);
+if (upstreams.length === 0) { console.error("usage: rpc-consistency-proxy.js UPSTREAM_URL[,FALLBACK_URL...] [PORT]   (or PROXY_UPSTREAMS=... rpc-consistency-proxy.js [PORT])"); process.exit(2); }
+const show = (u) => { try { const x = new URL(u); return `${x.protocol}//${x.host}`; } catch (_) { return "(upstream)"; } };
 let current = 0;   // index of the upstream that last answered; sticky until it is rate-limited or unreachable
 const MIN_INTERVAL_MS = Number(process.env.PROXY_MIN_INTERVAL_MS || 0);      // optional pacing between upstream calls (0 = off)
 const HEAD_REFRESH_MS = Number(process.env.PROXY_HEAD_REFRESH_MS || 1000);      // how often the floor follows the chain head
+const UPSTREAM_TIMEOUT_MS = Number(process.env.PROXY_UPSTREAM_TIMEOUT_MS || 15000);   // an upstream that accepts and never answers counts as unreachable
+const NEAR_BLOCKS = BigInt(process.env.PROXY_NEAR_BLOCKS || 256);             // only explicit blocks this close to the floor are waited for
+const NONCE_TTL_MS = Number(process.env.PROXY_NONCE_TTL_MS || 120000);        // how long a forwarded transaction keeps raising the pending nonce
 let nextSlot = 0;
 
 let floor = 0n;
@@ -42,6 +50,9 @@ const FLOATING = new Set([undefined, null, "latest", "pending", "safe", "finaliz
 const NOT_YET = /header not found|missing trie node|unknown block|block not found|not available|no state|future block|too far|beyond current head|extends beyond|after last block/i;
 
 const RATE_LIMITED = /rate.?limit|too many requests|\b429\b|quota|exceeded/i;
+// "getLogs request exceeded max allowed range" matches the word "exceeded" but is a permanent answer for that request: failing
+// over and backing off through 8 rounds would only delay the error by about 40 seconds
+const REQUEST_TOO_BIG = /max allowed range|block range|range (is )?too (large|wide)|invalid block params|query returned more than/i;
 
 // One request to the upstreams. A rate-limit answer (HTTP 429/503 or a JSON-RPC error that says so) or a network error
 // moves on to the next upstream at once; when every upstream refuses, back off exponentially (0.5 s .. 8 s) and go
@@ -59,21 +70,21 @@ async function callUpstream(req) {
     for (let k = 0; k < upstreams.length; k++) {
       const idx = (current + k) % upstreams.length;
       try {
-        const r = await fetch(upstreams[idx], { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(req) });
+        const r = await fetch(upstreams[idx], { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(req), signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
         const text = await r.text();
         let j = null;
         try { j = JSON.parse(text); } catch (_) { /* not JSON */ }
         const limited = r.status === 429 || r.status === 503 ||
-          (j && j.error && RATE_LIMITED.test(String(j.error.message || "")));
+          (j && j.error && RATE_LIMITED.test(String(j.error.message || "")) && !REQUEST_TOO_BIG.test(String(j.error.message || "")));
         if (j && !limited) {
-          if (idx !== current) { stats.failovers++; console.error(`[failover] now using ${upstreams[idx]}`); current = idx; }
+          if (idx !== current) { stats.failovers++; console.error(`[failover] now using ${show(upstreams[idx])}`); current = idx; }
           return j;
         }
         stats.rateLimited++;
-        if (stats.rateLimited % 5 === 1) console.error(`[limited] ${req.method} on ${upstreams[idx]} (HTTP ${r.status}): ${j && j.error ? j.error.message : text.slice(0, 80)}`);
+        if (stats.rateLimited % 5 === 1) console.error(`[limited] ${req.method} on ${show(upstreams[idx])} (HTTP ${r.status}): ${j && j.error ? j.error.message : text.slice(0, 80)}`);
       } catch (e) {
         stats.networkErrors++;
-        if (stats.networkErrors % 5 === 1) console.error(`[network] ${upstreams[idx]}: ${e.message}`);
+        if (stats.networkErrors % 5 === 1) console.error(`[network] ${show(upstreams[idx])}: ${e.message}`);
       }
     }
     await sleep(delay);
@@ -97,6 +108,9 @@ function rewrite(req) {
     const f = { ...p[0] };
     let changed = false;
     if (f.blockHash === undefined) {
+      // a range that starts above the floor (a client polling from lastSeen + 1 while the floor lags the head) would end up with
+      // fromBlock > toBlock after the rewrite: leave such a request to the upstream
+      if (isNum(f.fromBlock) && BigInt(f.fromBlock) > floor) return req;
       if (FLOATING.has(f.toBlock) && f.toBlock !== "finalized" && f.toBlock !== "safe") { f.toBlock = hex(floor); changed = true; }
       if (f.fromBlock === "latest" || f.fromBlock === "pending") { f.fromBlock = hex(floor); changed = true; }
     }
@@ -127,14 +141,17 @@ async function refreshFloor() {
 
 // ---- nonces: a state read pinned to a block cannot see transactions that were sent but not mined yet, so remember
 // the next nonce of every sender we forwarded a transaction for (found via eth_getTransactionByHash).
-const localNonce = new Map();   // lower-case address -> next nonce (BigInt)
+const localNonce = new Map();   // lower-case address -> { next: next nonce (BigInt), at: when it was recorded }
+// An entry only raises the answer for NONCE_TTL_MS: a transaction that the node dropped would otherwise keep the sender at a
+// nonce that is never mined.
+const localNext = (addr) => { const e = localNonce.get(addr); return e && Date.now() - e.at < NONCE_TTL_MS ? e.next : 0n; };
 async function recordSentTx(hash) {
   for (let i = 0; i < 6; i++) {
     const r = await callUpstream({ jsonrpc: "2.0", id: 0, method: "eth_getTransactionByHash", params: [hash] });
     if (r.result && r.result.from) {
       const from = r.result.from.toLowerCase();
       const next = BigInt(r.result.nonce) + 1n;
-      if (next > (localNonce.get(from) || 0n)) localNonce.set(from, next);
+      if (next > localNext(from)) localNonce.set(from, { next, at: Date.now() });
       return;
     }
     await sleep(500);
@@ -151,9 +168,13 @@ function explicitWithinFloor(req) {
     const f = p[0];
     if (!f || typeof f !== "object" || f.blockHash !== undefined) return false;
     const nums = [f.fromBlock, f.toBlock].filter(isNum).map((x) => BigInt(x));
-    return nums.length > 0 && nums.every((n) => n <= floor);
+    return nums.length > 0 && nums.every((n) => n <= floor) && floor - nums.reduce((a, b) => (b > a ? b : a)) <= NEAR_BLOCKS;
   }
-  if (req.method in TAG_INDEX) return isNum(p[TAG_INDEX[req.method]]) && BigInt(p[TAG_INDEX[req.method]]) <= floor;
+  if (req.method in TAG_INDEX) {
+    const t = p[TAG_INDEX[req.method]];
+    // an old block that a pruning node answers "missing trie node" for would otherwise be retried for 30 seconds
+    return isNum(t) && BigInt(t) <= floor && floor - BigInt(t) <= NEAR_BLOCKS;
+  }
   return false;
 }
 
@@ -200,8 +221,11 @@ async function handle(req) {
     // pending = whatever the (possibly stale) node says, the count at the floor block, and what we sent ourselves
     const addr = String(req.params[0]).toLowerCase();
     const [a, b] = await Promise.all([callUpstream(req), pinnedRead({ ...req, params: [req.params[0], "latest"] })]);
-    let best = localNonce.get(addr) || 0n;
-    for (const r of [a, b]) if (r && r.result) { try { const v = BigInt(r.result); if (v > best) best = v; } catch (_) { /* ignore */ } }
+    let best = localNext(addr);
+    let got = false;
+    for (const r of [a, b]) if (r && r.result) { try { const v = BigInt(r.result); got = true; if (v > best) best = v; } catch (_) { /* ignore */ } }
+    // when neither read returned a nonce, "0x0" would be false data (the client would sign with a stale nonce): hand back the error
+    if (!got) { const e = (a && a.error) || (b && b.error) || { code: -32603, message: "proxy: no upstream returned a nonce" }; return { jsonrpc: "2.0", id: req.id, error: e }; }
     return { jsonrpc: "2.0", id: req.id, result: hex(best) };
   }
   return pinnedRead(req);
@@ -224,4 +248,4 @@ const server = http.createServer((req, res) => {
     }
   });
 });
-server.listen(port, "127.0.0.1", () => console.error(`rpc-consistency-proxy ${upstreams.join(" , ")} -> http://127.0.0.1:${port}`));
+server.listen(port, "127.0.0.1", () => console.error(`rpc-consistency-proxy ${upstreams.map(show).join(" , ")} -> http://127.0.0.1:${port}`));
