@@ -4,8 +4,8 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 bad=0
-# well-known PUBLIC values: Anvil/Hardhat account #0 dev key, EIP-1967 implementation / admin storage slots
-ALLOW='ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80|360894a13ba1a3210667c828492db98dca3e2076cc373|b53127684a568b3173ae13b9f8a6016e243e63b6e8ee'
+# well-known PUBLIC values: EIP-1967 implementation / admin storage slots (no private key is allowed, not even a public one)
+ALLOW='360894a13ba1a3210667c828492db98dca3e2076cc373|b53127684a568b3173ae13b9f8a6016e243e63b6e8ee'
 PAT='(^|[^0-9a-fA-F])(0x)?[0-9a-fA-F]{64}([^0-9a-fA-F]|$)'
 hits() { grep -nE "${PAT}" "$1" | grep -vE "${ALLOW}"; }
 while IFS= read -r f; do

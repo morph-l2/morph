@@ -14,13 +14,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MORPH="${MORPH:-$(cd "${ROOT}/../.." && pwd)}"
 L2_RPC="${L2_RPC:-http://127.0.0.1:8545}"
 ORACLE_CONTRACT=0x530000000000000000000000000000000000000F
-DEV_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80   # Anvil #0: public, local-only L2
+DEV_MNEMONIC="test test test test test test test test test test test junk"   # the public Hardhat / Anvil mnemonic: account #0 is pre-funded on this L2
 FUND_DEPLOYER_ETH="${FUND_DEPLOYER_ETH:-100}"
 FUND_ORACLE_ETH="${FUND_ORACLE_ETH:-10}"
 # shellcheck disable=SC1090
 source "${ROOT}/scripts/lib/env.sh"
 set -a; source "${ROOT}/env/secrets.env"; set +a
 export MORPH_CONTRACTS="${MORPH}/contracts"
+# derived here, passed on through the environment only; the key is public and this L2 listens on 127.0.0.1 and holds nothing of value
+DEV_KEY="$(cd "${MORPH}/contracts" && MNEMONIC="${DEV_MNEMONIC}" node -e 'console.log(require("ethers").Wallet.fromMnemonic(process.env.MNEMONIC).privateKey)')"
 
 addr_of() { ( cd "${MORPH}/contracts" && KEY="${!1}" node -e 'console.log(new (require("ethers").Wallet)(process.env.KEY).address)' ); }
 DEPLOYER="$(addr_of DEPLOYER_PRIVATE_KEY)"; ORACLE="$(addr_of L2_GAS_ORACLE_PRIVATE_KEY)"
@@ -30,7 +32,7 @@ say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
 fund() { # fund NAME ADDRESS ETH
   local bal; bal="$(cast balance "$2" --rpc-url "${L2_RPC}")"
   if [[ "${bal}" != "0" ]]; then say "$1 $2 already has L2 balance $(cast from-wei "${bal}") ETH"; return 0; fi
-  cast send "$2" --value "$3ether" --private-key "${DEV_KEY}" --rpc-url "${L2_RPC}" >/dev/null
+  KEY="${DEV_KEY}" node "${ROOT}/scripts/send-tx.js" "${L2_RPC}" "$2" --value-ether "$3" >/dev/null
   bal="$(cast balance "$2" --rpc-url "${L2_RPC}")"
   [[ "${bal}" != "0" ]] || { echo "funding $1 failed" >&2; exit 1; }
   say "$1 $2 funded on L2: $(cast from-wei "${bal}") ETH"

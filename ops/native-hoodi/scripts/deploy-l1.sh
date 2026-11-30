@@ -82,8 +82,6 @@ export ETH_RPC_URL="${RPC_URL}"
 for v in DEPLOYER_PRIVATE_KEY SEQUENCER_PRIVATE_KEY BATCH_SUBMITTER_PRIVATE_KEY; do
   [[ "${!v:-}" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "${v} is not set to a 32-byte hex key in ${SECRETS}" >&2; exit 1; }
 done
-# The publicly known Anvil key must never own a public-chain deployment (hardhat.config.ts refuses it as well).
-[[ "${DEPLOYER_PRIVATE_KEY,,}" != "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" ]] || { echo "DEPLOYER_PRIVATE_KEY is the public Anvil key: use a key only you hold" >&2; exit 1; }
 # the challenger key is optional (older secrets files do not have one); if set it must be well-formed
 [[ -z "${CHALLENGER_PRIVATE_KEY:-}" || "${CHALLENGER_PRIVATE_KEY}" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "CHALLENGER_PRIVATE_KEY in ${SECRETS} is not a 32-byte hex key" >&2; exit 1; }
 
@@ -93,6 +91,9 @@ addr_of() { ( cd "${MORPH}/contracts" && KEY="${!1}" node -e 'console.log(new (r
 DEPLOYER="$(addr_of DEPLOYER_PRIVATE_KEY)"
 SEQUENCER="$(addr_of SEQUENCER_PRIVATE_KEY)"
 SUBMITTER="$(addr_of BATCH_SUBMITTER_PRIVATE_KEY)"
+# The well-known Anvil / Hardhat account #0 has a public key: it must never own a public-chain deployment
+# (hardhat.config.ts refuses it as well).
+[[ "${DEPLOYER,,}" != "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266" ]] || { echo "DEPLOYER_PRIVATE_KEY is the public Anvil key: use a key only you hold" >&2; exit 1; }
 # The challenger is its own account when a key is configured; otherwise the deployer doubles as challenger (older secrets files).
 if [[ -n "${CHALLENGER_PRIVATE_KEY:-}" ]]; then CHALLENGER="$(addr_of CHALLENGER_PRIVATE_KEY)"; else CHALLENGER="${DEPLOYER}"; fi
 # contracts/src/deploy-config/hoodidev.ts reads these; the L2 genesis config gets the deployer address in s00_preflight.
