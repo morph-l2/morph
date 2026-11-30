@@ -11,6 +11,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CTL="${ROOT}/scripts/morph-native.sh"
 L2_RUN="${L2_RUN:-${ROOT}/run/l2}"
+L1_RUN="${L1_RUN:-${ROOT}/run/l1}"     # the deployment under test; morph-native.sh reads the same two variables
 L1_URL="${HOODI_RPC:-https://rpc.hoodi.ethpandaops.io}"
 A=http://127.0.0.1:8545; B=http://127.0.0.1:8645
 # shellcheck disable=SC1090
@@ -93,7 +94,7 @@ T6() { # stop/start the execution client of the producer
 }
 T7() { # stop/start tx-submitter, then wait for the next batch
   preflight T7
-  local R b0; R="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).find(x=>x.name==="Proxy__Rollup").address)' "${ROOT}/run/l1/deployment/hoodidev.json")"
+  local R b0; R="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).find(x=>x.name==="Proxy__Rollup").address)' "${L1_RUN}/deployment/hoodidev.json")"
   b0="$(cast call "${R}" 'lastCommittedBatchIndex()(uint256)' --rpc-url ${L1_URL} | awk '{print $1}')"
   say "T7: stop tx-submitter for 10 s then start it; committed batches before: ${b0}; waiting up to 15 min for the next one"
   "${CTL}" kill tx-submitter >/dev/null; sleep 10; "${CTL}" start tx-submitter >/dev/null
@@ -102,14 +103,18 @@ T7() { # stop/start tx-submitter, then wait for the next batch
 }
 T8() { # everything down, everything up
   preflight T8
-  local h0 mid hash0; h0="$(ha)"; mid="$(( h0 - 5 ))"; hash0="$(hash_at "${A}" "${mid}")"
+  local h0 mid hash0 b0 adv agree; h0="$(ha)"; mid="$(( h0 - 5 ))"; hash0="$(hash_at "${A}" "${mid}")"; b0="$(hb)"
   say "T8: down ALL, wait 15 s, up ALL; node-0 height before: ${h0}; remembering the hash of block ${mid}"
   "${CTL}" down >/dev/null 2>&1; sleep 15; "${CTL}" up >/dev/null 2>&1
   wait_until 300 "node-0 serves RPC again" bash -c "cast block-number --rpc-url ${A} >/dev/null 2>&1"
   wait_until 300 "node-0 produces past ${h0}" bash -c "[[ \$(cast block-number --rpc-url ${A}) -gt ${h0} ]]"; verdict "T8a node-0 continues from its old height, not from 0" $? "(before ${h0}, now $(ha))"
   [[ "$(hash_at "${A}" "${mid}")" == "${hash0}" ]]; verdict "T8b history unchanged after a full stop/start" $?
   all_up; verdict "T8c all processes are running" $?
-  wait_until 900 "node-1 catches up" bash -c "[[ \$(cast block-number --rpc-url ${B}) -gt 0 ]]"; tip_hashes_agree; verdict "T8d node-1 tip hash == node-0" $?
+  # node-1 must advance past the height it had before the stop: an old positive height (its execution client keeps serving old
+  # blocks even when it no longer derives) and an unchanged history would otherwise pass
+  wait_until 900 "node-1 advances past ${b0}" bash -c "[[ \$(cast block-number --rpc-url ${B}) -gt ${b0} ]]"; adv=$?
+  tip_hashes_agree; agree=$?
+  verdict "T8d node-1 advanced past its pre-stop height ${b0} and its tip hash == node-0" $(( adv || agree )) "(now $(hb))"
 }
 
 SEL=("$@"); [[ ${#SEL[@]} -gt 0 ]] || SEL=(T1 T2 T3 T4 T5 T6 T8)

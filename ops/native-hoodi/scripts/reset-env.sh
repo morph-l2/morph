@@ -56,7 +56,18 @@ build_paths() {
   done
 }
 
-alive_any() { local f; for f in "${ROOT}"/run/l2/pids/*.pid; do [[ -f "$f" ]] && kill -0 "$(cat "$f")" 2>/dev/null && return 0; done; return 1; }
+# Every run directory under run/ that has a live process in its pids/ (a stack started with another L2_RUN, for example
+# run/l2-v2, keeps its pid files there). Reset moves all of run/, so all of them have to be seen and stopped first.
+live_l2_dirs() {
+  local d f
+  for d in "${ROOT}"/run/*/; do
+    d="${d%/}"; [[ "$d" == "${ARCH}" ]] && continue
+    for f in "$d"/pids/*.pid; do
+      [[ -f "$f" ]] && kill -0 "$(cat "$f" 2>/dev/null)" 2>/dev/null && { echo "$d"; break; }
+    done
+  done
+}
+alive_any() { [[ -n "$(live_l2_dirs)" ]]; }
 
 # value of a variable in secrets.env without printing anything else
 secret() { ( set -a; source "${SECRETS}"; set +a; printf '%s' "${!1:-}" ); }
@@ -101,7 +112,11 @@ do_plan_or_run() {
 
   echo "== reset-env ${CMD} (timestamp ${ts})"
   echo "-- submitter balance on L1: $(submitter_balance_eth) ETH (threshold ${THRESH})"
-  echo "-- processes: $(alive_any && echo 'RUNNING -> will be stopped with morph-native.sh down' || echo 'none running')"
+  if alive_any; then
+    echo "-- processes: RUNNING in: $(live_l2_dirs | sed "s#^${ROOT}/##" | tr '\n' ' ')-> will be stopped with morph-native.sh down"
+  else
+    echo "-- processes: none running"
+  fi
   echo "-- will move to ${ARCH}/${ts}/ :"
   for p in "${items[@]}"; do printf '     %s  (%s)\n' "${p#"${ROOT}"/}" "$(du -sh "$p" 2>/dev/null | cut -f1)"; done
   [[ "${WITH_BUILD}" -eq 1 ]] || echo "     (build artifacts NOT included: add --with-build)"
@@ -119,8 +134,9 @@ do_plan_or_run() {
     awk -v b="${bal}" -v t="${THRESH}" 'BEGIN{exit !(b+0 > t+0)}' && die "submitter still holds ${bal} ETH (> ${THRESH}): sweep it to the deployer first, or pass --ignore-balance"
   fi
 
-  alive_any && "${CTL}" down
-  alive_any && die "processes still alive after down"
+  local d
+  while IFS= read -r d; do [[ -n "$d" ]] && L2_RUN="$d" "${CTL}" down; done < <(live_l2_dirs)
+  alive_any && die "processes still alive after down: $(live_l2_dirs | tr '\n' ' ')"
   local dest="${ARCH}/${ts}" man
   mkdir -p "${dest}"; man="${dest}/MANIFEST.tsv"; : >"${man}"
   local n=0
