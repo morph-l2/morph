@@ -238,11 +238,13 @@ func TestResolvedRejectsBadResponses(t *testing.T) {
 }
 
 // TestResolvedLive queries a real resolved price service. It is skipped unless
-// TOKEN_PRICE_ORACLE_RESOLVED_PRICE_API_BASE_URL is set.
+// RESOLVED_LIVE_TEST_BASE_URL is set. The variable is deliberately not the one that
+// configures the service, so an environment set up to run the oracle does not send
+// `go test ./...` to a real endpoint.
 func TestResolvedLive(t *testing.T) {
-	baseURL := os.Getenv("TOKEN_PRICE_ORACLE_RESOLVED_PRICE_API_BASE_URL")
+	baseURL := os.Getenv("RESOLVED_LIVE_TEST_BASE_URL")
 	if baseURL == "" {
-		t.Skip("TOKEN_PRICE_ORACLE_RESOLVED_PRICE_API_BASE_URL not set")
+		t.Skip("RESOLVED_LIVE_TEST_BASE_URL not set")
 	}
 	feed, err := NewResolvedPriceFeed(map[uint16]string{
 		1: "eth/" + testResolvedUSDT,
