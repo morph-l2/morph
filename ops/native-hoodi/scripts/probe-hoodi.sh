@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# probe-hoodi.sh — 对 Hoodi 的公共 EL / 信标端点做温和的限流与能力探测(只读,不发交易)。
+# probe-hoodi.sh — a gentle probe of the rate limits and capabilities of the public Hoodi EL / beacon endpoints (read-only, sends no transactions).
 #
-# 用法:probe-hoodi.sh [并发数,默认 20] [轮数,默认 3]
-# 输出:每个端点的 HTTP 状态分布、平均延迟,以及几项 Morph 实际会用到的接口。
-# 注意:对公共服务只做小规模并发,不是压测。
+# Usage: probe-hoodi.sh [concurrency, default 20] [rounds, default 3]
+# Output: per endpoint the distribution of HTTP statuses and the mean latency, plus a few calls that Morph really uses.
+# Note: only small-scale concurrency is used against public services; this is not a load test.
 
 set -uo pipefail
 CONC="${1:-20}"
@@ -27,7 +27,7 @@ summarize() { # summarize FILE -> "codes: 200x20 429x0 ...; avg=..s max=..s"
     s=""; for(k in c) s=s k "x" c[k] " "; printf "%s avg=%.2fs max=%.2fs n=%d\n", s, (n?t/n:0), m, n}' "$1"
 }
 
-echo "== 并发 ${CONC} × ${ROUNDS} 轮"
+echo "== concurrency ${CONC} x ${ROUNDS} rounds"
 for u in "${EL_ENDPOINTS[@]}"; do
   : >"${tmp}/el.txt"
   for _ in $(seq 1 "${ROUNDS}"); do
@@ -47,7 +47,7 @@ for u in "${BEACON_ENDPOINTS[@]}"; do
 done
 
 echo
-echo "== eth_getLogs:区间上限(Morph 的 L1 同步会用)"
+echo "== eth_getLogs: range limit (Morph's L1 sync uses it)"
 for u in "${EL_ENDPOINTS[@]}"; do
   head_hex="$(curl -s -m 15 -X POST "${u}" -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' | sed -E 's/.*"result":"(0x[0-9a-f]+)".*/\1/')"
   head=$((head_hex))
@@ -61,7 +61,7 @@ for u in "${EL_ENDPOINTS[@]}"; do
 done
 
 echo
-echo "== 信标:近期 slot 的 blob_sidecars 连续取 5 个"
+echo "== beacon: blob_sidecars of 5 consecutive recent slots"
 for u in "${BEACON_ENDPOINTS[@]}"; do
   head_slot="$(curl -s -m 15 "${u}/eth/v1/beacon/headers/head" | sed -E 's/.*"slot":"([0-9]+)".*/\1/')"
   ok=0; fail=0

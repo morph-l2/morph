@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
 #
-# deploy-l1.sh — 在 L1(公共 Hoodi,或其 anvil 分叉)上部署 Morph 合约,并生成 L2 创世。
+# deploy-l1.sh — deploy the Morph contracts on L1 (public Hoodi, or an anvil fork of it) and generate the L2 genesis.
 #
-# 对应上游 ops/devnet-morph/devnet/__init__.py 的 devnet_deploy(),但:
-#   - 不调用 docker compose,不改写仓库里被 git 跟踪的 .env / l1.ts(batchHeader 走环境变量 MORPH_BATCH_HEADER)
-#   - 不调用 `hardhat fund`(它会转 100 ETH);提交者资金由 SUBMITTER_FUND_ETH 控制,默认不转
-#   - 每一步幂等:成功后在 $RUN_DIR/state/ 落标记文件,重跑会跳过已完成的步骤
-#   - 私钥只通过环境变量传递,不出现在命令行参数或输出里
+# Counterpart of devnet_deploy() in upstream ops/devnet-morph/devnet/__init__.py, but:
+#   - no docker compose, and it does not rewrite the git-tracked .env / l1.ts (the batchHeader goes through MORPH_BATCH_HEADER)
+#   - no `hardhat fund` (it would send 100 ETH); the submitter's funds are set by SUBMITTER_FUND_ETH, default none
+#   - every step is idempotent: on success it leaves a marker file in $RUN_DIR/state/, and a re-run skips finished steps
+#   - private keys travel through the environment only, never on a command line or in the output
 #
-# 必需环境变量:
-#   RPC_URL   L1 执行层 RPC(Hoodi 或 anvil 分叉),链 ID 必须是 560048
-#   RUN_DIR   本次运行的输出目录(部署产物、创世文件、日志、状态)
-# 可选:
-#   SECRETS            密钥文件,默认 env/secrets.env
-#   WAIT_FINALIZED     1(默认)= 部署完等 L1 finalized 越过当前块;分叉干跑设 0
-#   FINALIZED_TIMEOUT_SEC  等待 finalized 的超时,默认 1800(Hoodi 约需 13 分钟)
-#   SUBMITTER_FUND_ETH 向 batch submitter 转多少 ETH(默认 0 = 不转)
-#   STOP_AFTER         执行到指定步骤后停止,如 s21_batchheader(用于分段验证)
-#   USE_CONSISTENCY_PROXY  auto(默认:RPC 是 https 就启用)/ 1 / 0。启用时在本机起 rpc-consistency-proxy.js,
-#                      所有读都经它转发,解决公共 RPC 多节点造成的"刚上链就读不到"(见 notes/issues.md I-018、I-019)
-#   PROXY_PORT         代理端口,默认 18546
-#   RPC_FALLBACK_URLS  代理的备用上游(逗号分隔),主上游限流或不可达时自动切换。
-#                      默认 0xrpc.io 与 publicnode;设为空字符串则不用备用
+# Required environment:
+#   RPC_URL   L1 execution RPC (Hoodi or an anvil fork); the chain id must be 560048
+#   RUN_DIR   output directory of this run (deployment, genesis files, logs, state)
+# Optional:
+#   SECRETS            secrets file, default env/secrets.env
+#   WAIT_FINALIZED     1 (default) = after deploying wait until L1 finalized has passed the current block; use 0 on a fork
+#   FINALIZED_TIMEOUT_SEC  timeout of that wait, default 1800 (Hoodi needs about 13 minutes)
+#   SUBMITTER_FUND_ETH how much ETH to send to the batch submitter (default 0 = none)
+#   STOP_AFTER         stop after the given step, for example s21_batchheader (to verify in stages)
+#   USE_CONSISTENCY_PROXY  auto (default: on when the RPC is https) / 1 / 0. When on, rpc-consistency-proxy.js is started locally
+#                      and every read goes through it, which fixes the public RPC's "not readable right after it was mined" (notes/issues.md I-018, I-019)
+#   PROXY_PORT         proxy port, default 18546
+#   RPC_FALLBACK_URLS  fallback upstreams of the proxy (comma separated), used when the primary is rate-limited or unreachable.
+#                      Default: 0xrpc.io and publicnode; an empty string disables the fallbacks
 #
-# 退出码:0 成功;1 某步骤失败(日志路径会打印)。
+# Exit code: 0 success; 1 a step failed (the log path is printed).
 
 set -euo pipefail
 

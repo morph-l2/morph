@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 #
-# reset-env.sh — 把本机环境重置到"干净状态",并且可以原样恢复。从不删除任何东西,只 mv。
+# reset-env.sh — put this machine's environment back into a clean state, and be able to restore it exactly. Nothing is ever deleted, only moved (mv).
 #
-# 用法:
-#   reset-env.sh plan    [--with-build] [--new-keys]      只打印会做什么(默认命令,不改任何东西)
-#   reset-env.sh run     [--with-build] [--new-keys] --yes   真正执行
-#   reset-env.sh restore <时间戳> --yes                    把某次 reset 挪走的东西原样挪回
-#   reset-env.sh list                                      列出已有的归档
+# Usage:
+#   reset-env.sh plan    [--with-build] [--new-keys]         only print what would be done (default command, changes nothing)
+#   reset-env.sh run     [--with-build] [--new-keys] --yes   really do it
+#   reset-env.sh restore <timestamp> --yes                  move what one earlier reset moved away back where it was
+#   reset-env.sh list                                       list the existing archives
 #
-# run 做的事(按顺序):
-#   1. 检查 submitter 在 L1 上的余额;高于 SWEEP_THRESHOLD_ETH(默认 0.02)就拒绝,先回收资金再来(--ignore-balance 可跳过)
-#   2. morph-native.sh down(停全部进程)
-#   3. 把 run/ 下的运行数据(l1、l2、失败尝试、测试输出、日志)挪到 run/archive/<时间戳>/
-#   4. --with-build:把二进制和构建产物也挪进去(bin/、go-ethereum/build/bin、node/build/bin、tx-submitter 二进制、
-#      gas-oracle/app/target、contracts 的 node_modules/artifacts/dist/typechain-types)。这些在 git 里都是被忽略的
-#   5. --new-keys:旧 env/secrets.env 挪到 env/archive/secrets-<时间戳>.env,新建一份:deployer 和 RPC 配置原样保留,
-#      sequencer / batch submitter / gas oracle 三个密钥重新生成(私钥不会被打印)
-#   6. 写 run/archive/<时间戳>/MANIFEST.tsv(原路径<TAB>现路径),restore 就靠它
+# What run does (in order):
+#   1. Check the submitter's balance on L1; above SWEEP_THRESHOLD_ETH (default 0.02) it refuses, so recover the funds first (--ignore-balance skips this)
+#   2. morph-native.sh down (stops every process)
+#   3. Move the run data under run/ (l1, l2, failed attempts, test output, logs) to run/archive/<timestamp>/
+#   4. --with-build: also move the binaries and build products (bin/, go-ethereum/build/bin, node/build/bin, the tx-submitter binary,
+#      gas-oracle/app/target, and contracts' node_modules/artifacts/dist/typechain-types). All of these are ignored by git
+#   5. --new-keys: move the old env/secrets.env to env/archive/secrets-<timestamp>.env and create a new one: the deployer key and the RPC settings are kept,
+#      the sequencer / batch submitter / gas oracle keys (and the challenger key, if the file has one) are generated again (private keys are never printed)
+#   6. Write run/archive/<timestamp>/MANIFEST.tsv (original path <TAB> new path); restore relies on it
 #
-# 不碰:仓库里被 git 跟踪的文件、deployer 密钥、notes/ 与 docs、deployments/(部署记录)。
-# 公共 Hoodi 上已部署的合约不受影响(链上的东西没法"清空")。
+# Not touched: files tracked by git, the deployer key, notes/ and docs, deployments/ (deployment records).
+# Contracts already deployed on public Hoodi are not affected (nothing on a chain can be "emptied").
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

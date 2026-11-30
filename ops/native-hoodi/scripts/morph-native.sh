@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
 #
-# morph-native.sh — 用原生进程运行 Morph L2(L1 = 公共 Hoodi),代替上游的 docker compose。
+# morph-native.sh — run the Morph L2 as native processes (L1 = public Hoodi), instead of the upstream docker compose.
 #
-# 进程(启动顺序):
+# Processes (start order):
 #   l1-proxy → morph-el-0 → node-0 → morph-el-1 → node-1 → morph-el-2 → node-2 → tx-submitter → gas-price-oracle
 #   node-2 exists only so that node-0 can be restarted: see notes/issues.md I-028
-#   l1-proxy 是本机的 rpc-consistency-proxy.js:所有进程访问 L1 都走它(限流时切换备用端点、读写一致性),见 notes/issues.md I-018~I-021
-#   node-0 是 tendermint 验证者(出块);node-1 以 layer1 校验模式运行,不启动 tendermint。
-#   可选进程 challenger(不在上面的默认列表里):比对 L1/L2 的 batch 根并在不一致时发起 challengeState。
-#   用 `up challenger` 启动,或在 env/secrets.env 里设 CHALLENGER_ENABLE=1 让 `up` 一并启动。仅监听 127.0.0.1。
+#   l1-proxy is the local rpc-consistency-proxy.js: every process reaches L1 through it (fallback endpoints on rate limits, read-after-write consistency), see notes/issues.md I-018~I-021
+#   node-0 is the Tendermint validator (produces blocks); node-1 runs in layer1 verify mode and starts no Tendermint.
+#   The optional process challenger (not in the default list above) compares the L1 and L2 batch roots and sends challengeState when they differ.
+#   Start it with `up challenger`, or set CHALLENGER_ENABLE=1 in env/secrets.env so that `up` starts it too. It listens on 127.0.0.1 only.
 #
-# 用法:
-#   morph-native.sh setup            生成 tendermint / geth 运行目录(用 deploy-l1.sh 产出的创世文件)
-#   morph-native.sh up [NAME...]     启动全部或指定进程(challenger 需显式指定或设 CHALLENGER_ENABLE=1)
-#   morph-native.sh down             停止全部进程(保留链数据)
-#   morph-native.sh status           进程、L2 高度、L1 同步高度、Rollup 批次
-#   morph-native.sh logs NAME        跟随某个进程的日志
-#   morph-native.sh clean logs       把日志挪到 run/archive/(需先 down)
-#   morph-native.sh clean l2         把 L2 链数据挪到 run/archive/(需先 down)。**会让 L2 与 L1 上的 Rollup 对不上**,见下
-#   morph-native.sh kill NAME        停掉某个进程(不会被自动重启)
-#   morph-native.sh start NAME       启动某个进程
+# Usage:
+#   morph-native.sh setup            create the Tendermint / geth run directories (from the genesis that deploy-l1.sh produced)
+#   morph-native.sh up [NAME...]     start all processes or the named ones (challenger must be named, or CHALLENGER_ENABLE=1)
+#   morph-native.sh down             stop all processes (chain data is kept)
+#   morph-native.sh status           processes, L2 heights, L1 head, Rollup batches
+#   morph-native.sh logs NAME        follow the log of one process
+#   morph-native.sh clean logs       move the logs to run/archive/ (run `down` first)
+#   morph-native.sh clean l2         move the L2 chain data to run/archive/ (run `down` first). **The L2 then no longer matches the Rollup on L1**, see below
+#   morph-native.sh kill NAME        stop one process (it is not restarted)
+#   morph-native.sh start NAME       start one process
 #
-# 路径(可用环境变量改):
-#   L1_RUN  deploy-l1.sh 的输出目录,默认 run/l1(其中 deployment/hoodidev.json、genesis/、state/start-block.dec)
-#   L2_RUN  本脚本的运行目录,默认 run/l2
+# Paths (can be changed with environment variables):
+#   L1_RUN  output directory of deploy-l1.sh, default run/l1 (with deployment/hoodidev.json, genesis/, state/start-block.dec)
+#   L2_RUN  run directory of this script, default run/l2
 #
-# 密钥取自 env/secrets.env,只经环境变量传给子进程,不出现在命令行参数里。
+# Keys are read from env/secrets.env and reach the child processes through the environment only, never on a command line.
 
 set -euo pipefail
 

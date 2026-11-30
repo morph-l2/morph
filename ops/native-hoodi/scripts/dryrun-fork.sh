@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# dryrun-fork.sh — P2-5:在 Hoodi 的 anvil 分叉上把 deploy-l1.sh 完整干跑一遍,量出真实的 gas / ETH 需求。
+# dryrun-fork.sh — P2-5: rehearse the whole deploy-l1.sh on an anvil fork of Hoodi and measure the real gas / ETH need.
 #
-# anvil 从公共 Hoodi 分叉出一个本地链(链 ID 560048),给 deployer / submitter 凭空设置余额;
-# 部署只发生在本地分叉里,**不会向公共 Hoodi 发送任何交易,也不花任何测试币**。
+# anvil forks a local chain (chain id 560048) from public Hoodi and sets the deployer / submitter balances out of thin air;
+# the deployment happens inside the local fork only: **no transaction is sent to public Hoodi and no testnet coin is spent**.
 #
-# 用法:dryrun-fork.sh [RUN_DIR]     (默认 run/dryrun-<时间戳>)
-# 环境:FORK_URL 默认 https://rpc.hoodi.ethpandaops.io;PORT 默认 18545
+# Usage: dryrun-fork.sh [RUN_DIR]     (default run/dryrun-<timestamp>)
+# Environment: FORK_URL defaults to https://rpc.hoodi.ethpandaops.io; PORT defaults to 18545
 #
-# 退出时会停掉自己启动的 anvil(按 pid 文件)。
+# On exit it stops the anvil it started (by its pid file).
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""setup-nodes.py — 生成 2 节点(单序列器)Morph L2 的本地运行目录,不依赖 Docker。
+"""setup-nodes.py — create the local run directories of a 2-node (single sequencer) Morph L2, without Docker.
 
-改编自上游 ops/devnet-morph/devnet/setup_nodes.py,差异:
-  - 只做 node-0(tendermint 验证者,出块)和 node-1(layer1 校验模式,不启动 tendermint)两个节点
-  - 所有路径落在 --run-dir 下;所有主机名换成 127.0.0.1;端口按 PLAN.md 第 6 节分开
-  - 不依赖 PATH 里的 tendermint,用 --tendermint 指定全路径
-  - 同时初始化两个 morph-geth 的数据目录(geth init)并放好 nodekey / static-nodes.json
+Adapted from upstream ops/devnet-morph/devnet/setup_nodes.py. Differences:
+  - only node-0 (Tendermint validator, produces blocks) and node-1 (layer1 verify mode, no Tendermint)
+  - every path is under --run-dir; every hostname is 127.0.0.1; the ports are split as in PLAN.md section 6
+  - does not rely on a tendermint on PATH: the full path is given with --tendermint
+  - also initialises the data directories of both morph-geth instances (geth init) and places nodekey / static-nodes.json
 
-输出(都在 --run-dir 下):
-  nodes/node0, nodes/node1      tendermint / morphnode 的 home
-  el0, el1                      morph-geth 的 datadir(已 init)
-  jwt-secret.txt                引擎 API 的 JWT
-幂等:目标目录已存在则拒绝覆盖(不删除任何东西,换一个 --run-dir 或自行处理)。
+Output (all under --run-dir):
+  nodes/node0, nodes/node1      Tendermint / morphnode home directories
+  el0, el1                      morph-geth data directories (already initialised)
+  jwt-secret.txt                JWT of the engine API
+Idempotent: it refuses to overwrite an existing target directory (nothing is deleted; use another --run-dir or deal with it yourself).
 """
 import argparse
 import base64
@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 
-# 端口规划(PLAN.md 第 6 节)
+# Port plan (PLAN.md section 6)
 EL = {
     "el0": dict(http=8545, ws=8546, authrpc=8551, p2p=30303, metrics=6060),
     "el1": dict(http=8645, ws=8646, authrpc=8651, p2p=30304, metrics=6061),
@@ -32,7 +32,7 @@ NODE0 = dict(p2p=26656, rpc=26657, prometheus=26660)
 
 
 def node_id(node_key_path):
-    """tendermint 节点 ID = sha256(ed25519 公钥)前 20 字节;私钥 = seed(32) || pubkey(32)。"""
+    """Tendermint node ID = the first 20 bytes of sha256(ed25519 public key); private key = seed(32) || pubkey(32)."""
     with open(node_key_path) as f:
         priv = json.load(f)["priv_key"]["value"]
     return hashlib.sha256(base64.b64decode(priv)[32:]).hexdigest()[:40]
@@ -45,11 +45,11 @@ def run(cmd, **kw):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--morph", required=True, help="Morph 仓库根目录")
-    ap.add_argument("--run-dir", required=True, help="输出目录(必须不存在或为空)")
-    ap.add_argument("--genesis", required=True, help="L2 创世文件 genesis-l2.json")
-    ap.add_argument("--tendermint", required=True, help="tendermint 二进制的全路径")
-    ap.add_argument("--geth", required=True, help="morph-geth 二进制的全路径")
+    ap.add_argument("--morph", required=True, help="root directory of the Morph repository")
+    ap.add_argument("--run-dir", required=True, help="output directory (must not exist, or be empty)")
+    ap.add_argument("--genesis", required=True, help="L2 genesis file genesis-l2.json")
+    ap.add_argument("--tendermint", required=True, help="full path of the tendermint binary")
+    ap.add_argument("--geth", required=True, help="full path of the morph-geth binary")
     a = ap.parse_args()
 
     docker_dir = os.path.join(a.morph, "ops", "docker")
