@@ -56,11 +56,11 @@ Ports used on 127.0.0.1 (stop other local devnets first): 18546, 8545/8546/8551,
 
 ## 3. From zero to a running chain
 
-All commands from this directory (`ops/native-hoodi/`).
+All commands from this directory (`ops/native-hoodi/`); the submodule command in step 1 is the exception: it names the repository root with `-C ../..`.
 
 ```bash
 # 1. fetch the go-ethereum submodule (empty after a plain clone), then build all binaries into ./bin (about 5-10 minutes the first time)
-git submodule update --init go-ethereum
+git -C ../.. submodule update --init go-ethereum
 scripts/build-all.sh
 
 # 2. keys: your funded deployer key (it becomes the owner of everything; the public Anvil key is refused) + four generated ones (sequencer, batch submitter, gas oracle, challenger). Prints

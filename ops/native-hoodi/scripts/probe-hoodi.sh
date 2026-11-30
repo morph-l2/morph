@@ -69,7 +69,7 @@ for u in "${EL_ENDPOINTS[@]}"; do
 done
 
 echo
-echo "== beacon: blob_sidecars of 5 consecutive recent slots"
+echo "== beacon: blob_sidecars of 5 recent slots, 8 slots apart"
 for u in "${BEACON_ENDPOINTS[@]}"; do
   head_slot="$(curl -s -m 15 "${u}/eth/v1/beacon/headers/head" | sed -E 's/.*"slot":"([0-9]+)".*/\1/')"
   if [[ ! "${head_slot}" =~ ^[0-9]+$ ]]; then printf '  %-52s no usable head slot: skipped\n' "${u}"; continue; fi

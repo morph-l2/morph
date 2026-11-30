@@ -121,9 +121,9 @@ do_plan_or_run() {
   for p in "${items[@]}"; do printf '     %s  (%s)\n' "${p#"${ROOT}"/}" "$(du -sh "$p" 2>/dev/null | cut -f1)"; done
   [[ "${WITH_BUILD}" -eq 1 ]] || echo "     (build artifacts NOT included: add --with-build)"
   if [[ "${NEW_KEYS}" -eq 1 ]]; then
-    echo "-- keys: env/secrets.env -> env/archive/secrets-${ts}.env ; new secrets.env keeps deployer + RPC settings, regenerates sequencer / submitter / gas-oracle keys"
+    echo "-- keys: env/secrets.env -> env/archive/secrets-${ts}.env ; new secrets.env keeps deployer + RPC settings, regenerates the sequencer / submitter / gas-oracle keys (and the challenger key, if the file has one)"
   else
-    echo "-- keys: unchanged (add --new-keys to regenerate sequencer / submitter / oracle)"
+    echo "-- keys: unchanged (add --new-keys to regenerate sequencer / submitter / oracle / challenger keys)"
   fi
   [[ "${CMD}" == plan ]] && { echo "== plan only; nothing was changed. Re-run as: reset-env.sh run ... --yes"; return 0; }
 

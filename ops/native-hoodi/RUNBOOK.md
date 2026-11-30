@@ -24,7 +24,7 @@ A private Morph L2 (chain id 53077) runs on this machine as native processes (no
 ## 2. Prerequisites
 
 - The build environment is in section 2 of the README. Every script checks the toolchain through `scripts/lib/env.sh`; when a tool is not on PATH, point the environment variable `MORPH_ENV_FILE` at a file that sets PATH. When you call `cast` by hand, make sure it is on PATH yourself.
-- `go-ethereum` is a git submodule and is empty after a plain clone: run `git submodule update --init go-ethereum` once before `scripts/build-all.sh`.
+- `go-ethereum` is a git submodule and is empty after a plain clone: run `git -C ../.. submodule update --init go-ethereum` (from `ops/native-hoodi/`; the submodule lives at the repository root) once before `scripts/build-all.sh`.
 - The binaries are in `bin/`: `morph-geth/geth`, `morphnode/morphnode`, `morphnode/tendermint`, `tx-submitter/tx-submitter`, `gas-oracle/app`, `challenger/challenger` (`build-all.sh` builds them all; versions in `notes/versions.md`).
 - The keys are in `env/secrets.env` (mode 600, **never commit it or paste it anywhere**); the template is `env/hoodi.env.example`. Five roles: deployer, sequencer, batch submitter, gas oracle, challenger (optional). You supply the deployer key; `scripts/init-secrets.sh` generates the other four, new ones every run.
 
@@ -63,7 +63,7 @@ The geth metrics ports start at 6160 because 6060 is already taken in some envir
 
 ## 5. From zero
 
-1. `git submodule update --init go-ethereum`, then `scripts/build-all.sh`: build every binary and install the contracts' dependencies.
+1. `git -C ../.. submodule update --init go-ethereum`, then `scripts/build-all.sh`: build every binary and install the contracts' dependencies.
 2. `DEPLOYER_PRIVATE_KEY=0x... scripts/init-secrets.sh`: write `env/secrets.env` with your deployer key and four generated keys, and print the addresses. Get Hoodi test coins for the **deployer** address (it pays for the deployment and sends funds on to the batch submitter and the challenger).
 3. Deploy the L1 contracts and generate the L2 genesis:
    ```bash
@@ -146,7 +146,7 @@ A successful challenge is a real transaction: it locks the deposit (`challengeDe
 
 ## 10. Reset and deployment records (added 2026-11-19, the whole flow has been redone once)
 
-- `scripts/reset-env.sh plan|run|restore|list`: archives the run data (and optionally the build products with `--with-build`, and the keys with `--new-keys`) with `mv` into `run/archive/<timestamp>/`; `restore` moves everything back as it was. Nothing is deleted. It refuses to run when the submitter holds more than 0.02 ETH on L1; first move the money back to the deployer with `scripts/sweep-submitter.sh` (run `down` first).
+- `scripts/reset-env.sh plan|run|restore|list`: archives the run data (and optionally the build products with `--with-build`, and the keys with `--new-keys`) with `mv` into `run/archive/<timestamp>/`; `restore` moves the archived run data (and build products) back as it was, but it does not overwrite the current `env/secrets.env`: after a reset with `--new-keys`, copy the matching `env/archive/secrets-<timestamp>.env` back yourself before starting the old deployment (restore prints where it is). Nothing is deleted. It refuses to run when the submitter holds more than 0.02 ETH on L1; first move the money back to the deployer with `scripts/sweep-submitter.sh` (run `down` first).
 - `scripts/export-deployment.sh NAME`: stores the contract addresses, the genesis files, the account addresses (no private keys), the versions and the test output of a deployment in `deployments/NAME/`. Export before resetting.
 - Existing records: `deployments/devnet-1/` (old), `deployments/devnet-2/` (current).
 - Order of a redo: sweep, export the old deployment, `reset-env run --with-build --new-keys`, `build-all`, `deploy-l1` (about 43 minutes, of which `s30_initialize` takes about 20), `verify-l1`, `setup`, `up`, `l2-bootstrap`, then the deposit / withdrawal / restart tests.
