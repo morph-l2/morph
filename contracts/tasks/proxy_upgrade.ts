@@ -350,6 +350,103 @@ task("upgradeRollupProxy")
     })
 
 /*
+One-time switch of an existing Rollup to the per-batch storage ring. The task
+checks the preconditions, deploys the new implementation, and calls
+ProxyAdmin.upgradeAndCall with initialize5() in the same transaction. Batches
+committed before the upgrade keep their data in the legacy mappings until they
+are finalized, so submissions do not have to stop.
+*/
+task("upgradeRollupBatchRing")
+    .addParam("proxyadminaddr")
+    .addParam("rollupproxyaddr")
+    .setAction(async (taskArgs, hre) => {
+        if (
+            !hre.ethers.utils.isAddress(taskArgs.proxyadminaddr) ||
+            !hre.ethers.utils.isAddress(taskArgs.rollupproxyaddr) ||
+            taskArgs.proxyadminaddr === hre.ethers.constants.AddressZero ||
+            taskArgs.rollupproxyaddr === hre.ethers.constants.AddressZero
+        ) {
+            throw new Error("invalid ProxyAdmin or Rollup address")
+        }
+
+        const ProxyAdminFactory = await hre.ethers.getContractFactory("ProxyAdmin")
+        const proxyAdmin = ProxyAdminFactory.attach(taskArgs.proxyadminaddr)
+        const RollupFactory = await hre.ethers.getContractFactory("Rollup")
+        const rollup = await hre.ethers.getContractAt("Rollup", taskArgs.rollupproxyaddr)
+        const layer2ChainID = await rollup.LAYER_2_CHAIN_ID()
+
+        // An implementation that predates the ring has no batchRingStartIndex getter.
+        let ringStart = hre.ethers.BigNumber.from(0)
+        try {
+            ringStart = hre.ethers.BigNumber.from(await rollup.batchRingStartIndex())
+        } catch {
+            // not started
+        }
+        if (!ringStart.isZero()) {
+            throw new Error(`Rollup batch ring already started at batch ${ringStart}`)
+        }
+
+        // initialize5 makes initialize4 unusable, so the Submitter cutover must be done already.
+        try {
+            const submitter = await hre.ethers.getContractAt("Submitter", await rollup.submitterContract())
+            const configuredRollup: string = await submitter.rollupContract()
+            if (configuredRollup.toLowerCase() !== taskArgs.rollupproxyaddr.toLowerCase()) {
+                throw new Error(`Submitter is configured for Rollup ${configuredRollup}`)
+            }
+        } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error)
+            throw new Error(`Rollup Submitter preflight failed: ${reason}`)
+        }
+
+        const lastCommitted = await rollup.lastCommittedBatchIndex()
+        const lastFinalized = await rollup.lastFinalizedBatchIndex()
+        // A reverted batch keeps its blob versioned hash in the legacy mapping. It has to be committed
+        // again before its index moves to the ring.
+        const nextBatchIndex = lastCommitted.add(1)
+        if ((await rollup.batchBlobVersionedHashes(nextBatchIndex)) !== hre.ethers.constants.HashZero) {
+            throw new Error(`Rollup batch ${nextBatchIndex} was reverted and must be committed again first`)
+        }
+
+        const rollupNewImpl = await RollupFactory.deploy(layer2ChainID)
+        await rollupNewImpl.deployed()
+        console.log("new rollupNewImpl contract address: ", rollupNewImpl.address)
+
+        // The first batch in the ring can only be committed while fewer than BATCH_RING_SIZE - 1
+        // batches await finalization.
+        const ringSize = await rollupNewImpl.BATCH_RING_SIZE()
+        if (lastCommitted.sub(lastFinalized).gte(ringSize.sub(1))) {
+            throw new Error(
+                `Rollup has ${lastCommitted.sub(lastFinalized)} unfinalized batches, the ring holds ${ringSize.sub(1)}`
+            )
+        }
+
+        const initializer = RollupFactory.interface.encodeFunctionData("initialize5")
+        const res = await proxyAdmin.upgradeAndCall(taskArgs.rollupproxyaddr, rollupNewImpl.address, initializer)
+        const rec = await res.wait()
+
+        // Batches may have been committed between the preflight and the upgrade.
+        const configuredRingStart = hre.ethers.BigNumber.from(await rollup.batchRingStartIndex())
+        const committedAtUpgrade = await rollup.lastCommittedBatchIndex({ blockTag: rec.blockNumber })
+        if (configuredRingStart.lt(nextBatchIndex) || configuredRingStart.gt(committedAtUpgrade.add(1))) {
+            throw new Error(
+                `Rollup batch ring verification failed: start=${configuredRingStart} ` +
+                    `committed before=${lastCommitted} committed at upgrade=${committedAtUpgrade}`
+            )
+        }
+        const configuredChainID = await rollup.LAYER_2_CHAIN_ID()
+        if (!configuredChainID.eq(layer2ChainID)) {
+            throw new Error(
+                `Rollup L2 chain ID verification failed: expected=${layer2ChainID} actual=${configuredChainID}`
+            )
+        }
+        console.log(
+            `upgrade Rollup and start the batch ring ${rec.status === 1}; ` +
+                `ringStart=${configuredRingStart} ringSize=${ringSize} finalized=${lastFinalized} ` +
+                `l2ChainID=${configuredChainID}`
+        )
+    })
+
+/*
 Proxy__GasOracle
 
 EnableCurie

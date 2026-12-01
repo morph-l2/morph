@@ -38,6 +38,21 @@ and calls `ProxyAdmin.upgradeAndCall(initialize4)` atomically:
 --submitteroperatoraddr <active-operator> --expectedcutoverbatchindex <K> \
 --network <l1-network>`
 
+For the one-time switch of an existing Rollup to the per-batch storage ring, use
+`upgradeRollupBatchRing`. Batches committed before the upgrade keep their data in
+the legacy mappings until they are finalized, so submissions, challenges, and
+finalization do not have to stop. The task requires that the Rollup has already
+been cut over to the Submitter, that the ring has not been started, that no
+reverted batch is waiting to be committed again, and that fewer than
+`BATCH_RING_SIZE - 1` batches await finalization. It reads the L2 chain ID from
+the existing Rollup, deploys the replacement with that value, and calls
+`ProxyAdmin.upgradeAndCall(initialize5)` atomically:
+
+`yarn hardhat upgradeRollupBatchRing --proxyadminaddr <proxy-admin> \
+--rollupproxyaddr <rollup-proxy> --network <l1-network>`
+
+A new deployment starts the ring in `initialize` and does not need this task.
+
 For a new deployment, the `register` task reads `batchSubmitterAddresses` from
 the selected deployment configuration and does not require operator private
 keys. The owner authorizes each configured work or backup submitter and calls
