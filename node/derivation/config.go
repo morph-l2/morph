@@ -48,6 +48,16 @@ const (
 	// configured below finalized.
 	DefaultReorgCheckDepth = uint64(64)
 
+	// DefaultBatchRetentionBlocks is how many of the most recently derived L2
+	// blocks stay covered by retained batch records (see l2_block_loss.go).
+	// It has to exceed what the execution client can lose on an unclean stop.
+	// morph-reth acknowledges a block before persisting it and, with its
+	// default engine settings (memory-block-buffer-target 5,
+	// persistence-backpressure-threshold 16), holds at most ~21 blocks in
+	// memory only; 128 leaves ample margin. Deployments that raise those reth
+	// settings must raise --derivation.batch-retention-blocks with them.
+	DefaultBatchRetentionBlocks = uint64(128)
+
 	// DefaultConfirmations: rationale lives on the L1.Confirmations field
 	// in DefaultConfig() — fixed-depth (latest-N) paired with the SPEC-005
 	// §4.7.6 reorg detector, not a chain tag.
@@ -81,6 +91,7 @@ type Config struct {
 	FetchBlockRange       uint64          `json:"fetch_block_range"`
 	VerifyMode            string          `json:"verify_mode"`
 	ReorgCheckDepth       uint64          `json:"reorg_check_depth"`
+	BatchRetentionBlocks  uint64          `json:"batch_retention_blocks"`
 	MetricsPort           uint64          `json:"metrics_port"`
 }
 
@@ -115,12 +126,13 @@ func DefaultConfig() *Config {
 			// --derivation.confirmations=-4 (safe) or -3 (finalized) explicitly.
 			Confirmations: DefaultConfirmations,
 		},
-		PollInterval:        DefaultPollInterval,
-		LogProgressInterval: DefaultLogProgressInterval,
-		FetchBlockRange:     DefaultFetchBlockRange,
-		VerifyMode:          DefaultVerifyMode,
-		ReorgCheckDepth:     DefaultReorgCheckDepth,
-		L2:                  new(types.L2Config),
+		PollInterval:         DefaultPollInterval,
+		LogProgressInterval:  DefaultLogProgressInterval,
+		FetchBlockRange:      DefaultFetchBlockRange,
+		VerifyMode:           DefaultVerifyMode,
+		ReorgCheckDepth:      DefaultReorgCheckDepth,
+		BatchRetentionBlocks: DefaultBatchRetentionBlocks,
+		L2:                   new(types.L2Config),
 	}
 }
 
@@ -209,6 +221,13 @@ func (c *Config) SetCliContext(ctx *cli.Context) error {
 	}
 	if c.ReorgCheckDepth == 0 {
 		c.ReorgCheckDepth = DefaultReorgCheckDepth
+	}
+
+	if ctx.GlobalIsSet(flags.DerivationBatchRetentionBlocks.Name) {
+		c.BatchRetentionBlocks = ctx.GlobalUint64(flags.DerivationBatchRetentionBlocks.Name)
+	}
+	if c.BatchRetentionBlocks == 0 {
+		c.BatchRetentionBlocks = DefaultBatchRetentionBlocks
 	}
 
 	l2EthAddr := ctx.GlobalString(flags.L2EthAddr.Name)

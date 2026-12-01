@@ -25,6 +25,7 @@ import (
 	"morph-l2/bindings/bindings"
 	"morph-l2/bindings/predeploys"
 	nodecommon "morph-l2/node/common"
+	"morph-l2/node/db"
 	"morph-l2/node/sync"
 	"morph-l2/node/types"
 )
@@ -64,6 +65,9 @@ type Derivation struct {
 	logProgressInterval time.Duration
 	verifyMode          string // SPEC-005 section 4.2: "layer1" or "local" (default); bound at startup, never switches.
 	reorgCheckDepth     uint64 // SPEC-005 section 4.7.6: how far back to scan for L1 hash divergence each poll.
+	// batchRetentionBlocks is how many of the most recently derived L2 blocks
+	// stay covered by retained batch records; see l2_block_loss.go.
+	batchRetentionBlocks uint64
 
 	// lastObservedL2Latest caches the L2 head observed at the previous
 	// derivationBlock pull, used by the Path B entry-point dispatcher
@@ -156,6 +160,7 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 		logProgressInterval:   cfg.LogProgressInterval,
 		verifyMode:            cfg.VerifyMode,
 		reorgCheckDepth:       cfg.ReorgCheckDepth,
+		batchRetentionBlocks:  cfg.BatchRetentionBlocks,
 		tagAdvancer:           tagAdv,
 		metrics:               metrics,
 		l1BeaconClient:        l1BeaconClient,
@@ -299,6 +304,16 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 	}
 	l2Grew := currentL2Latest > d.lastObservedL2Latest
 	d.lastObservedL2Latest = currentL2Latest
+
+	// Layer1 mode has no second block source, so an execution client that
+	// came back below the derived head must be caught here, before the next
+	// batch fails to connect. Local mode backfills missing blocks over P2P.
+	if d.verifyMode == VerifyModeLayer1 && d.recoverL2BlockLoss(currentL2Latest) {
+		return
+	}
+
+	// Batches derived in this poll, recorded together with the cursor advance.
+	var derivedBatches []*db.DerivationBatch
 
 	for _, lg := range logs {
 		var (
@@ -469,6 +484,12 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 				return
 			}
 			d.logger.Info("batch derivation complete", "batch_index", batchInfo.batchIndex, "currentBatchEndBlock", lastHeader.Number.Uint64())
+			derivedBatches = append(derivedBatches, &db.DerivationBatch{
+				L1BlockNumber:    batchInfo.l1BlockNumber,
+				BatchIndex:       batchInfo.batchIndex,
+				FirstBlockNumber: batchInfo.firstBlockNumber,
+				LastBlockNumber:  batchInfo.lastBlockNumber,
+			})
 			d.metrics.SetL2DeriveHeight(lastHeader.Number.Uint64())
 			d.metrics.SetSyncedBatchIndex(batchInfo.batchIndex)
 		default:
@@ -518,7 +539,7 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 		return
 	}
 
-	d.db.WriteLatestDerivationL1Height(end)
+	d.commitProgress(end, derivedBatches)
 	d.metrics.SetL1SyncHeight(end)
 	d.logger.Info("write latest derivation l1 height success", "l1BlockNumber", end)
 }
