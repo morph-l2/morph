@@ -859,6 +859,41 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         }
     }
 
+    function test_cutover_whileARevertRequestIsPending() public {
+        _commit(1);
+        _commit(2);
+        hevm.deal(bob, CHALLENGE_DEPOSIT);
+        bytes32 batchHash = rollup.committedBatches(1);
+        hevm.prank(bob);
+        rollup.challengeState{value: CHALLENGE_DEPOSIT}(1, batchHash);
+
+        // Nobody proves batch 1 in time: the challenger wins and the batch has to be reverted.
+        hevm.warp(block.timestamp + proofWindow + 1);
+        hevm.prank(alice);
+        rollup.proveState(_headerOf(1), hex"deadbeef");
+        assertEq(rollup.revertReqIndex(), 1);
+
+        _startRing();
+        assertEq(rollup.batchRingStartIndex(), 3);
+        assertEq(rollup.revertReqIndex(), 1);
+
+        _revertFrom(1);
+        assertEq(rollup.revertReqIndex(), 0);
+        assertEq(rollup.highestRevertedBatchIndex(), 2);
+
+        // The timeout slashed and removed the submitter.
+        _registerAndStakeSubmitter(alice);
+
+        // Batch 1 and 2 go back to the legacy mappings, batch 3 is the first one in the ring.
+        _commitState(1, bytes32(uint256(0xa1)));
+        _commitState(2, bytes32(uint256(0xa2)));
+        _commit(3);
+        for (uint256 i = 1; i <= 3; i++) {
+            _assertBatchData(i);
+            _finalize(i);
+        }
+    }
+
     /*//////////////////////////////////////////////////////////////
                     Upgraded without starting the ring
     //////////////////////////////////////////////////////////////*/
