@@ -1378,6 +1378,8 @@ contract RollupSubmitterUpgradeTest is L1MessageBaseTest {
     function test_initialize4IsAtomicThroughProxyAdminAndRunsOnce() public {
         uint256 expectedCutoverBatchIndex = 7;
         Rollup nextImplementation = new Rollup(layer2ChainID);
+        // A deployment that has not gone through the Submitter cutover predates the batch ring too.
+        hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(0));
         bytes32 batchDataBase = keccak256(abi.encode(uint256(0), BATCH_DATA_STORE_SLOT));
         bytes32 legacyOwnerSlot = bytes32(uint256(batchDataBase) + 3);
         bytes32 legacyValue = bytes32(uint256(0xAABBCC));

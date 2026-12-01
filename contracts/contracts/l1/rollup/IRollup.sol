@@ -128,6 +128,10 @@ interface IRollup {
         address indexed oldAddr, address indexed newAddr, uint256 indexed legacyCutoverBatchIndex
     );
 
+    /// @notice Emitted when the per-batch data of new batches starts being kept in the storage ring.
+    /// @param startBatchIndex The first batch index whose per-batch data is kept in the ring.
+    event BatchRingStarted(uint256 indexed startBatchIndex);
+
     /// @notice Emitted when the state of Challenge is updated.
     /// @param batchIndex       The index of the batch.
     /// @param challenger       The address of challenger.
