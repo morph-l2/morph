@@ -424,13 +424,27 @@ task("upgradeRollupBatchRing")
         const res = await proxyAdmin.upgradeAndCall(taskArgs.rollupproxyaddr, rollupNewImpl.address, initializer)
         const rec = await res.wait()
 
-        // Batches may have been committed between the preflight and the upgrade.
+        // Batches may have been committed between the preflight and the upgrade, and committed or
+        // reverted after it, so the start index is checked against the event of this transaction.
+        const ringStarted = rec.logs
+            .filter((log) => log.address.toLowerCase() === taskArgs.rollupproxyaddr.toLowerCase())
+            .map((log) => {
+                try {
+                    return RollupFactory.interface.parseLog(log)
+                } catch {
+                    return undefined
+                }
+            })
+            .find((parsed) => parsed?.name === "BatchRingStarted")
         const configuredRingStart = hre.ethers.BigNumber.from(await rollup.batchRingStartIndex())
-        const committedAtUpgrade = await rollup.lastCommittedBatchIndex({ blockTag: rec.blockNumber })
-        if (configuredRingStart.lt(nextBatchIndex) || configuredRingStart.gt(committedAtUpgrade.add(1))) {
+        if (
+            !ringStarted ||
+            !configuredRingStart.eq(ringStarted.args.startBatchIndex) ||
+            configuredRingStart.lt(nextBatchIndex)
+        ) {
             throw new Error(
                 `Rollup batch ring verification failed: start=${configuredRingStart} ` +
-                    `committed before=${lastCommitted} committed at upgrade=${committedAtUpgrade}`
+                    `event=${ringStarted?.args.startBatchIndex} committed before=${lastCommitted}`
             )
         }
         const configuredChainID = await rollup.LAYER_2_CHAIN_ID()
