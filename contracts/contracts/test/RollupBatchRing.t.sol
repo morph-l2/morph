@@ -831,6 +831,34 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         }
     }
 
+    function test_cutover_whileABatchIsChallenged() public {
+        _commit(1);
+        _commit(2);
+        hevm.deal(bob, CHALLENGE_DEPOSIT);
+        bytes32 batchHash = rollup.committedBatches(1);
+        hevm.prank(bob);
+        rollup.challengeState{value: CHALLENGE_DEPOSIT}(1, batchHash);
+
+        _startRing();
+        assertTrue(rollup.inChallenge());
+
+        // A batch committed during the challenge cannot be finalized before the challenge ends.
+        _commit(3);
+        (uint256 originTimestamp, uint256 finalizeTimestamp, , ) = rollup.batchDataStore(3);
+        assertEq(finalizeTimestamp, originTimestamp + finalizationPeriodSeconds + proofWindow);
+
+        // The challenged batch is still in the legacy mappings and can be defended.
+        _mockVerifierForProof();
+        hevm.prank(alice);
+        rollup.proveState(_headerOf(1), hex"deadbeef");
+        assertFalse(rollup.inChallenge());
+        assertEq(rollup.revertReqIndex(), 0);
+
+        for (uint256 i = 1; i <= 3; i++) {
+            _finalize(i);
+        }
+    }
+
     /*//////////////////////////////////////////////////////////////
                     Upgraded without starting the ring
     //////////////////////////////////////////////////////////////*/
