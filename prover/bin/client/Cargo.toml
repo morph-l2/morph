@@ -10,7 +10,6 @@ sp1-zkvm = { workspace = true }
 
 anyhow = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 # workspace
 prover-executor-client = { workspace = true }

@@ -1,16 +1,15 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     marker::PhantomData,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use alloy_consensus::{BlockHeader, Header};
-use alloy_primitives::{StorageKey, U256, map::HashMap};
+use alloy_primitives::{Bytes, StorageKey, U256, map::HashMap};
 use alloy_provider::{Network, Provider, network::BlockResponse};
 use alloy_rpc_types::BlockId;
 use async_trait::async_trait;
-use prover_mpt::EthereumState;
 use reth_storage_errors::{db::DatabaseError, provider::ProviderError};
 use revm::{
     database::{BundleState, DatabaseRef},
@@ -19,10 +18,7 @@ use revm::{
 };
 use tokio::time::sleep;
 
-use crate::{
-    account_proof::{EIP1186AccountProofResponseCompat, eip1186_proof_to_account_proof},
-    error::RpcDbError,
-};
+use crate::{account_proof::EIP1186AccountProofResponseCompat, error::RpcDbError};
 
 /// A database that fetches data from a [Provider] over a [Transport].
 #[derive(Debug, Clone)]
@@ -238,10 +234,14 @@ impl<P: Provider<N> + Clone, N: Network> DatabaseRef for BasicRpcDb<P, N> {
 
 #[async_trait]
 pub trait RpcDb<N: Network>: DatabaseRef {
-    async fn state(&self, bundle_state: &BundleState) -> Result<EthereumState, RpcDbError>;
+    /// Returns the raw RLP trie nodes needed to execute the block and apply `bundle_state`.
+    ///
+    /// This is incomplete: a removal that collapses a branch onto a sibling *branch* node needs
+    /// the preimage of that sibling, which neither proof contains.
+    async fn state(&self, bundle_state: &BundleState) -> Result<Vec<Bytes>, RpcDbError>;
 
-    /// Gets all account bytecodes.
-    fn bytecodes(&self) -> Vec<Bytecode>;
+    /// Gets all raw (non-empty) account bytecodes.
+    fn bytecodes(&self) -> Vec<Bytes>;
 
     // Fetches the parent headers needed to constrain the BLOCKHASH opcode.
     async fn ancestor_headers(&self) -> Result<Vec<Header>, RpcDbError>;
@@ -253,14 +253,13 @@ where
     P: Provider<N> + Clone,
     N: Network,
 {
-    /// Assemble the EthereumState from the current database state.
-    async fn state(&self, bundle_state: &BundleState) -> Result<EthereumState, RpcDbError> {
+    /// Collects the trie nodes of the proofs before and after the block.
+    async fn state(&self, bundle_state: &BundleState) -> Result<Vec<Bytes>, RpcDbError> {
         let state_requests = self.get_state_requests();
 
         // For every account we touched, fetch the storage proofs for all the slots we touched.
         log::debug!("fetching storage proofs");
-        let mut before_storage_proofs = Vec::new();
-        let mut after_storage_proofs = Vec::new();
+        let mut nodes = Vec::new();
 
         for (address, used_keys) in state_requests.iter() {
             let modified_keys = bundle_state
@@ -281,33 +280,34 @@ where
                 .into_iter()
                 .collect::<Vec<_>>();
 
-            let storage_proof =
-                self.eth_get_proof(*address, keys.clone(), self.block_number).await?;
-            before_storage_proofs.push(eip1186_proof_to_account_proof(storage_proof));
+            let proof = self.eth_get_proof(*address, keys, self.block_number).await?;
+            nodes.extend(proof.account_proof);
+            nodes.extend(proof.storage_proof.into_iter().flat_map(|p| p.proof));
 
-            let storage_proof =
-                self.eth_get_proof(*address, modified_keys, self.block_number + 1).await?;
-            after_storage_proofs.push(eip1186_proof_to_account_proof(storage_proof));
+            // When a removal collapses a branch, the surviving sibling moves up. Its pre-state
+            // version, with a shorter path, is then recovered from the post-state proof.
+            let proof = self.eth_get_proof(*address, modified_keys, self.block_number + 1).await?;
+            nodes.extend(shortened_paths(proof.account_proof.last()));
+            for storage_proof in &proof.storage_proof {
+                nodes.extend(shortened_paths(storage_proof.proof.last()));
+            }
+            nodes.extend(proof.account_proof);
+            nodes.extend(proof.storage_proof.into_iter().flat_map(|p| p.proof));
         }
 
-        let state = EthereumState::from_transition_proofs(
-            self.state_root,
-            &before_storage_proofs.iter().map(|item| (item.address, item.clone())).collect(),
-            &after_storage_proofs.iter().map(|item| (item.address, item.clone())).collect(),
-        )?;
-
-        Ok(state)
+        Ok(nodes)
     }
 
-    fn bytecodes(&self) -> Vec<Bytecode> {
+    fn bytecodes(&self) -> Vec<Bytes> {
         let accounts = self.accounts.read().unwrap();
 
         accounts
             .values()
             .flat_map(|account| account.code.clone())
-            .map(|code| (code.hash_slow(), code))
-            .collect::<BTreeMap<_, _>>()
-            .into_values()
+            .map(|code| code.original_bytes())
+            .filter(|code| !code.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect::<Vec<_>>()
     }
 
@@ -349,5 +349,32 @@ where
         }
 
         Ok(ancestor_headers)
+    }
+}
+
+/// Returns all versions of a leaf or extension node with a shortened path.
+///
+/// Equivalent of the former `add_orphaned_leafs`: a removal that collapses a branch onto a leaf
+/// or an extension prepends nibbles to its path, so the post-state proof ends in the extended
+/// node while the pre-state contains the shorter one.
+fn shortened_paths(node: Option<&Bytes>) -> Vec<Bytes> {
+    use alloy_rlp::{Decodable, Encodable};
+    use alloy_trie::nodes::{ExtensionNode, LeafNode, TrieNode};
+
+    let Some(mut rlp) = node.map(|n| n.as_ref()) else { return Vec::new() };
+    let Ok(node) = TrieNode::decode(&mut rlp) else { return Vec::new() };
+    let encode = |node: &dyn Encodable| {
+        let mut out = Vec::new();
+        node.encode(&mut out);
+        Bytes::from(out)
+    };
+    match node {
+        TrieNode::Leaf(leaf) => (1..=leaf.key.len())
+            .map(|i| encode(&LeafNode::new(leaf.key.slice(i..), leaf.value.clone())))
+            .collect(),
+        TrieNode::Extension(ext) => (1..ext.key.len())
+            .map(|i| encode(&ExtensionNode::new(ext.key.slice(i..), ext.child.clone())))
+            .collect(),
+        TrieNode::Branch(_) | TrieNode::EmptyRoot => Vec::new(),
     }
 }

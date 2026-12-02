@@ -1,10 +1,11 @@
 use alloy_consensus::{BlockHeader, SignableTransaction};
 use alloy_primitives::Keccak256;
-use morph_primitives::MorphTxEnvelope;
+use morph_primitives::{Block, MorphTxEnvelope};
+use prover_mpt::SparseState;
 use prover_primitives::predeployed::l2_to_l1_message::{WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT};
 use revm::primitives::B256;
 
-use crate::types::{error::ClientError, input::BlockInput};
+use crate::types::error::ClientError;
 
 /// BatchInfo is metadata of chunk, with following fields:
 /// - state root before this chunk
@@ -24,21 +25,24 @@ pub struct BatchInfo {
 }
 
 impl BatchInfo {
-    /// Construct by block inputs
-    pub fn from_block_inputs(
+    /// Constructs the batch info after all `blocks` have been executed on `post_state`.
+    ///
+    /// `post_state` must be the state after the last block, whose root has been checked against
+    /// the header of that block.
+    pub fn from_blocks(
+        chain_id: u64,
         prev_state_root: B256,
-        block_inputs: &[BlockInput],
+        blocks: &[Block],
+        post_state: &SparseState,
     ) -> Result<Self, ClientError> {
-        let chain_id = block_inputs.first().map(|b| b.chain_id).unwrap_or(2818);
-        let latest_block_input = block_inputs.last().unwrap();
+        let last_block = blocks.last().ok_or(ClientError::EmptyBatch)?;
 
         // The post-withdraw-root is required for public inputs and is derived from the state of
         // the last verified block.
-        let post_withdraw_root =
-            latest_block_input.get_storage_value(WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT)?;
+        let post_withdraw_root = post_state.storage(WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT)?;
 
-        let post_state_root = latest_block_input.current_block.state_root();
-        let data_hash = Self::calculate_data_hash(block_inputs)?;
+        let post_state_root = last_block.state_root();
+        let data_hash = Self::calculate_data_hash(blocks)?;
 
         Ok(BatchInfo {
             chain_id,
@@ -49,21 +53,21 @@ impl BatchInfo {
         })
     }
 
-    fn calculate_data_hash(block_inputs: &[BlockInput]) -> Result<B256, ClientError> {
-        let last_block_input = block_inputs.last().expect("block inputs must not be empty");
-        let count = block_inputs
+    fn calculate_data_hash(blocks: &[Block]) -> Result<B256, ClientError> {
+        let last_block = blocks.last().ok_or(ClientError::EmptyBatch)?;
+        let count = blocks
             .iter()
-            .flat_map(|input| &input.current_block.body.transactions)
+            .flat_map(|block| &block.body.transactions)
             .filter(|tx| tx.is_l1_msg())
             .count();
         let total_num_l1_txs =
             u16::try_from(count).map_err(|_| ClientError::BatchL1MessageCountOverflow { count })?;
 
         let mut data_hasher = Keccak256::new();
-        data_hasher.update(last_block_input.current_block.header.number().to_be_bytes());
+        data_hasher.update(last_block.header.number().to_be_bytes());
         data_hasher.update(total_num_l1_txs.to_be_bytes());
-        for input in block_inputs {
-            Self::hash_l1_msg(&input.current_block.body.transactions, &mut data_hasher);
+        for block in blocks {
+            Self::hash_l1_msg(&block.body.transactions, &mut data_hasher);
         }
         Ok(data_hasher.finalize())
     }
@@ -114,25 +118,24 @@ impl BatchInfo {
 
     /// Calculates the public input hash for a batch whose blob cannot be decoded or does not
     /// match the block data. Since the batch is not executed, all post roots remain unchanged.
+    ///
+    /// `pre_state` must be the state before the first block, built from the trusted
+    /// `prev_state_root`.
     pub fn _public_input_hash_for_invalid_blob(
         blob_hashes: &[B256],
-        block_inputs: &[BlockInput],
+        chain_id: u64,
+        blocks: &[Block],
+        pre_state: &mut SparseState,
     ) -> Result<B256, ClientError> {
-        let first_block_input = block_inputs.first().expect("block inputs must not be empty");
-        let original_state_root: B256 = first_block_input.parent_state.state_root();
+        let original_state_root: B256 = pre_state.state_root();
         let original_withdraw_root =
-            first_block_input.get_storage_value(WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT)?;
+            pre_state.storage(WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT)?;
 
-        let last_block_number = block_inputs
-            .last()
-            .expect("block inputs must not be empty")
-            .current_block
-            .header
-            .number();
+        let last_block_number = blocks.last().ok_or(ClientError::EmptyBatch)?.header.number();
         let data_hash = Self::calculate_invalid_blob_data_hash(last_block_number);
 
         let batch_info = BatchInfo {
-            chain_id: first_block_input.chain_id,
+            chain_id,
             prev_state_root: original_state_root,
             post_state_root: original_state_root,
             withdraw_root: Some(original_withdraw_root.into()),
@@ -183,7 +186,7 @@ impl BatchInfo {
 mod tests {
     use alloy_consensus::Sealed;
     use alloy_primitives::keccak256;
-    use morph_primitives::{Block, TxL1Msg};
+    use morph_primitives::TxL1Msg;
 
     use super::*;
 
@@ -202,15 +205,10 @@ mod tests {
         let tx_hash = tx.signature_hash();
         let l1 = MorphTxEnvelope::L1Msg(Sealed::new(tx));
         let input = |number, count| {
-            let mut current_block = Block::default();
-            current_block.header.inner.number = number;
-            current_block.body.transactions = vec![l1.clone(); count];
-            BlockInput {
-                current_block,
-                parent_state: Default::default(),
-                bytecodes: vec![],
-                chain_id: TEST_CHAIN_ID,
-            }
+            let mut block = Block::default();
+            block.header.inner.number = number;
+            block.body.transactions = vec![l1.clone(); count];
+            block
         };
         let mut inputs = [input(1, 32_768), input(2, 32_767)];
         let mut expected = Keccak256::new();
@@ -221,7 +219,7 @@ mod tests {
         }
         assert_eq!(BatchInfo::calculate_data_hash(&inputs).unwrap(), expected.finalize());
 
-        inputs[1].current_block.body.transactions.push(l1);
+        inputs[1].body.transactions.push(l1);
         assert!(matches!(
             BatchInfo::calculate_data_hash(&inputs),
             Err(ClientError::BatchL1MessageCountOverflow { count: 65_536 })

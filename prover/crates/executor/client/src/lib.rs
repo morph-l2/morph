@@ -29,8 +29,8 @@ pub fn verify(input: ExecutorInput) -> Result<B256, anyhow::Error> {
 /// Verifies the batch and returns the metadata derived from the same DA and EVM checks.
 pub fn verify_batch(input: ExecutorInput) -> Result<VerifiedBatch, anyhow::Error> {
     // Verify basicInfo
-    if input.block_inputs.is_empty() {
-        return Err(anyhow::anyhow!("empty batch: no block inputs provided"));
+    if input.evm.blocks.is_empty() {
+        return Err(anyhow::anyhow!("empty batch: no blocks provided"));
     }
 
     // Verify DA
@@ -40,14 +40,13 @@ pub fn verify_batch(input: ExecutorInput) -> Result<VerifiedBatch, anyhow::Error
     }
     let batch_data_from_blob = decompress_batch(&batch_bytes)?;
 
-    let batch_data_from_blocks =
-        get_blob_data_from_blocks(input.block_inputs.iter().map(|input| &input.current_block))?;
+    let batch_data_from_blocks = get_blob_data_from_blocks(&input.evm.blocks)?;
     if batch_data_from_blob != batch_data_from_blocks {
         return Err(anyhow::anyhow!("blob data mismatch!"));
     }
 
     // Verify EVM exec.
-    let batch_info = EVMVerifier::verify(input.block_inputs).map_err(EvmVerificationError)?;
+    let batch_info = EVMVerifier::verify(input.evm).map_err(EvmVerificationError)?;
 
     #[cfg(not(target_os = "zkvm"))]
     log::info!(

@@ -33,9 +33,9 @@ pub struct BatchProver<C> {
     pk: SP1ProvingKey,
 }
 
-/// A natively verified batch, with its original witness serialized if SP1 will use it.
+/// A natively verified batch, with its original input kept if SP1 will use it.
 pub struct PreparedBatch {
-    witness: Option<String>,
+    witness: Option<ExecutorInput>,
     expected_hash: B256,
     batch_header: [u8; 64],
     devnet: bool,
@@ -44,16 +44,16 @@ pub struct PreparedBatch {
 
 impl PreparedBatch {
     fn new(input: ExecutorInput, prove: bool, devnet: bool) -> Result<Self, anyhow::Error> {
-        if input.block_inputs.len() > MAX_PROVE_BLOCKS {
+        if input.evm.blocks.len() > MAX_PROVE_BLOCKS {
             bail!(
                 "check block_traces, blocks len = {} exceeds MAX_PROVE_BLOCKS = {}",
-                input.block_inputs.len(),
+                input.evm.blocks.len(),
                 MAX_PROVE_BLOCKS
             );
         }
 
-        // Keep the original pre-state for SP1; native verification consumes and mutates it.
-        let witness = if prove || devnet { Some(serde_json::to_string(&input)?) } else { None };
+        // Keep the original input for SP1; native verification consumes it.
+        let witness = if prove || devnet { Some(input.clone()) } else { None };
         let verified = verify_batch(input).context("native execution failed")?;
         let mut batch_header = [0u8; 64];
         batch_header[..32].copy_from_slice(verified.data_hash.as_slice());
@@ -362,25 +362,37 @@ mod tests {
     };
 
     fn batch_input() -> ExecutorInput {
-        let block_inputs: Vec<prover_executor_host::ClientBlockInput> =
+        let evm: prover_executor_host::EvmInput =
             serde_json::from_str(include_str!("../../../testdata/block_inputs/mainnet_25215.json"))
                 .unwrap();
-        let blob_infos =
-            get_blob_infos_from_blocks(block_inputs.iter().map(|b| &b.current_block)).unwrap();
-        ExecutorInput { block_inputs, blob_infos }
+        let blob_infos = get_blob_infos_from_blocks(&evm.blocks).unwrap();
+        ExecutorInput { evm, blob_infos }
+    }
+
+    /// The SP1 stdin encoding (bincode) and the JSON testdata encoding round-trip.
+    #[test]
+    fn executor_input_roundtrips_in_bincode_and_json() {
+        let input = batch_input();
+
+        let mut stdin = sp1_sdk::SP1Stdin::new();
+        stdin.write(&input);
+        let decoded: ExecutorInput = stdin.read();
+        assert_eq!(decoded, input);
+
+        let json = serde_json::to_string(&input).unwrap();
+        assert_eq!(serde_json::from_str::<ExecutorInput>(&json).unwrap(), input);
     }
 
     #[test]
     fn prepare_batch_preserves_sp1_witness_and_header() {
         let input = batch_input();
         let prepared = PreparedBatch::new(input.clone(), true, false).unwrap();
-        let decoded: ExecutorInput =
-            serde_json::from_str(prepared.witness.as_deref().unwrap()).unwrap();
-        assert_eq!(decoded.block_inputs, input.block_inputs);
+        let decoded = prepared.witness.clone().unwrap();
+        assert_eq!(decoded, input);
 
         let (versioned_hashes, _) = BlobVerifier::verify_blobs(&decoded.blob_infos).unwrap();
         assert_eq!(versioned_hashes.len(), 1);
-        let batch_info = EVMVerifier::verify(decoded.block_inputs).unwrap();
+        let batch_info = EVMVerifier::verify(decoded.evm).unwrap();
         let blob_input = keccak256(versioned_hashes[0].as_slice());
         assert_eq!(&prepared.batch_header()[..32], batch_info.data_hash().as_slice());
         assert_eq!(&prepared.batch_header()[32..], blob_input.as_slice());
@@ -395,14 +407,14 @@ mod tests {
     #[test]
     fn prepare_batch_distinguishes_evm_errors_from_da_errors() {
         let mut input = batch_input();
-        input.block_inputs[0].current_block.header.inner.mix_hash = B256::with_last_byte(1);
+        input.evm.blocks[0].header.inner.mix_hash = B256::with_last_byte(1);
         let err = PreparedBatch::new(input.clone(), false, false).err().unwrap();
         assert!(matches!(
             err.downcast_ref::<EvmVerificationError>(),
             Some(EvmVerificationError(ClientError::InvalidHeaderMixHash { .. }))
         ));
 
-        input.blob_infos[0].blob_data.clear();
+        input.blob_infos[0].blob_data = Default::default();
         let err = PreparedBatch::new(input, false, false).err().unwrap();
         assert!(matches!(err.downcast_ref::<ClientError>(), Some(ClientError::VerifyRawError(_))));
         assert!(err.downcast_ref::<EvmVerificationError>().is_none());

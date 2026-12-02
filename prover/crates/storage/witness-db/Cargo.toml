@@ -6,12 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 alloy-primitives = { workspace = true, features = [
     "sha3-keccak",
     "map-foldhash",
 ] }
-alloy-consensus = { workspace = true }
 revm = { workspace = true, features = ["serde", "bn"] }
 prover-mpt = { workspace = true }
-

@@ -25,8 +25,8 @@ alloy-consensus = { workspace = true }
 alloy-rlp = { workspace = true }
 reth-storage-errors = { workspace = true }
 async-trait = { workspace = true }
-reth-trie = { workspace = true }
-reth-primitives-traits = { workspace = true }
+alloy-trie = { workspace = true }
+prover-storage-witness = { workspace = true }
 revm = { workspace = true, features = ["serde", "bn"] }
 log = { workspace = true }
 

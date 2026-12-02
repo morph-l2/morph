@@ -153,33 +153,44 @@ async fn prepare_batch_for_proving(
     provider: &DynProvider,
     prove: bool,
 ) -> Result<PreparedBatch, anyhow::Error> {
-    // Step1. Get ExecutorInput
-    let (input_source, fallback_source) = if *PROVER_USE_RPC_DB {
-        (InputSource::Basic, InputSource::ExecutionWitness)
-    } else {
-        (InputSource::ExecutionWitness, InputSource::Basic)
-    };
-    log::info!("Prover input source: {:?}", input_source);
-    let executor_input =
-        match execute_batch(batch_index, start_block, end_block, provider, input_source).await {
+    // Step1. Get ExecutorInput.
+    // The execution witness is the only complete source. The basic (`eth_getProof`) source cannot
+    // reveal a sibling branch that a removal collapses onto, so it only falls back to the witness.
+    let executor_input = if *PROVER_USE_RPC_DB {
+        log::info!("Prover input source: {:?}", InputSource::Basic);
+        match execute_batch(batch_index, start_block, end_block, provider, InputSource::Basic).await
+        {
             Ok(input) => input,
             Err(primary_error) => {
                 log::warn!(
                     "Failed to generate ExecutorInput with {:?}: {:?}; retrying with {:?}",
-                    input_source,
+                    InputSource::Basic,
                     primary_error,
-                    fallback_source,
+                    InputSource::ExecutionWitness,
                 );
-                execute_batch(batch_index, start_block, end_block, provider, fallback_source)
-                    .await
-                    .map_err(|fallback_error| {
-                        anyhow::anyhow!(
-                            "failed to generate ExecutorInput with both {input_source:?} \
-                             ({primary_error:?}) and {fallback_source:?} ({fallback_error:?})"
-                        )
-                    })?
+                execute_batch(
+                    batch_index,
+                    start_block,
+                    end_block,
+                    provider,
+                    InputSource::ExecutionWitness,
+                )
+                .await
+                .map_err(|fallback_error| {
+                    anyhow::anyhow!(
+                        "failed to generate ExecutorInput with both {:?} ({primary_error:?}) and \
+                         {:?} ({fallback_error:?})",
+                        InputSource::Basic,
+                        InputSource::ExecutionWitness,
+                    )
+                })?
             }
-        };
+        }
+    } else {
+        log::info!("Prover input source: {:?}", InputSource::ExecutionWitness);
+        execute_batch(batch_index, start_block, end_block, provider, InputSource::ExecutionWitness)
+            .await?
+    };
     let proof_dir =
         PathBuf::from(PROVER_PROOF_DIR.to_string()).join(format!("batch_{batch_index}"));
     std::fs::create_dir_all(&proof_dir)

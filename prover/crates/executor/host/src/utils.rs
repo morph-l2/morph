@@ -1,15 +1,11 @@
 use std::{collections::HashMap, sync::LazyLock};
 
-use alloy_primitives::{Address, B256, hex::FromHex};
+use alloy_primitives::{Address, B256, Bytes, hex::FromHex};
 use alloy_provider::{DynProvider, EthGetBlock, Provider};
 use alloy_rpc_types::{BlockNumberOrTag, Header as RpcHeader};
 use anyhow::Context;
 use morph_primitives::Block;
-use prover_mpt::EthereumState;
-use revm::state::Bytecode;
 use serde::{Deserialize, Serialize};
-
-use crate::ClientBlockInput;
 
 /// Mapping from chain ID to default coinbase address.
 pub static CHAIN_COINBASE: LazyLock<HashMap<u64, Address>> = LazyLock::new(|| {
@@ -59,28 +55,16 @@ pub struct HostExecutorOutput {
     pub beneficiary: Address,
     /// executed block
     pub block: Block,
-    /// State containing sparse MPT nodes.
-    pub state: EthereumState,
-    /// executed codes
-    pub codes: Vec<Bytecode>,
+    /// Raw RLP trie nodes needed to execute the block on the pre-state.
+    pub nodes: Vec<Bytes>,
+    /// Raw bytecodes needed to execute the block.
+    pub codes: Vec<Bytes>,
+    /// Hashes of the contracts created by the block.
+    pub created_codes: Vec<B256>,
     /// prev state root
     pub prev_state_root: B256,
     /// post state root
     pub post_state_root: B256,
-}
-
-/// Assembles a [ClientBlockInput] from the [HostExecutorOutput] and previous [ProverBlock].
-pub fn assemble_block_input(output: HostExecutorOutput) -> ClientBlockInput {
-    let block = output.block;
-    let state = output.state;
-    let codes = output.codes;
-
-    ClientBlockInput {
-        current_block: block,
-        parent_state: state,
-        bytecodes: codes,
-        chain_id: output.chain_id,
-    }
 }
 
 /// Queries the Morph RPC block at a given block number.

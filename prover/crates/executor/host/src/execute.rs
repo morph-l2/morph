@@ -1,16 +1,15 @@
 use alloy_consensus::BlockHeader;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_provider::{DynProvider, Provider};
 use anyhow::{Context, bail};
 use morph_primitives::{MorphHeader, MorphTxEnvelope};
 use prover_executor_core::{MorphExecutor, chain_spec_by_chain_id, validate_block_pre_execution};
-use prover_mpt::EthereumState;
+use prover_mpt::SparseState;
 use prover_primitives::predeployed::l2_to_l1_message::{WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT};
 use prover_storage_rpc::{
     basic_rpc_db::{BasicRpcDb, RpcDb},
-    witness_rpc_db::ExecutionWitnessRpcDb,
+    witness_rpc_db::{ExecutionWitnessRpcDb, force_include_nodes},
 };
-use reth_trie::{HashedPostState, KeccakKeyHasher};
 use revm::database::BundleState;
 
 use crate::utils::{HostExecutorOutput, beneficiary_by_chain_id, query_morph_rpc_block};
@@ -18,9 +17,10 @@ use crate::utils::{HostExecutorOutput, beneficiary_by_chain_id, query_morph_rpc_
 /// The consensus block type both execution paths operate on.
 type MorphConsensusBlock = alloy_consensus::Block<MorphTxEnvelope, MorphHeader>;
 
-/// Predeployed contract (address, slot) pairs that must always be present in the state,
-/// regardless of whether the block touches them.
-const PREDEPLOYED_FORCE_INCLUDE: [(Address, U256); 1] =
+/// Predeployed contract (address, slot) pairs that are read outside of block execution to derive
+/// the batch public inputs, so they must be present in the batch witness regardless of whether
+/// any block touches them.
+pub const PREDEPLOYED_FORCE_INCLUDE: [(Address, U256); 1] =
     [(WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT)];
 
 /// An executor that fetches data from a [Provider] to execute blocks in the [ClientExecutor].
@@ -28,6 +28,20 @@ const PREDEPLOYED_FORCE_INCLUDE: [(Address, U256); 1] =
 pub struct HostExecutor;
 
 impl HostExecutor {
+    /// Returns the trie nodes of [`PREDEPLOYED_FORCE_INCLUDE`] in the state after
+    /// `block_number`, i.e. the pre-state of a batch starting at `block_number + 1`.
+    ///
+    /// Every unresolved node the stateless execution encounters belongs to the pre-state of the
+    /// batch, so these nodes reveal the slots also after the last block of the batch.
+    pub async fn force_include_nodes(
+        block_number: u64,
+        provider: &DynProvider,
+    ) -> Result<Vec<Bytes>, anyhow::Error> {
+        force_include_nodes(provider, block_number, &PREDEPLOYED_FORCE_INCLUDE)
+            .await
+            .with_context(|| format!("failed to fetch force-included state at {block_number}"))
+    }
+
     /// Executes `block_number` by:
     /// 1) fetching block + previous state root
     /// 2) executing all txs against an RPC-backed DB
@@ -50,19 +64,20 @@ impl HostExecutor {
             ctx.prev_state_root,
         );
 
-        // Warm up predeployed contract info.
-        load_predeployed_contracts(&rpc_db).await?;
-
         // Execute the whole block via reth's BasicBlockExecutor.
         let core_executor = MorphExecutor::new_ref(&rpc_db, chain_spec);
         let bundle_state = core_executor
             .execute_block(ctx.morph_block.clone())
             .with_context(|| format!("failed to execute block {block_number}"))?;
 
-        // Populate state by fetching missing trie nodes/accounts from provider.
-        let state = rpc_db.state(&bundle_state).await.context("failed to populate post-state")?;
+        // Collect the trie nodes of the touched accounts and slots from the provider.
+        let nodes = rpc_db.state(&bundle_state).await.context("failed to populate post-state")?;
+        let state = SparseState::new(ctx.prev_state_root, nodes.iter().cloned())
+            .context("failed to build pre-state from proofs")?;
+        // The RPC DB caches all codes it loaded, so they are all used.
+        let codes = rpc_db.bytecodes();
 
-        verify_post_state_root(&state, &bundle_state, ctx.post_state_root, block_number, "")?;
+        verify_post_state_root(state, &bundle_state, ctx.post_state_root, block_number, "")?;
 
         log::debug!("success execute block_{} in host, txns.len: {}", ctx.block_num, ctx.tx_count);
 
@@ -70,8 +85,9 @@ impl HostExecutor {
             chain_id: ctx.chain_id,
             beneficiary: ctx.beneficiary,
             block: ctx.morph_block,
-            state,
-            codes: rpc_db.bytecodes(),
+            nodes,
+            codes,
+            created_codes: created_codes(&bundle_state),
             prev_state_root: ctx.prev_state_root,
             post_state_root: ctx.post_state_root,
         })
@@ -94,15 +110,11 @@ impl HostExecutor {
 
         // Build the witness-backed DB.  This issues a single `debug_executionWitness` RPC call
         // and pre-populates the entire pre-state trie in memory.
-        // Force-include the Morph predeploys whose storage the client reads to derive batch
-        // public inputs (withdraw root). A block that does not touch it would
-        // otherwise leave their storage tries out of the execution witness.
         let witness_db = ExecutionWitnessRpcDb::new(
             provider.clone(),
             ctx.chain_id,
             ctx.prev_block_number,
             ctx.prev_state_root,
-            &PREDEPLOYED_FORCE_INCLUDE,
         )
         .await
         .context("failed to build ExecutionWitnessRpcDb")?;
@@ -115,7 +127,7 @@ impl HostExecutor {
 
         // Verify post state root by applying the bundle diff to the pre-state.
         verify_post_state_root(
-            &witness_db.state,
+            witness_db.state.clone(),
             &bundle_state,
             ctx.post_state_root,
             block_number,
@@ -128,15 +140,22 @@ impl HostExecutor {
             ctx.tx_count
         );
 
-        // Return the pre-state (parent_state) so the client can re-execute and verify.
-        // Extract codes before consuming witness_db.state.
-        let codes = witness_db.bytecodes();
+        // Only keep the codes the execution requested.
+        let used: std::collections::HashSet<_> =
+            witness_db.codes.used_hashes().into_iter().collect();
+        let codes = witness_db
+            .raw_codes
+            .iter()
+            .filter(|code| used.contains(&alloy_primitives::keccak256(code)))
+            .cloned()
+            .collect();
         Ok(HostExecutorOutput {
             chain_id: ctx.chain_id,
             beneficiary: ctx.beneficiary,
             block: ctx.morph_block,
-            state: witness_db.state,
+            nodes: witness_db.nodes,
             codes,
+            created_codes: created_codes(&bundle_state),
             prev_state_root: ctx.prev_state_root,
             post_state_root: ctx.post_state_root,
         })
@@ -224,16 +243,15 @@ impl ExecutionContext {
 /// Applies the executed `bundle_state` diff to `state` and bails if the resulting root does not
 /// match `expected_state_root`. `label` distinguishes execution paths in the error message.
 fn verify_post_state_root(
-    state: &EthereumState,
+    mut state: SparseState,
     bundle_state: &BundleState,
     expected_state_root: B256,
     block_number: u64,
     label: &str,
 ) -> Result<(), anyhow::Error> {
-    let mut state_for_verification = state.clone();
-    state_for_verification
-        .update(&HashedPostState::from_bundle_state::<KeccakKeyHasher>(&bundle_state.state));
-    let computed_state_root = state_for_verification.state_root();
+    let computed_state_root = state.apply_bundle(bundle_state).with_context(|| {
+        format!("failed to apply the state changes of block {block_number}{label}")
+    })?;
     if computed_state_root != expected_state_root {
         bail!(
             "Mismatched state root after executing block {block_number}{label}: \
@@ -243,18 +261,7 @@ fn verify_post_state_root(
     Ok(())
 }
 
-async fn load_predeployed_contracts(
-    rpc_db: &BasicRpcDb<DynProvider, alloy_network::Ethereum>,
-) -> Result<(), anyhow::Error> {
-    for (address, slot) in PREDEPLOYED_FORCE_INCLUDE {
-        rpc_db
-            .fetch_account_info(address)
-            .await
-            .with_context(|| format!("failed to fetch account info for {address}"))?;
-        rpc_db
-            .fetch_storage_at(address, slot)
-            .await
-            .with_context(|| format!("failed to fetch storage at {address} slot {slot}"))?;
-    }
-    Ok(())
+/// The hashes of the contracts created by the block.
+fn created_codes(bundle_state: &BundleState) -> Vec<B256> {
+    bundle_state.contracts.keys().copied().collect()
 }

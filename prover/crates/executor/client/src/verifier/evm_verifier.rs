@@ -2,43 +2,36 @@ use alloy_consensus::BlockHeader;
 use alloy_primitives::B256;
 use morph_primitives::{Block, MorphHeader};
 use prover_executor_core::{MorphExecutor, chain_spec_by_chain_id, validate_block_pre_execution};
-use reth_trie::{HashedPostState, KeccakKeyHasher};
+use prover_mpt::SparseState;
+use prover_storage_witness::{CodeIndex, WitnessDb};
 
-use crate::types::{batch::BatchInfo, error::ClientError, input::BlockInput};
+use crate::types::{batch::BatchInfo, error::ClientError, input::EvmInput};
 
 // use Verifier;
 pub struct EVMVerifier;
 
 const MAX_L2_BASE_FEE: u64 = 10_000_000_000;
 
+/// Gas limit bounds of the L2 consensus, mirroring go-ethereum `consensus/l2` and
+/// `misc.VerifyGaslimit`, and morph-reth `morph-consensus`.
+const MIN_GAS_LIMIT: u64 = morph_chainspec::MINIMUM_GAS_LIMIT;
+const MAX_GAS_LIMIT: u64 = 0x7fff_ffff_ffff_ffff;
+const GAS_LIMIT_BOUND_DIVISOR: u64 = 1024;
+
 impl EVMVerifier {
-    pub fn verify(blocks: Vec<BlockInput>) -> Result<BatchInfo, ClientError> {
+    pub fn verify(input: EvmInput) -> Result<BatchInfo, ClientError> {
         // Edge case: nothing to execute.
-        if blocks.is_empty() {
-            return Err(ClientError::BlockExecutionError(
-                "empty batch: no block inputs provided".to_owned(),
-            ));
+        if input.blocks.is_empty() {
+            return Err(ClientError::EmptyBatch);
         }
-        // Verify block numbers and state roots are consecutive within the batch.
-        for window in blocks.windows(2) {
-            // ChainId check
-            if window[0].chain_id != window[1].chain_id {
-                return Err(ClientError::ChainIdNotMatch);
-            }
-
-            validate_header_against_parent(
-                &window[1].current_block.header,
-                &window[0].current_block.header,
-            )?;
-
-            // StateRoot continuous check
-            if window[0].current_block.state_root() != window[1].parent_state.state_root() {
-                return Err(ClientError::DiscontinuousStateRoot);
-            }
+        // Verify block numbers are consecutive within the batch. State root continuity holds by
+        // construction: every block is executed on the state computed by its predecessor.
+        for window in input.blocks.windows(2) {
+            validate_header_against_parent(&window[1].header, &window[0].header)?;
         }
 
-        for input in &blocks {
-            validate_header(&input.current_block.header)?;
+        for block in &input.blocks {
+            validate_header(&block.header)?;
         }
 
         // The DA commitments bind only the L1-only projection (`data_hash`) and the
@@ -46,9 +39,9 @@ impl EVMVerifier {
         // interleaving. Enforce the canonical order before execution so that one
         // committed batch admits exactly one transaction stream.
         // The header's next_l1_msg_index is not committed and does not affect execution.
-        validate_batch_l1_message_order(blocks.iter().map(|input| &input.current_block))?;
+        validate_batch_l1_message_order(&input.blocks)?;
 
-        execute(blocks)
+        execute(input)
     }
 }
 
@@ -68,6 +61,17 @@ fn validate_header(header: &MorphHeader) -> Result<(), ClientError> {
     if base_fee > MAX_L2_BASE_FEE {
         return Err(ClientError::InvalidHeaderBaseFee(MAX_L2_BASE_FEE, base_fee));
     }
+    // The blob commits gas_limit, but nothing else bounds it. It sets both the block gas limit
+    // and the transaction gas limit cap of the EVM, and empty blocks are not executed at all.
+    let gas_limit = header.gas_limit();
+    if !(MIN_GAS_LIMIT..=MAX_GAS_LIMIT).contains(&gas_limit) {
+        return Err(ClientError::InvalidHeaderGasLimit {
+            block_num,
+            gas_limit,
+            min: MIN_GAS_LIMIT,
+            max: MAX_GAS_LIMIT,
+        });
+    }
     Ok(())
 }
 
@@ -84,6 +88,17 @@ fn validate_header_against_parent(
     }
     if header.timestamp() < parent.timestamp() {
         return Err(ClientError::InvalidBlockTimestamp(current));
+    }
+    // The gas limit may change by less than 1/1024 of the parent gas limit. The parent of the
+    // first block belongs to the previous batch and is not available here.
+    let gas_limit = header.gas_limit();
+    let parent_gas_limit = parent.gas_limit();
+    if gas_limit.abs_diff(parent_gas_limit) >= parent_gas_limit / GAS_LIMIT_BOUND_DIVISOR {
+        return Err(ClientError::InvalidHeaderGasLimitChange {
+            block_num: current,
+            parent_gas_limit,
+            gas_limit,
+        });
     }
     Ok(())
 }
@@ -133,62 +148,56 @@ fn validate_batch_l1_message_order<'a>(
     Ok(())
 }
 
-fn execute(mut block_inputs: Vec<BlockInput>) -> Result<BatchInfo, ClientError> {
-    // fetch & calculate initial state root
-    let prev_state_root = block_inputs.first().unwrap().parent_state.state_root();
-    // Execute each block sequentially.
-    block_inputs.iter_mut().try_for_each(execute_block)?;
+fn execute(input: EvmInput) -> Result<BatchInfo, ClientError> {
+    let EvmInput { chain_id, prev_state_root, blocks, witness } = input;
+    // The trie is rooted at the trusted public input, the witness only provides the nodes.
+    let mut state = SparseState::new(prev_state_root, witness.state_nodes)?;
+    let mut codes = CodeIndex::new(witness.codes);
+    let chain_spec = chain_spec_by_chain_id(chain_id);
 
-    BatchInfo::from_block_inputs(prev_state_root, &block_inputs)
+    for block in &blocks {
+        execute_block(block, chain_id, &chain_spec, &mut state, &mut codes)?;
+    }
+
+    BatchInfo::from_blocks(chain_id, prev_state_root, &blocks, &state)
 }
 
-fn execute_block(block_input: &mut BlockInput) -> Result<(), ClientError> {
-    let block = &block_input.current_block;
-    let chain_spec = chain_spec_by_chain_id(block_input.chain_id);
-    validate_block_pre_execution(block, &chain_spec)
+fn execute_block(
+    block: &Block,
+    chain_id: u64,
+    chain_spec: &std::sync::Arc<morph_chainspec::MorphChainSpec>,
+    state: &mut SparseState,
+    codes: &mut CodeIndex,
+) -> Result<(), ClientError> {
+    validate_block_pre_execution(block, chain_spec)
         .map_err(|e| ClientError::BlockExecutionError(format!("{e:#}")))?;
+    let block_num = block.header.number();
 
-    if block.body.transactions.is_empty() {
-        if block.state_root() != block_input.parent_state.state_root() {
-            // For empty blocks, EVM execution is skipped, but the post root is constrained to equal
-            // the previous root.
-            return Err(ClientError::MismatchedStateRoot {
-                block_num: block.header.number(),
-                root_trace: block.state_root(),
-                root_revm: block_input.parent_state.state_root(),
-            });
-        }
-        return Ok(());
-    }
-    let header = &block.header;
-    let _block_num = block.number();
-    let _txn_count = block.body.transactions.len();
-
-    // Build DB, this will internally verify the correctness of mpt.
-    let trie_db = block_input.witness_db()?;
-
-    // Execute the whole block via reth's BasicBlockExecutor.
-    let core_executor = MorphExecutor::new_ref(trie_db, chain_spec);
-    let bundle_state = core_executor
-        .execute_block(block.clone())
-        .map_err(|e| ClientError::BlockExecutionError(format!("{e:#}")))?;
-    // Verify the post-state root by applying the block's transition set to the parent (pre-block)
-    // state.
-    let computed_state_root = {
-        let hashed_post_state =
-            HashedPostState::from_bundle_state::<KeccakKeyHasher>(&bundle_state.state);
-        block_input.parent_state.update(&hashed_post_state);
-        block_input.parent_state.state_root()
+    // For empty blocks, EVM execution is skipped, but the post root is constrained to equal the
+    // previous root.
+    let computed_state_root = if block.body.transactions.is_empty() {
+        state.state_root()
+    } else {
+        let db = WitnessDb::new(state, codes, chain_id, block_num);
+        let bundle_state = MorphExecutor::new_ref(db, chain_spec.clone())
+            .execute_block(block.clone())
+            .map_err(|e| ClientError::BlockExecutionError(format!("{e:#}")))?;
+        // Contracts deployed by this block were computed here and can be trusted.
+        codes.extend(&bundle_state.contracts);
+        state.apply_bundle(&bundle_state)?
     };
     if computed_state_root != block.state_root() {
         return Err(ClientError::MismatchedStateRoot {
-            block_num: header.number(),
+            block_num,
             root_trace: block.state_root(),
             root_revm: computed_state_root,
         });
     }
     #[cfg(not(target_os = "zkvm"))]
-    log::debug!("success execute block_{_block_num} in client, txns.len: {_txn_count}");
+    log::debug!(
+        "success execute block_{block_num} in client, txns.len: {}",
+        block.body.transactions.len()
+    );
 
     Ok(())
 }
@@ -199,6 +208,7 @@ mod tests {
     use alloy_primitives::{Signature, U256};
     use morph_primitives::{MorphTxEnvelope, TxL1Msg, TxMorph};
     use prover_executor_core::MAINNET_CHAIN_ID;
+    use prover_mpt::{EMPTY_ROOT_HASH, StateWitness};
 
     use super::*;
 
@@ -214,9 +224,14 @@ mod tests {
         ))
     }
 
+    fn evm_input(chain_id: u64, prev_state_root: B256, blocks: Vec<Block>) -> EvmInput {
+        EvmInput { chain_id, prev_state_root, blocks, witness: StateWitness::default() }
+    }
+
     fn block(number: u64, transactions: Vec<MorphTxEnvelope>) -> Block {
         let mut header = MorphHeader::default();
         header.inner.number = number;
+        header.inner.gas_limit = 30_000_000;
         Block { header, body: BlockBody { transactions, ..Default::default() } }
     }
 
@@ -272,16 +287,12 @@ mod tests {
 
     #[test]
     fn rejects_excessive_base_fee_for_an_empty_block() {
-        let mut input = BlockInput {
-            current_block: block(9, vec![]),
-            parent_state: Default::default(),
-            bytecodes: vec![],
-            chain_id: 0,
-        };
-        input.current_block.header.inner.state_root = input.parent_state.state_root();
-        input.current_block.header.inner.base_fee_per_gas = Some(MAX_L2_BASE_FEE + 1);
+        let mut b = block(9, vec![]);
+        b.header.inner.state_root = EMPTY_ROOT_HASH;
+        b.header.inner.base_fee_per_gas = Some(MAX_L2_BASE_FEE + 1);
+        let input = evm_input(0, EMPTY_ROOT_HASH, vec![b]);
 
-        let err = EVMVerifier::verify(vec![input]).unwrap_err();
+        let err = EVMVerifier::verify(input).unwrap_err();
         assert!(matches!(
             err,
             ClientError::InvalidHeaderBaseFee(MAX_L2_BASE_FEE, actual)
@@ -298,14 +309,9 @@ mod tests {
         ));
         let mut current_block = block(1, vec![tx]);
         current_block.header.inner.base_fee_per_gas = Some(0);
-        let input = BlockInput {
-            current_block,
-            parent_state: Default::default(),
-            bytecodes: vec![],
-            chain_id: MAINNET_CHAIN_ID,
-        };
+        let input = evm_input(MAINNET_CHAIN_ID, EMPTY_ROOT_HASH, vec![current_block]);
 
-        let err = EVMVerifier::verify(vec![input]).unwrap_err();
+        let err = EVMVerifier::verify(input).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -331,9 +337,79 @@ mod tests {
         assert!(matches!(err, ClientError::InvalidHeaderDifficulty { block_num: 9, .. }));
     }
 
-    /// Real mainnet/devnet block inputs must still pass full verification.
     #[test]
-    fn testdata_block_inputs_verify() {
+    fn validates_gas_limit_range() {
+        let mut b = block(9, vec![]);
+        b.header.inner.base_fee_per_gas = Some(0);
+        for gas_limit in [MIN_GAS_LIMIT, 30_000_000, MAX_GAS_LIMIT] {
+            b.header.inner.gas_limit = gas_limit;
+            validate_header(&b.header).unwrap();
+        }
+        for gas_limit in [0, MIN_GAS_LIMIT - 1, MAX_GAS_LIMIT + 1, u64::MAX] {
+            b.header.inner.gas_limit = gas_limit;
+            let err = validate_header(&b.header).unwrap_err();
+            assert!(
+                matches!(err, ClientError::InvalidHeaderGasLimit { block_num: 9, gas_limit: g, .. } if g == gas_limit),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zero_gas_limit_for_an_empty_block() {
+        let mut b = block(9, vec![]);
+        b.header.inner.state_root = EMPTY_ROOT_HASH;
+        b.header.inner.base_fee_per_gas = Some(0);
+        b.header.inner.gas_limit = 0;
+        let err = EVMVerifier::verify(evm_input(0, EMPTY_ROOT_HASH, vec![b])).unwrap_err();
+        assert!(matches!(err, ClientError::InvalidHeaderGasLimit { gas_limit: 0, .. }), "{err}");
+    }
+
+    #[test]
+    fn validates_gas_limit_change_against_parent() {
+        let parent_gas_limit = 30_000_000;
+        // the change must be strictly less than parent / 1024
+        let max_delta = parent_gas_limit / GAS_LIMIT_BOUND_DIVISOR - 1;
+        let parent = block(1, vec![]);
+        let mut b = block(2, vec![]);
+        for gas_limit in
+            [parent_gas_limit, parent_gas_limit + max_delta, parent_gas_limit - max_delta]
+        {
+            b.header.inner.gas_limit = gas_limit;
+            validate_header_against_parent(&b.header, &parent.header).unwrap();
+        }
+        for gas_limit in
+            [parent_gas_limit + max_delta + 1, parent_gas_limit - max_delta - 1, 0, u64::MAX]
+        {
+            b.header.inner.gas_limit = gas_limit;
+            let err = validate_header_against_parent(&b.header, &parent.header).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ClientError::InvalidHeaderGasLimitChange { block_num: 2, gas_limit: g, .. }
+                        if g == gas_limit
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_gas_limit_jump_within_batch() {
+        let mut blocks = vec![block(1, vec![]), block(2, vec![])];
+        for b in &mut blocks {
+            b.header.inner.state_root = EMPTY_ROOT_HASH;
+            b.header.inner.base_fee_per_gas = Some(0);
+        }
+        blocks[1].header.inner.gas_limit = u64::MAX / 2;
+        let err = EVMVerifier::verify(evm_input(0, EMPTY_ROOT_HASH, blocks)).unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidHeaderGasLimitChange { block_num: 2, .. }),
+            "{err}"
+        );
+    }
+
+    fn testdata() -> Vec<(std::path::PathBuf, EvmInput)> {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../testdata/block_inputs");
         let mut paths: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -342,18 +418,74 @@ mod tests {
             .collect();
         paths.sort();
         assert!(!paths.is_empty());
+        paths
+            .into_iter()
+            .map(|path| {
+                let input = serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
+                (path, input)
+            })
+            .collect()
+    }
 
+    /// Real mainnet/devnet block inputs must still pass full verification.
+    #[test]
+    fn testdata_block_inputs_verify() {
         let mut num_l1_msgs = 0;
-        for path in paths {
-            let inputs: Vec<BlockInput> =
-                serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
-            num_l1_msgs += inputs
+        for (path, input) in testdata() {
+            num_l1_msgs += input
+                .blocks
                 .iter()
-                .flat_map(|input| &input.current_block.body.transactions)
+                .flat_map(|block| &block.body.transactions)
                 .filter(|tx| tx.is_l1_msg())
                 .count();
-            EVMVerifier::verify(inputs).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            EVMVerifier::verify(input).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
         assert!(num_l1_msgs > 0, "testdata should cover L1 messages");
+    }
+
+    /// Removing any single state node or code never changes the result: verification either fails
+    /// or produces exactly the same batch info.
+    #[test]
+    fn testdata_missing_witness_never_changes_result() {
+        let summary =
+            |info: &BatchInfo| (info.post_state_root(), info.withdraw_root(), info.data_hash());
+        for (path, input) in testdata() {
+            let expected = summary(&EVMVerifier::verify(input.clone()).unwrap());
+            let mut required = 0;
+            // sample large witnesses to keep the test fast
+            let step = input.witness.state_nodes.len().div_ceil(150);
+            for i in (0..input.witness.state_nodes.len()).step_by(step) {
+                let mut input = input.clone();
+                input.witness.state_nodes.remove(i);
+                match EVMVerifier::verify(input) {
+                    Ok(info) => assert_eq!(summary(&info), expected, "{}", path.display()),
+                    Err(_) => required += 1,
+                }
+            }
+            assert!(required > 0, "{}", path.display());
+            for i in 0..input.witness.codes.len() {
+                let mut input = input.clone();
+                input.witness.codes.remove(i);
+                if let Ok(info) = EVMVerifier::verify(input) {
+                    assert_eq!(summary(&info), expected, "{}", path.display());
+                }
+            }
+        }
+    }
+
+    /// A tampered header state root is rejected.
+    #[test]
+    fn testdata_rejects_tampered_state_root() {
+        let (_, mut input) = testdata().swap_remove(0);
+        input.blocks[0].header.inner.state_root = B256::with_last_byte(1);
+        assert!(matches!(EVMVerifier::verify(input), Err(ClientError::MismatchedStateRoot { .. })));
+    }
+
+    /// The witness must not be able to choose the pre-state root.
+    #[test]
+    fn testdata_rejects_wrong_prev_state_root() {
+        let (_, mut input) = testdata().swap_remove(0);
+        input.prev_state_root = B256::with_last_byte(1);
+        assert!(EVMVerifier::verify(input).is_err());
     }
 }

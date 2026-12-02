@@ -2,13 +2,11 @@ use alloy_primitives::B256;
 use alloy_provider::DynProvider;
 use anyhow::Context;
 use prover_executor_client::{
-    types::input::{BlockInput, ExecutorInput},
+    types::input::{EvmInput, ExecutorInput},
     verify,
 };
 use prover_executor_host::{
-    blob::get_blob_infos_from_blocks,
-    execute::HostExecutor,
-    utils::{HostExecutorOutput, assemble_block_input},
+    blob::get_blob_infos_from_blocks, execute::HostExecutor, witness::assemble_evm_input,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,26 +30,8 @@ pub struct ExecuteResult {
 pub async fn execute_with_basic_rpc(
     block_number: u64,
     provider: &DynProvider,
-) -> Result<BlockInput, anyhow::Error> {
-    let output: HostExecutorOutput =
-        HostExecutor::execute_block_with_basic_rpc(block_number, provider).await?;
-
-    // let prev_block = query_block(block_number.saturating_sub(1), provider).await?;
-    let block_input = assemble_block_input(output);
-    Ok(block_input)
-}
-
-/// Execute a single block using a single `debug_executionWitness` RPC call.
-pub async fn execute_with_witness(
-    block_number: u64,
-    provider: &DynProvider,
-) -> Result<BlockInput, anyhow::Error> {
-    let output: HostExecutorOutput =
-        HostExecutor::execute_block_with_witness(block_number, provider).await?;
-
-    // let prev_block = query_block(block_number.saturating_sub(1), provider).await?;
-    let block_input = assemble_block_input(output);
-    Ok(block_input)
+) -> Result<EvmInput, anyhow::Error> {
+    execute_range_basic_rpc(block_number, block_number, provider).await
 }
 
 pub async fn try_execute_batch(
@@ -69,7 +49,7 @@ pub async fn try_execute_batch(
             .context("Failed to build tokio runtime for shadow exec host")?;
         runtime.block_on(async {
             let execute = async |mode| {
-                let block_inputs = match mode {
+                let evm = match mode {
                     ShadowExecuteMode::Rpc => {
                         execute_range_basic_rpc(start_block, end_block, &provider).await?
                     }
@@ -78,9 +58,8 @@ pub async fn try_execute_batch(
                     }
                     ShadowExecuteMode::Both => unreachable!("execute one mode at a time"),
                 };
-                let blob_infos =
-                    get_blob_infos_from_blocks(block_inputs.iter().map(|b| &b.current_block))?;
-                verify(ExecutorInput { block_inputs, blob_infos })
+                let blob_infos = get_blob_infos_from_blocks(&evm.blocks)?;
+                verify(ExecutorInput { evm, blob_infos })
                     .with_context(|| format!("native execution failed ({mode:?})"))
             };
 
@@ -107,18 +86,20 @@ pub async fn try_execute_batch(
 }
 
 /// Execute a range of blocks (inclusive) using per-account `eth_getProof` RPC calls.
+///
+/// Debugging only: blocks whose removals collapse a branch onto a sibling branch fail.
 pub async fn execute_range_basic_rpc(
     start_block: u64,
     end_block: u64,
     provider: &DynProvider,
-) -> Result<Vec<BlockInput>, anyhow::Error> {
+) -> Result<EvmInput, anyhow::Error> {
     log::info!("Executing blocks from {} to {} using host execution", start_block, end_block);
-    let mut block_inputs = Vec::new();
+    let force_included = force_include_nodes(start_block, provider).await?;
+    let mut outputs = Vec::new();
     for block_number in start_block..=end_block {
-        let block_input = execute_with_basic_rpc(block_number, provider).await?;
-        block_inputs.push(block_input);
+        outputs.push(HostExecutor::execute_block_with_basic_rpc(block_number, provider).await?);
     }
-    Ok(block_inputs)
+    assemble_evm_input(force_included, outputs)
 }
 
 /// Execute a range of blocks (inclusive) using `debug_executionWitness` RPC calls.
@@ -126,14 +107,23 @@ pub async fn execute_range_with_witness(
     start_block: u64,
     end_block: u64,
     provider: &DynProvider,
-) -> Result<Vec<BlockInput>, anyhow::Error> {
+) -> Result<EvmInput, anyhow::Error> {
     log::info!("Executing blocks from {} to {} using witness execution", start_block, end_block);
-    let mut block_inputs = Vec::new();
+    let force_included = force_include_nodes(start_block, provider).await?;
+    let mut outputs = Vec::new();
     for block_number in start_block..=end_block {
-        let block_input = execute_with_witness(block_number, provider).await?;
-        block_inputs.push(block_input);
+        outputs.push(HostExecutor::execute_block_with_witness(block_number, provider).await?);
     }
-    Ok(block_inputs)
+    assemble_evm_input(force_included, outputs)
+}
+
+/// Fetches the force-included state in the pre-state of a batch starting at `start_block`.
+async fn force_include_nodes(
+    start_block: u64,
+    provider: &DynProvider,
+) -> Result<Vec<alloy_primitives::Bytes>, anyhow::Error> {
+    let prev_block = start_block.checked_sub(1).context("start_block must be > 0")?;
+    HostExecutor::force_include_nodes(prev_block, provider).await
 }
 
 #[cfg(test)]
@@ -146,14 +136,15 @@ mod tests {
     };
 
     use alloy_consensus::BlockHeader;
-    use alloy_primitives::{Address, B256, hex};
+    use alloy_primitives::{B256, hex};
     use alloy_provider::{Provider, ProviderBuilder};
     use morph_primitives::MorphHeader;
-    use prover_executor_client::{EVMVerifier, types::input::BlockInput};
-    use prover_executor_host::utils::{
-        HostExecutorOutput, assemble_block_input, query_morph_rpc_block,
+    use prover_executor_client::{
+        EVMVerifier,
+        types::{batch::BatchInfo as ClientBatchInfo, input::EvmInput},
     };
-    use prover_utils::witness::{load_inputs, resolve_block_input_files};
+    use prover_executor_host::utils::query_morph_rpc_block;
+    use prover_utils::witness::{load_input, resolve_block_input_files};
 
     use crate::{
         BatchInfo,
@@ -172,9 +163,9 @@ mod tests {
         let provider = ProviderBuilder::new().connect_http(rpc.parse().unwrap()).erased();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let block_inputs =
+        let input =
             rt.block_on(execute_range_basic_rpc(start_block, end_block, &provider)).unwrap();
-        let _batch_info = EVMVerifier::verify(block_inputs).unwrap();
+        let _batch_info = EVMVerifier::verify(input).unwrap();
     }
 
     // cargo test -p shadow-proving --lib -- execute::tests::test_execute_range_with_witness --exact --nocapture -- --start-block 0x35 --end-block 0x36 --rpc http://127.0.0.1:9545
@@ -186,10 +177,10 @@ mod tests {
         let provider = ProviderBuilder::new().connect_http(rpc.parse().unwrap()).erased();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let block_inputs =
+        let input =
             rt.block_on(execute_range_with_witness(start_block, end_block, &provider)).unwrap();
         log::info!("Executing blocks from {} to {} using client execution", start_block, end_block);
-        let _batch_info = EVMVerifier::verify(block_inputs).unwrap();
+        let _batch_info = EVMVerifier::verify(input).unwrap();
     }
 
     // cargo test -p shadow-proving --lib -- execute::tests::test_execute_save_block --exact --nocapture -- --block-number 19997 --rpc http://127.0.0.1:9545
@@ -199,11 +190,11 @@ mod tests {
 
         let (start_block, rpc) = test_args::read_block_number_args_from_argv();
         let provider = ProviderBuilder::new().connect_http(rpc.parse().unwrap()).erased();
-        let block_input = execute_with_basic_rpc(start_block, &provider).await.unwrap();
-        let _ = EVMVerifier::verify(vec![block_input.clone()]).unwrap();
+        let input = execute_with_basic_rpc(start_block, &provider).await.unwrap();
+        let _ = EVMVerifier::verify(input.clone()).unwrap();
         let input_path = format!("../../testdata/state/block_{}.json", start_block);
         let file = File::create(&input_path).unwrap();
-        serde_json::to_writer(file, &vec![block_input]).unwrap();
+        serde_json::to_writer(file, &input).unwrap();
         println!("Saved executor input to {input_path}");
     }
 
@@ -234,20 +225,21 @@ mod tests {
         let paths = resolve_block_input_files(&[]);
         assert!(!paths.is_empty(), "No block input files found");
         for path in paths {
-            let block_inputs: Vec<BlockInput> = load_inputs(path.to_str().unwrap());
-            let block_num = block_inputs[0].current_block.number();
-            let _ = EVMVerifier::verify(block_inputs).unwrap();
+            let input: EvmInput = load_input(path.to_str().unwrap());
+            let block_num = input.blocks[0].number();
+            let _ = EVMVerifier::verify(input).unwrap();
             println!("block_{:?} verify success", block_num);
         }
     }
 
+    /// Computes the data hash of a mainnet block range without executing it.
     #[tokio::test]
     async fn execute_batch_input() {
         env_logger::Builder::new().filter_level(log::LevelFilter::Info).format_target(false).init();
         let provider = ProviderBuilder::new()
             .connect_http("https://rpc-quicknode.morphl2.io".parse().unwrap())
             .erased();
-        let mut inputs = vec![];
+        let mut blocks = vec![];
         for block_number in 20430946u64..20431546u64 {
             let current_block = query_morph_rpc_block(block_number, &provider).await.unwrap();
             println!(
@@ -261,18 +253,7 @@ mod tests {
                 .into_consensus_block()
                 .map_header(|header| header.into_consensus())
                 .map_transactions(|tx| tx.into_inner());
-
-            let output: HostExecutorOutput = HostExecutorOutput {
-                chain_id: 2818,
-                beneficiary: Address::default(),
-                block: morph_block.clone(),
-                state: Default::default(),
-                codes: Default::default(),
-                prev_state_root: Default::default(),
-                post_state_root: Default::default(),
-            };
-            let block_input = assemble_block_input(output);
-            inputs.push(block_input);
+            blocks.push(morph_block);
         }
 
         let path = Path::new("proof/shadow_input.json");
@@ -280,16 +261,9 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         let file = File::create(path).unwrap();
-        serde_json::to_writer(file, &inputs).unwrap();
-        println!("Saved executor input to proof/shadow_input.json");
-
-        let batch_info = prover_executor_client::types::batch::BatchInfo::from_block_inputs(
-            B256::default(),
-            &inputs,
-        )
-        .unwrap();
-        println!("batch_info: {batch_info:?}");
-        println!("batch_info.data_hash: {:?}", hex::encode_prefixed(batch_info.data_hash()));
+        serde_json::to_writer(file, &blocks).unwrap();
+        println!("Saved blocks to proof/shadow_input.json");
+        print_data_hash(&blocks);
     }
 
     #[tokio::test]
@@ -297,12 +271,15 @@ mod tests {
         env_logger::Builder::new().filter_level(log::LevelFilter::Info).format_target(false).init();
         let file = File::open("proof/shadow_input.json").unwrap();
         let reader = BufReader::new(file);
-        let inputs: Vec<BlockInput> = serde_json::from_reader(reader).unwrap();
-        let batch_info = prover_executor_client::types::batch::BatchInfo::from_block_inputs(
-            B256::default(),
-            &inputs,
-        )
-        .unwrap();
+        let blocks: Vec<morph_primitives::Block> = serde_json::from_reader(reader).unwrap();
+        print_data_hash(&blocks);
+    }
+
+    fn print_data_hash(blocks: &[morph_primitives::Block]) {
+        // The withdraw root is not needed for the data hash: use an empty post state.
+        let state = prover_mpt::SparseState::new(prover_mpt::EMPTY_ROOT_HASH, []).unwrap();
+        let batch_info =
+            ClientBatchInfo::from_blocks(2818, B256::default(), blocks, &state).unwrap();
         println!("batch_info: {batch_info:?}");
         println!("batch_info.data_hash: {:?}", hex::encode_prefixed(batch_info.data_hash()));
     }

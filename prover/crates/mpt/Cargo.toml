@@ -1,27 +1,25 @@
 [package]
 name = "prover-mpt"
+description = "Chain-agnostic sparse Ethereum state built on zeth-mpt from untrusted raw RLP trie nodes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rlp.workspace = true
-serde.workspace = true
-thiserror.workspace = true
-
-# reth
-reth-trie.workspace = true
-
-# alloy
-alloy-primitives.workspace = true
+zeth-mpt.workspace = true
+serde = { workspace = true, features = ["derive"] }
+alloy-primitives = { workspace = true, features = ["serde", "map-indexmap"] }
 alloy-rlp.workspace = true
-alloy-rpc-types.workspace = true
-alloy-rpc-types-debug = { workspace = true, optional = true }
+alloy-trie = { workspace = true, features = ["ethereum"] }
+
+# optional: `SparseState::apply_bundle`
+revm = { workspace = true, optional = true }
 
 [dev-dependencies]
-hex-literal.workspace = true
+minicbor-serde.workspace = true
+serde_json.workspace = true
 
 [features]
-default = ["execution-witness"]
-execution-witness = ["dep:alloy-rpc-types-debug"]
+default = []
+revm = ["dep:revm"]

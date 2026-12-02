@@ -51,7 +51,7 @@ fn list_json_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub fn load_inputs<T: DeserializeOwned>(file_path: &str) -> Vec<T> {
+pub fn load_input<T: DeserializeOwned>(file_path: &str) -> T {
     let file = File::open(file_path).unwrap();
     let reader = BufReader::new(file);
     serde_json::from_reader(reader).unwrap()

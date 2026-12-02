@@ -13,7 +13,7 @@ prover-primitives = { workspace = true }
 prover-executor-client = { workspace = true }
 prover-storage-rpc = { workspace = true }
 prover-executor-core.workspace = true
-prover-mpt = { workspace = true }
+prover-mpt = { workspace = true, features = ["revm"] }
 revm = { workspace = true }
 alloy-provider = { workspace = true }
 alloy-network = { workspace = true }
@@ -21,7 +21,6 @@ alloy-rpc-types = { workspace = true }
 alloy-rpc-types-debug = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-consensus.workspace = true
-reth-trie.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 log = { workspace = true }

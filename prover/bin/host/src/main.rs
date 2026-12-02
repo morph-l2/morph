@@ -8,7 +8,7 @@ use morph_prove::{
     utils::command_args::parse_u64_auto_radix,
 };
 use prover_executor_client::types::input::ExecutorInput;
-use prover_executor_host::{ClientBlockInput, blob::get_blob_infos_from_blocks};
+use prover_executor_host::{EvmInput, blob::get_blob_infos_from_blocks};
 
 /// The arguments for the command.
 #[derive(Parser, Debug)]
@@ -18,7 +18,7 @@ struct Args {
     #[clap(long)]
     prove: bool,
     /// Block trace file path (json).
-    #[clap(long, default_value = "./testdata/mpt/mainnet_25215.json")]
+    #[clap(long, default_value = "./testdata/block_inputs/mainnet_25215.json")]
     block_path: String,
     /// Fetch block state via per-account `eth_getProof` RPC calls.
     ///
@@ -65,10 +65,9 @@ async fn main() {
         execute_batch(1, args.start_block, args.end_block, &provider, source).await.unwrap()
     } else {
         // Use local witness file.
-        let block_inputs: Vec<ClientBlockInput> = load_inputs(&args.block_path);
-        let blob_infos =
-            get_blob_infos_from_blocks(block_inputs.iter().map(|b| &b.current_block)).unwrap();
-        ExecutorInput { block_inputs, blob_infos }
+        let evm: EvmInput = load_input(&args.block_path);
+        let blob_infos = get_blob_infos_from_blocks(&evm.blocks).unwrap();
+        ExecutorInput { evm, blob_infos }
     };
     if args.save_input {
         let input_path =
@@ -92,7 +91,7 @@ async fn main() {
     }
 }
 
-fn load_inputs(file_path: &str) -> Vec<ClientBlockInput> {
+fn load_input(file_path: &str) -> EvmInput {
     let file = File::open(file_path).unwrap();
     let reader = BufReader::new(file);
     serde_json::from_reader(reader).unwrap()

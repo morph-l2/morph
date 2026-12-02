@@ -124,9 +124,9 @@ pub fn populate_kzg(blob_bytes: &[u8]) -> Result<BlobInfo> {
     let commitment = kzg_settings.blob_to_kzg_commitment(&blob)?;
     let proof = kzg_settings.compute_blob_kzg_proof(&blob, &commitment.to_bytes())?;
     let blob_info = BlobInfo {
-        blob_data: blob_bytes.to_vec(),
-        commitment: commitment.to_vec(),
-        proof: proof.as_slice().to_vec(),
+        blob_data: blob_bytes.to_vec().into(),
+        commitment: commitment.to_vec().into(),
+        proof: proof.as_slice().to_vec().into(),
     };
 
     Ok(blob_info)
