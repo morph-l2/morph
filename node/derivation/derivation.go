@@ -203,18 +203,19 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 // from resetTo+1. This is the manual way out when the execution client is
 // behind the cursor by more than the retained batch records cover. Nothing
 // else is touched; re-derivation skips the blocks the execution client has.
-func resetDerivationCursor(db Database, logger tmlog.Logger, resetTo *uint64) {
-	if resetTo == nil {
+// Zero means the flag is not set.
+func resetDerivationCursor(db Database, logger tmlog.Logger, resetTo uint64) {
+	if resetTo == 0 {
 		return
 	}
 	var previous any = "unset"
 	if cursor := db.ReadLatestDerivationL1Height(); cursor != nil {
 		previous = *cursor
 	}
-	db.WriteLatestDerivationL1Height(*resetTo)
+	db.WriteLatestDerivationL1Height(resetTo)
 	logger.Error("derivation L1 cursor reset by --derivation.reset-l1-height; "+
 		"remove the flag now, otherwise every restart resets the cursor again",
-		"previous", previous, "cursor", *resetTo)
+		"previous", previous, "cursor", resetTo)
 }
 
 func (d *Derivation) Start() {

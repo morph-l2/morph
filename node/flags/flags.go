@@ -338,7 +338,7 @@ var (
 
 	DerivationResetL1Height = cli.Uint64Flag{
 		Name:   "derivation.reset-l1-height",
-		Usage:  "One-off manual recovery: at startup, overwrite the persisted derivation L1 cursor with this height, so derivation scans L1 again from the next block. Blocks the execution client already has are skipped. Remove the flag after the node has started with it; while it stays set, every restart resets the cursor again.",
+		Usage:  "One-off manual recovery: at startup, overwrite the persisted derivation L1 cursor with this height, so derivation scans L1 again from the next block. Blocks the execution client already has are skipped. Remove the flag after the node has started with it; while it stays set, every restart resets the cursor again. 0 (the default) does nothing.",
 		EnvVar: prefixEnvVar("DERIVATION_RESET_L1_HEIGHT"),
 	}
 	// Logger

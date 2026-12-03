@@ -167,12 +167,13 @@ func TestResetDerivationCursor(t *testing.T) {
 	records := []*nodedb.DerivationBatch{testBatch(4_078_921, 100, 183_891, 184_203)}
 	db.WriteDerivationProgress(4_078_941, records)
 
-	resetDerivationCursor(db, tmlog.NewNopLogger(), nil)
+	// Zero means the flag is not set: nothing is written.
+	resetDerivationCursor(db, tmlog.NewNopLogger(), 0)
 	require.Equal(t, uint64(4_078_941), *db.ReadLatestDerivationL1Height())
 
 	// Only the cursor moves; the batch records are left as they are.
 	resetTo := uint64(4_000_000)
-	resetDerivationCursor(db, tmlog.NewNopLogger(), &resetTo)
+	resetDerivationCursor(db, tmlog.NewNopLogger(), resetTo)
 	require.Equal(t, resetTo, *db.ReadLatestDerivationL1Height())
 	require.Equal(t, records, db.batches)
 

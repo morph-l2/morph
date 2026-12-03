@@ -139,21 +139,24 @@ func TestBatchRetentionBlocks(t *testing.T) {
 }
 
 func TestResetL1Height(t *testing.T) {
-	cfg := DefaultConfig()
-	if err := cfg.SetCliContext(newVerifyModeTestContext(t, nil)); err != nil {
-		t.Fatalf("SetCliContext: %v", err)
-	}
-	if cfg.ResetL1Height != nil {
-		t.Fatalf("ResetL1Height = %d, want unset", *cfg.ResetL1Height)
-	}
-
-	cfg = DefaultConfig()
-	values := map[string]string{flags.DerivationResetL1Height.Name: "4078920"}
-	if err := cfg.SetCliContext(newVerifyModeTestContext(t, values)); err != nil {
-		t.Fatalf("SetCliContext: %v", err)
-	}
-	if cfg.ResetL1Height == nil || *cfg.ResetL1Height != 4078920 {
-		t.Fatalf("ResetL1Height = %v, want 4078920", cfg.ResetL1Height)
+	for _, test := range []struct {
+		name   string
+		values map[string]string
+		want   uint64
+	}{
+		{name: "unset", want: 0},
+		{name: "zero is the same as unset", values: map[string]string{flags.DerivationResetL1Height.Name: "0"}, want: 0},
+		{name: "explicit height", values: map[string]string{flags.DerivationResetL1Height.Name: "4078920"}, want: 4078920},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if err := cfg.SetCliContext(newVerifyModeTestContext(t, test.values)); err != nil {
+				t.Fatalf("SetCliContext: %v", err)
+			}
+			if cfg.ResetL1Height != test.want {
+				t.Fatalf("ResetL1Height = %d, want %d", cfg.ResetL1Height, test.want)
+			}
+		})
 	}
 }
 
