@@ -8313,8 +8313,8 @@ dependencies = [
  "morph-primitives",
  "morph-revm",
  "prover-executor-core",
- "prover-mpt",
  "prover-primitives",
+ "prover-state",
  "prover-storage-witness",
  "revm",
  "serde",
@@ -8362,27 +8362,13 @@ dependencies = [
  "morph-rpc",
  "prover-executor-client",
  "prover-executor-core",
- "prover-mpt",
  "prover-primitives",
+ "prover-state",
  "prover-storage-rpc",
  "revm",
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "prover-mpt"
-version = "2.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
- "minicbor-serde",
- "revm",
- "serde",
- "serde_json",
- "zeth-mpt",
 ]
 
 [[package]]
@@ -8423,6 +8409,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "prover-state"
+version = "2.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "minicbor-serde",
+ "revm",
+ "serde",
+ "serde_json",
+ "stateless-mpt",
+]
+
+[[package]]
 name = "prover-storage-rpc"
 version = "2.1.0"
 dependencies = [
@@ -8438,8 +8438,8 @@ dependencies = [
  "async-trait",
  "log",
  "morph-primitives",
- "prover-mpt",
  "prover-primitives",
+ "prover-state",
  "prover-storage-witness",
  "reth-storage-errors",
  "revm",
@@ -8454,7 +8454,7 @@ name = "prover-storage-witness"
 version = "2.1.0"
 dependencies = [
  "alloy-primitives",
- "prover-mpt",
+ "prover-state",
  "revm",
 ]
 
@@ -12351,8 +12351,8 @@ dependencies = [
  "prometheus",
  "prover-executor-client",
  "prover-executor-host",
- "prover-mpt",
  "prover-primitives",
+ "prover-state",
  "prover-utils",
  "reqwest 0.13.4",
  "serde",
@@ -13694,6 +13694,17 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "stateless-mpt"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "arrayvec",
+ "serde_json",
+]
 
 [[package]]
 name = "static_assertions"
@@ -16013,17 +16024,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.111",
-]
-
-[[package]]
-name = "zeth-mpt"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
- "arrayvec",
- "serde_json",
 ]
 
 [[package]]

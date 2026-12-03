@@ -1,5 +1,5 @@
 [package]
-name = "zeth-mpt"
+name = "stateless-mpt"
 description = "In-tree fork of paradigmxyz/stateless crates/zeth-mpt (see FORK.md)"
 edition = "2021"
 version = "0.1.0"

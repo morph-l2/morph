@@ -2,7 +2,7 @@ use alloy_consensus::BlockHeader;
 use alloy_primitives::B256;
 use morph_primitives::{Block, MorphHeader};
 use prover_executor_core::{MorphExecutor, chain_spec_by_chain_id, validate_block_pre_execution};
-use prover_mpt::SparseState;
+use prover_state::SparseState;
 use prover_storage_witness::{CodeIndex, WitnessDb};
 
 use crate::types::{batch::BatchInfo, error::ClientError, input::EvmInput};
@@ -208,7 +208,7 @@ mod tests {
     use alloy_primitives::{Signature, U256};
     use morph_primitives::{MorphTxEnvelope, TxL1Msg, TxMorph};
     use prover_executor_core::MAINNET_CHAIN_ID;
-    use prover_mpt::{EMPTY_ROOT_HASH, StateWitness};
+    use prover_state::{EMPTY_ROOT_HASH, StateWitness};
 
     use super::*;
 

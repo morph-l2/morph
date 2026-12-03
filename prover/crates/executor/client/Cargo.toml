@@ -24,7 +24,7 @@ prover-executor-core.workspace = true
 prover-primitives.workspace = true
 prover-storage-witness.workspace = true
 # prover-utils.workspace = true
-prover-mpt = { workspace = true, features = ["revm"] }
+prover-state = { workspace = true, features = ["revm"] }
 morph-chainspec = { workspace = true }
 morph-revm = { workspace = true }
 morph-primitives = { workspace = true }

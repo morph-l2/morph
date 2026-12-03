@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use alloy_primitives::{B256, Bytes, keccak256};
 use anyhow::{Context, bail, ensure};
 use prover_executor_client::types::input::EvmInput;
-use prover_mpt::{StateWitness, reachable_nodes};
+use prover_state::{StateWitness, reachable_nodes};
 
 use crate::utils::HostExecutorOutput;
 

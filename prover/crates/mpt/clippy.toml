@@ -1,6 +1,0 @@
-# The non-`try_*` trie accessors unwrap internally and panic on unresolved (witness-omitted) nodes.
-disallowed-methods = [
-    { path = "zeth_mpt::CachedTrie::get", reason = "panics on unresolved nodes, use try_get" },
-    { path = "zeth_mpt::CachedTrie::remove", reason = "panics on unresolved nodes, use try_remove" },
-    { path = "zeth_mpt::CachedTrie::insert", reason = "panics on unresolved nodes, use try_insert" },
-]

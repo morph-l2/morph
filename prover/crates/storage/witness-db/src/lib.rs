@@ -5,7 +5,7 @@ use alloy_primitives::{
     Bytes,
     map::{B256Map, HashMap},
 };
-use prover_mpt::{MptError, SparseState};
+use prover_state::{MptError, SparseState};
 use revm::{
     DatabaseRef,
     context::DBErrorMarker,

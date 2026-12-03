@@ -8,8 +8,8 @@ members = [
     "crates/executor/client",
     "crates/executor/core",
     "crates/primitives",
-    "crates/mpt",
-    "crates/zeth-mpt",
+    "crates/state",
+    "crates/stateless-mpt",
     "crates/utils",
     "crates/storage/rpc-db",
     "crates/storage/witness-db",
@@ -24,8 +24,8 @@ default-members = [
     "crates/executor/client",
     "crates/executor/core",
     "crates/primitives",
-    "crates/mpt",
-    "crates/zeth-mpt",
+    "crates/state",
+    "crates/stateless-mpt",
     "crates/utils",
     "crates/storage/rpc-db",
     "crates/storage/witness-db",
@@ -158,8 +158,8 @@ prover-executor-host = { path = "crates/executor/host" }
 prover-primitives = { path = "crates/primitives" }
 prover-storage-rpc = { path = "./crates/storage/rpc-db" }
 prover-storage-witness = { path = "./crates/storage/witness-db" }
-prover-mpt = { path = "crates/mpt" }
-zeth-mpt = { path = "crates/zeth-mpt" }
+prover-state = { path = "crates/state" }
+stateless-mpt = { path = "crates/stateless-mpt" }
 prover-utils = { path = "crates/utils" }
 
 

@@ -8,7 +8,7 @@ use alloy_primitives::{
     map::{B256IndexMap, indexmap::map::Entry},
 };
 use alloy_trie::{EMPTY_ROOT_HASH, TrieAccount};
-use zeth_mpt::CachedTrie;
+use stateless_mpt::CachedTrie;
 
 use crate::MptError;
 

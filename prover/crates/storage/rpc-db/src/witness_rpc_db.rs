@@ -9,7 +9,7 @@ use alloy_provider::{Network, Provider};
 use alloy_rlp::Decodable;
 use alloy_rpc_types::BlockId;
 use morph_primitives::MorphHeader;
-use prover_mpt::SparseState;
+use prover_state::SparseState;
 use prover_storage_witness::{CodeIndex, WitnessDb};
 use reth_storage_errors::{db::DatabaseError, provider::ProviderError};
 use revm::{

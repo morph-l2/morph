@@ -15,7 +15,7 @@ alloy-primitives = { workspace = true, features = [
     "map-foldhash",
 ] }
 prover-primitives = { workspace = true }
-prover-mpt = { workspace = true }
+prover-state = { workspace = true }
 morph-primitives = { workspace = true }
 alloy-rpc-types = { workspace = true }
 alloy-rpc-types-debug = { workspace = true }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rlp::Encodable;
 use alloy_trie::{EMPTY_ROOT_HASH, HashBuilder, Nibbles, TrieAccount, proof::ProofRetainer};
-use prover_mpt::{AccountInfo, AccountUpdate, SparseState, reachable_nodes};
+use prover_state::{AccountInfo, AccountUpdate, SparseState, reachable_nodes};
 
 /// A reference world state with full knowledge of all values.
 #[derive(Clone, Default)]
@@ -355,17 +355,17 @@ fn reachable_nodes_keeps_exactly_the_reachable_nodes() {
 
 #[test]
 fn witness_serde_roundtrip() {
-    let witness = prover_mpt::StateWitness {
+    let witness = prover_state::StateWitness {
         state_nodes: vec![Bytes::from_static(&[1, 2, 3]), Bytes::from(vec![0xab; 600])],
         codes: vec![Bytes::from_static(&[0x60, 0x00])],
     };
     let json = serde_json::to_string(&witness).unwrap();
     assert!(json.starts_with(r#"{"state_nodes":["0x010203","#));
-    assert_eq!(serde_json::from_str::<prover_mpt::StateWitness>(&json).unwrap(), witness);
+    assert_eq!(serde_json::from_str::<prover_state::StateWitness>(&json).unwrap(), witness);
 
     let cbor = minicbor_serde::to_vec(&witness).unwrap();
     assert_eq!(minicbor_serde::to_vec(&witness).unwrap(), cbor);
-    assert_eq!(minicbor_serde::from_slice::<prover_mpt::StateWitness>(&cbor).unwrap(), witness);
+    assert_eq!(minicbor_serde::from_slice::<prover_state::StateWitness>(&cbor).unwrap(), witness);
     // byte strings, not arrays of integers
     assert!(cbor.len() < 3 + 2 + 600 + 2 + 64, "{}", cbor.len());
 }

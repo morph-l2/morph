@@ -1,4 +1,4 @@
-//! Sparse Ethereum world state backed by [`zeth_mpt`].
+//! Sparse Ethereum world state backed by [`stateless_mpt`].
 //!
 //! The state is built from a trusted state root and an untrusted pool of raw RLP trie nodes.
 //! Every node is hashed here and only reachable through a hash reference that starts at a trusted

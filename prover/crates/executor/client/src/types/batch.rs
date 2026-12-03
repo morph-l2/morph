@@ -1,8 +1,8 @@
 use alloy_consensus::{BlockHeader, SignableTransaction};
 use alloy_primitives::Keccak256;
 use morph_primitives::{Block, MorphTxEnvelope};
-use prover_mpt::SparseState;
 use prover_primitives::predeployed::l2_to_l1_message::{WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT};
+use prover_state::SparseState;
 use revm::primitives::B256;
 
 use crate::types::error::ClientError;

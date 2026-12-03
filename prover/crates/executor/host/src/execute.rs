@@ -4,8 +4,8 @@ use alloy_provider::{DynProvider, Provider};
 use anyhow::{Context, bail};
 use morph_primitives::{MorphHeader, MorphTxEnvelope};
 use prover_executor_core::{MorphExecutor, chain_spec_by_chain_id, validate_block_pre_execution};
-use prover_mpt::SparseState;
 use prover_primitives::predeployed::l2_to_l1_message::{WITHDRAW_ROOT_ADDRESS, WITHDRAW_ROOT_SLOT};
+use prover_state::SparseState;
 use prover_storage_rpc::{
     basic_rpc_db::{BasicRpcDb, RpcDb},
     witness_rpc_db::{ExecutionWitnessRpcDb, force_include_nodes},

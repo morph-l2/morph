@@ -1,5 +1,5 @@
 use alloy_primitives::{Address, B256, FixedBytes, U256};
-use prover_mpt::MptError;
+use prover_state::MptError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {

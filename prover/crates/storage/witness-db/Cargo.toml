@@ -11,4 +11,4 @@ alloy-primitives = { workspace = true, features = [
     "map-foldhash",
 ] }
 revm = { workspace = true, features = ["serde", "bn"] }
-prover-mpt = { workspace = true }
+prover-state = { workspace = true }

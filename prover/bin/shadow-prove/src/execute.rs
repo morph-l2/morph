@@ -277,7 +277,7 @@ mod tests {
 
     fn print_data_hash(blocks: &[morph_primitives::Block]) {
         // The withdraw root is not needed for the data hash: use an empty post state.
-        let state = prover_mpt::SparseState::new(prover_mpt::EMPTY_ROOT_HASH, []).unwrap();
+        let state = prover_state::SparseState::new(prover_state::EMPTY_ROOT_HASH, []).unwrap();
         let batch_info =
             ClientBatchInfo::from_blocks(2818, B256::default(), blocks, &state).unwrap();
         println!("batch_info: {batch_info:?}");

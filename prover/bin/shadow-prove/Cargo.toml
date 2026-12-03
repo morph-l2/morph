@@ -42,4 +42,4 @@ morph-primitives = { workspace = true }
 
 [dev-dependencies]
 clap = { workspace = true, features = ["derive"] }
-prover-mpt.workspace = true
+prover-state.workspace = true

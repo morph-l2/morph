@@ -1,16 +1,17 @@
-# zeth-mpt (in-tree fork)
+# stateless-mpt (in-tree fork)
 
 | | |
 |---|---|
 | Upstream | https://github.com/paradigmxyz/stateless |
-| Path | `crates/zeth-mpt` |
+| Upstream path | `crates/zeth-mpt` |
+| Local path | `crates/stateless-mpt` |
 | Commit | `b7c14668085547113a2715979fc20300d26cdb3f` (reth guest `reth-guest-v0.1.0-rc.9`) |
 | Copied | 2026-11-30 |
 | License | Apache-2.0 (Copyright 2025 RISC Zero, Inc.) |
 
 Relevant upstream hardening already included: #54 `7be49263` (reject over-long paths),
 #61 `e5837d7c` (reject malformed nodes). The storage reset semantics of #64 `14d0444` are
-implemented in `prover-mpt` (`SparseState::apply_bundle`), not here.
+implemented in `prover-state` (`SparseState::apply_bundle`), not here.
 
 ## Local changes
 

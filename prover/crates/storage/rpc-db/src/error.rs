@@ -1,5 +1,5 @@
 use alloy_transport::TransportError;
-use prover_mpt::MptError;
+use prover_state::MptError;
 use revm::primitives::{Address, U256};
 
 /// Errors that can occur when interacting with the [RpcDb].

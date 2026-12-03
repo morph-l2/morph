@@ -1,6 +1,6 @@
 use alloy_primitives::{B256, Bytes};
 use morph_primitives::Block;
-use prover_mpt::StateWitness;
+use prover_state::StateWitness;
 use serde::{Deserialize, Serialize};
 
 /// A blob with its KZG commitment and proof.
