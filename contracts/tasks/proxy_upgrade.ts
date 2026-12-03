@@ -403,6 +403,9 @@ task("upgradeRollupBatchRing")
             if (configuredRollup.toLowerCase() !== taskArgs.rollupproxyaddr.toLowerCase()) {
                 throw new Error(`Submitter is configured for Rollup ${configuredRollup}`)
             }
+            // The call initialize5 makes. The legacy staking contract has a rollupContract() getter as
+            // well, but it does not answer this one.
+            await submitter.isActive(hre.ethers.constants.AddressZero, preflight)
         } catch (error) {
             const reason = error instanceof Error ? error.message : String(error)
             throw new Error(`Rollup Submitter preflight failed: ${reason}`)

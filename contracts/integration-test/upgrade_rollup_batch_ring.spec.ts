@@ -3,6 +3,8 @@ import { artifacts, ethers, network, run } from "hardhat"
 
 describe("upgradeRollupBatchRing", () => {
     const layer2ChainID = 900
+    // The Submitter, or the legacy staking contract before the Submitter cutover.
+    const submitterContractSlot = 151
     const lastFinalizedBatchIndexSlot = 157
     const lastCommittedBatchIndexSlot = 158
     // Batch hashes, keyed by batch index.
@@ -154,6 +156,31 @@ describe("upgradeRollupBatchRing", () => {
         const failure = await runAndCatch(deployment)
 
         expect(failure?.message).to.contain("Rollup Submitter preflight failed")
+    })
+
+    it("rejects a Rollup that still uses the legacy staking contract before deploying anything", async () => {
+        const [owner] = await ethers.getSigners()
+        const deployment = await deployRollupBeforeTheRing(false)
+        const proxyAdmin = await ethers.getContractAt("ProxyAdmin", deployment.proxyAdminAddress)
+        // The legacy staking contract has the rollupContract() getter of the Submitter and none of
+        // its other functions.
+        const legacyStakingFactory = await ethers.getContractFactory("MockLegacyL1Staking")
+        const legacyStaking = await legacyStakingFactory.deploy(deployment.rollupProxyAddress)
+        await legacyStaking.deployed()
+        await setStorage(
+            deployment.rollupProxyAddress,
+            ethers.utils.hexValue(submitterContractSlot),
+            legacyStaking.address
+        )
+        const nonceBefore = await owner.getTransactionCount()
+
+        const failure = await runAndCatch(deployment)
+
+        expect(failure?.message).to.contain("Rollup Submitter preflight failed")
+        expect(await owner.getTransactionCount()).to.equal(nonceBefore)
+        expect(await proxyAdmin.getProxyImplementation(deployment.rollupProxyAddress)).to.equal(
+            deployment.rollupImplementationAddress
+        )
     })
 
     it("reports success when a batch is reverted in the block of the upgrade", async () => {
