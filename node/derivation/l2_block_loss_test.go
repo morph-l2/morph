@@ -126,12 +126,31 @@ func TestRecoverL2BlockLoss(t *testing.T) {
 		require.Empty(t, db.batches)
 	})
 
-	t.Run("loss beyond the retained records stops the poll without touching the cursor", func(t *testing.T) {
+	t.Run("loss beyond the retained records leaves the poll and the cursor alone", func(t *testing.T) {
 		db := newDB()
-		require.True(t, newBlockLossTestDerivation(db).recoverL2BlockLoss(183_000))
+		require.False(t, newBlockLossTestDerivation(db).recoverL2BlockLoss(183_000))
 
 		require.Equal(t, cursor, *db.ReadLatestDerivationL1Height())
 		require.Len(t, db.batches, 2)
+	})
+
+	t.Run("manual cursor rewind after a loss beyond the records is not blocked", func(t *testing.T) {
+		db := newDB()
+		db.WriteLatestDerivationL1Height(4_000_000)
+		require.False(t, newBlockLossTestDerivation(db).recoverL2BlockLoss(183_000))
+
+		require.Equal(t, uint64(4_000_000), *db.ReadLatestDerivationL1Height())
+	})
+
+	t.Run("batch below startHeight is not rewound", func(t *testing.T) {
+		db := newDB()
+		d := newBlockLossTestDerivation(db)
+		d.startHeight = batchL1Block + 1
+		for i := 0; i < 2; i++ {
+			require.False(t, d.recoverL2BlockLoss(184_198))
+			require.Equal(t, cursor, *db.ReadLatestDerivationL1Height())
+			require.Len(t, db.batches, 2)
+		}
 	})
 
 	t.Run("cursor already before the batch is left alone", func(t *testing.T) {
@@ -141,6 +160,25 @@ func TestRecoverL2BlockLoss(t *testing.T) {
 
 		require.Equal(t, uint64(4_000_000), *db.ReadLatestDerivationL1Height())
 	})
+}
+
+func TestResetDerivationCursor(t *testing.T) {
+	db := newSelectorCursorTestDB()
+	records := []*nodedb.DerivationBatch{testBatch(4_078_921, 100, 183_891, 184_203)}
+	db.WriteDerivationProgress(4_078_941, records)
+
+	resetDerivationCursor(db, tmlog.NewNopLogger(), nil)
+	require.Equal(t, uint64(4_078_941), *db.ReadLatestDerivationL1Height())
+
+	// Only the cursor moves; the batch records are left as they are.
+	resetTo := uint64(4_000_000)
+	resetDerivationCursor(db, tmlog.NewNopLogger(), &resetTo)
+	require.Equal(t, resetTo, *db.ReadLatestDerivationL1Height())
+	require.Equal(t, records, db.batches)
+
+	// With the cursor reset, a loss older than the records does not hold up the poll.
+	require.False(t, newBlockLossTestDerivation(db).recoverL2BlockLoss(183_000))
+	require.Equal(t, resetTo, *db.ReadLatestDerivationL1Height())
 }
 
 func TestCommitProgress(t *testing.T) {

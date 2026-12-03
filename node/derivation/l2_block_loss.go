@@ -17,6 +17,12 @@ import (
 // recorded batch means blocks were lost: the cursor is rewound to the batch
 // holding the first missing block, and the normal path derives it again
 // (derive() skips the blocks that survived).
+//
+// The records are a best-effort backup, not a source of truth: they only ever
+// trigger a rewind they can fully carry out. When they cannot (the loss is
+// older than the retained records, or the batch lies below startHeight), the
+// check logs and steps aside, and the poll proceeds exactly as it would
+// without it, so an operator rewinding the L1 cursor by hand works as before.
 
 // mergeDerivationBatches appends the batches derived in this poll to the
 // retained records and trims the result to the retention window.
@@ -70,9 +76,9 @@ func (d *Derivation) commitProgress(l1Height uint64, derived []*db.DerivationBat
 
 // recoverL2BlockLoss checks whether the execution client's head fell below the
 // blocks derivation already applied and, if so, rewinds the L1 cursor so the
-// missing blocks are derived again. It returns true when the current poll must
-// stop: either the cursor was rewound, or the loss reaches further back than
-// the retained records and cannot be recovered automatically.
+// missing blocks are derived again. It returns true only when it rewound the
+// cursor, so the current poll must stop and the next one re-derives from the
+// new cursor. In every other case it returns false and leaves the poll alone.
 func (d *Derivation) recoverL2BlockLoss(l2Latest uint64) bool {
 	batches := d.db.ReadDerivationBatches()
 	if len(batches) == 0 {
@@ -87,13 +93,25 @@ func (d *Derivation) recoverL2BlockLoss(l2Latest uint64) bool {
 	batch := findDerivationBatch(batches, firstMissing)
 	if batch == nil {
 		d.logger.Error("L2 execution client lost more blocks than the retained batch records cover; "+
-			"derivation cannot recover by itself and is stopped. Restore the execution client to at least "+
-			"oldestRecoverableBlock-1, or rewind the derivation L1 cursor manually",
+			"automatic recovery skipped. Restart once with --derivation.reset-l1-height set below the L1 block of the batch "+
+			"holding block l2Latest+1",
 			"l2Latest", l2Latest,
 			"derivedHead", derivedHead,
 			"oldestRecoverableBlock", batches[0].FirstBlockNumber,
 			"batchRetentionBlocks", d.batchRetentionBlocks)
-		return true
+		return false
+	}
+
+	// rewindAndReset never goes below startHeight, so a batch under it cannot
+	// be re-derived this way; rewinding would only repeat on every poll.
+	if batch.L1BlockNumber < d.startHeight {
+		d.logger.Error("batch holding the first missing L2 block lies below derivation startHeight; "+
+			"automatic recovery skipped",
+			"l2Latest", l2Latest,
+			"batchIndex", batch.BatchIndex,
+			"batchL1Height", batch.L1BlockNumber,
+			"startHeight", d.startHeight)
+		return false
 	}
 
 	// The cursor is already at or before this batch (e.g. an operator moved it

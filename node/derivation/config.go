@@ -92,7 +92,10 @@ type Config struct {
 	VerifyMode            string          `json:"verify_mode"`
 	ReorgCheckDepth       uint64          `json:"reorg_check_depth"`
 	BatchRetentionBlocks  uint64          `json:"batch_retention_blocks"`
-	MetricsPort           uint64          `json:"metrics_port"`
+	// ResetL1Height, when set, overwrites the persisted derivation L1 cursor
+	// at startup (--derivation.reset-l1-height). Nil means leave it alone.
+	ResetL1Height *uint64 `json:"reset_l1_height,omitempty"`
+	MetricsPort   uint64  `json:"metrics_port"`
 }
 
 // BeaconRpcList splits the configured beacon RPC endpoint(s) on commas and
@@ -228,6 +231,11 @@ func (c *Config) SetCliContext(ctx *cli.Context) error {
 	}
 	if c.BatchRetentionBlocks == 0 {
 		c.BatchRetentionBlocks = DefaultBatchRetentionBlocks
+	}
+
+	if ctx.GlobalIsSet(flags.DerivationResetL1Height.Name) {
+		height := ctx.GlobalUint64(flags.DerivationResetL1Height.Name)
+		c.ResetL1Height = &height
 	}
 
 	l2EthAddr := ctx.GlobalString(flags.L2EthAddr.Name)

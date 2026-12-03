@@ -167,6 +167,8 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 		L2ToL1MessagePasser:   msgPasser,
 	}
 
+	resetDerivationCursor(db, logger, cfg.ResetL1Height)
+
 	// First-run startHeight default: when DB has no derivation cursor and no
 	// startHeight was configured (CLI/env or network preset), pin to the
 	// latest L1 confirmed block via the same path derivationBlock uses, so
@@ -194,6 +196,25 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 	}
 
 	return d, nil
+}
+
+// resetDerivationCursor applies --derivation.reset-l1-height: it overwrites
+// the persisted L1 cursor before derivation starts, so the first poll scans
+// from resetTo+1. This is the manual way out when the execution client is
+// behind the cursor by more than the retained batch records cover. Nothing
+// else is touched; re-derivation skips the blocks the execution client has.
+func resetDerivationCursor(db Database, logger tmlog.Logger, resetTo *uint64) {
+	if resetTo == nil {
+		return
+	}
+	var previous any = "unset"
+	if cursor := db.ReadLatestDerivationL1Height(); cursor != nil {
+		previous = *cursor
+	}
+	db.WriteLatestDerivationL1Height(*resetTo)
+	logger.Error("derivation L1 cursor reset by --derivation.reset-l1-height; "+
+		"remove the flag now, otherwise every restart resets the cursor again",
+		"previous", previous, "cursor", *resetTo)
 }
 
 func (d *Derivation) Start() {

@@ -138,6 +138,25 @@ func TestBatchRetentionBlocks(t *testing.T) {
 	}
 }
 
+func TestResetL1Height(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := cfg.SetCliContext(newVerifyModeTestContext(t, nil)); err != nil {
+		t.Fatalf("SetCliContext: %v", err)
+	}
+	if cfg.ResetL1Height != nil {
+		t.Fatalf("ResetL1Height = %d, want unset", *cfg.ResetL1Height)
+	}
+
+	cfg = DefaultConfig()
+	values := map[string]string{flags.DerivationResetL1Height.Name: "4078920"}
+	if err := cfg.SetCliContext(newVerifyModeTestContext(t, values)); err != nil {
+		t.Fatalf("SetCliContext: %v", err)
+	}
+	if cfg.ResetL1Height == nil || *cfg.ResetL1Height != 4078920 {
+		t.Fatalf("ResetL1Height = %v, want 4078920", cfg.ResetL1Height)
+	}
+}
+
 func TestBeaconRpcList(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -176,6 +195,7 @@ func newVerifyModeTestContext(t *testing.T, values map[string]string) *cli.Conte
 		flags.DerivationVerifyMode,
 		flags.MetricsPort,
 		flags.DerivationBatchRetentionBlocks,
+		flags.DerivationResetL1Height,
 		flags.L1BeaconAddr,
 		flags.L2EngineJWTSecret,
 	} {
