@@ -52,12 +52,9 @@ the existing Rollup, deploys the replacement with that value, and calls
 --rollupproxyaddr <rollup-proxy> --network <l1-network>`
 
 The task checks all of these conditions against the state of one block, before
-it deploys anything. `initialize5`
-enforces them on chain as well, except for the number of batches awaiting
-finalization. When the upgrade is sent without the task, for example from a
-multisig, check that number by hand: with `BATCH_RING_SIZE - 1` or more
-unfinalized batches the upgrade succeeds, and commits revert with
-`batch ring full` until enough batches are finalized.
+it deploys anything. `initialize5` enforces them on chain as well, so an upgrade
+that is sent without the task, for example from a multisig, reverts when one of
+them does not hold.
 
 A new deployment starts the ring in `initialize` and does not need this task.
 

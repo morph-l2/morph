@@ -285,6 +285,11 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         uint256 _startBatchIndex = lastCommittedBatchIndex + 1;
         require(_legacyBatchBlobVersionedHashes[_startBatchIndex] == bytes32(0), "reverted batch awaits recommit");
 
+        // The first batch in the ring can only be committed while fewer than BATCH_RING_SIZE - 1 batches
+        // await finalization. Starting the ring with more would stop every commit until enough of them
+        // are finalized.
+        require(_startBatchIndex - lastFinalizedBatchIndex < BATCH_RING_SIZE, "too many unfinalized batches");
+
         _startBatchRing(_startBatchIndex);
     }
 

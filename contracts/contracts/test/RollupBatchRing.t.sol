@@ -896,6 +896,33 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         }
     }
 
+    function test_initialize5_revertsWhileTooManyBatchesAwaitFinalization() public {
+        for (uint256 i = 1; i < RING; i++) {
+            uint256 memoryMark = _memoryMark();
+            _commit(i);
+            _releaseMemory(memoryMark);
+        }
+
+        // With RING - 1 unfinalized batches the first batch in the ring could not be committed:
+        // starting the ring would stop every commit until a batch is finalized.
+        Rollup nextImplementation = new Rollup(layer2ChainID);
+        hevm.prank(multisig);
+        hevm.expectRevert("too many unfinalized batches");
+        proxyAdmin.upgradeAndCall(
+            ITransparentUpgradeableProxy(payable(address(rollup))),
+            address(nextImplementation),
+            abi.encodeCall(Rollup.initialize5, ())
+        );
+        assertEq(rollup.batchRingStartIndex(), 0);
+
+        // One finalized batch makes room for it.
+        _finalize(1);
+        _startRing();
+        assertEq(rollup.batchRingStartIndex(), RING);
+        _commit(RING);
+        _assertBatchData(RING);
+    }
+
     function test_initialize5_runsOnce() public {
         _startRing();
 
@@ -1035,28 +1062,6 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         for (uint256 i = 1; i <= 3; i++) {
             _finalize(i);
         }
-    }
-
-    function test_cutover_firstRingBatchWaitsWhileTooManyBatchesAreUnfinalized() public {
-        for (uint256 i = 1; i < RING; i++) {
-            uint256 memoryMark = _memoryMark();
-            _commit(i);
-            _releaseMemory(memoryMark);
-        }
-
-        // initialize5 does not look at the number of unfinalized batches.
-        _startRing();
-        assertEq(rollup.batchRingStartIndex(), RING);
-
-        IRollup.BatchDataInput memory input = _input(RING, _root(RING));
-        _setBlobHash(_blobHash(RING));
-        hevm.prank(alice);
-        hevm.expectRevert("batch ring full");
-        rollup.commitBatch(input);
-
-        _finalize(1);
-        _commit(RING);
-        _assertBatchData(RING);
     }
 
     function test_cutover_whileABatchIsChallenged() public {
