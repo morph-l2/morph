@@ -64,7 +64,7 @@ const (
 //	MORPH_NODE_SEQUENCER_ENCLAVE_SECRET_ID_0=arn:aws:secretsmanager:...
 const (
 	EnclaveKMSKeyIDEnvPrefix   = "MORPH_NODE_SEQUENCER_ENCLAVE_KMS_KEY_ID_"
-	EnclaveSecretIDEnvPrefix   = "MORPH_NODE_SEQUENCER_ENCLAVE_SECRET_ID_"
+	EnclaveSecretIDEnvPrefix   = "MORPH_NODE_SEQUENCER_ENCLAVE_SECRET_ID_" //nolint:gosec // G101: env var name prefix, not a credential
 	enclaveKeyEnvPrefixSummary = "MORPH_NODE_SEQUENCER_ENCLAVE_{KMS_KEY_ID,SECRET_ID}_<n>"
 )
 
