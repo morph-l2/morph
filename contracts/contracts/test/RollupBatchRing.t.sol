@@ -24,6 +24,8 @@ abstract contract RollupBatchRingBase is L1MessageBaseTest {
 
     /// @dev Number of reusable per-batch storage entries.
     uint256 internal constant RING = BATCH_RING_SIZE;
+    /// @dev Legacy committed state roots, used by the batches below batchRingStartIndex.
+    uint256 internal constant LEGACY_COMMITTED_STATE_ROOTS_SLOT = 171;
     bytes32 internal constant WITHDRAWAL_ROOT = bytes32(uint256(3));
 
     bytes internal genesisHeader;
@@ -121,9 +123,14 @@ abstract contract RollupBatchRingBase is L1MessageBaseTest {
 
     /// @dev Commits batch `index` with a blob.
     function _commit(uint256 index, bytes32 postStateRoot) internal {
+        _commitAs(alice, index, postStateRoot);
+    }
+
+    /// @dev Commits batch `index` with a blob, sent by the submitter `sender`.
+    function _commitAs(address sender, uint256 index, bytes32 postStateRoot) internal {
         IRollup.BatchDataInput memory input = _input(index, postStateRoot);
         _setBlobHash(_blobHash(index));
-        hevm.prank(alice);
+        hevm.prank(sender);
         rollup.commitBatch(input);
         _track(index, postStateRoot);
     }
@@ -297,6 +304,18 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         }
 
         IRollup.BatchDataInput memory input = _input(RING, _root(RING));
+        _setBlobHash(_blobHash(RING));
+        hevm.prank(alice);
+        hevm.expectRevert("batch ring full");
+        rollup.commitBatch(input);
+
+        // Reverting batches releases nothing for good: they have to be committed again one by one,
+        // with the blobs they were first committed with.
+        _revertFrom(RING - 3);
+        for (uint256 i = RING - 3; i < RING; i++) {
+            _commitState(i, bytes32(uint256(0xa000) + i));
+        }
+        input = _input(RING, _root(RING));
         _setBlobHash(_blobHash(RING));
         hevm.prank(alice);
         hevm.expectRevert("batch ring full");
@@ -503,8 +522,16 @@ contract RollupBatchRingTest is RollupBatchRingBase {
 
         hevm.deal(bob, CHALLENGE_DEPOSIT);
         bytes32 batchHash = rollup.committedBatches(2);
+        hevm.record();
         hevm.prank(bob);
         rollup.challengeState{value: CHALLENGE_DEPOSIT}(2, batchHash);
+        (, bytes32[] memory writes) = hevm.accesses(address(rollup));
+
+        // The call writes one finalizeTimestamp per unfinalized batch other than the challenged one,
+        // the challenge (4 slots), batchChallenged and inChallenge. The ring bounds that number, which
+        // is what keeps the call under the per-transaction gas limit (EIP-7825, 16,777,216 gas) once a
+        // rewritten slot costs 12,100 gas (EIP-8038): about 13.6M gas for this call.
+        assertEq(writes.length, (RING - 2) + 6);
 
         (, uint256 finalizeTimestamp, , ) = rollup.batchDataStore(1);
         assertEq(finalizeTimestamp, firstBefore + proofWindow);
@@ -535,6 +562,106 @@ contract RollupBatchRingTest is RollupBatchRingBase {
 
         rollup.finalizeBatch(_headerOf(index));
         assertEq(rollup.lastFinalizedBatchIndex(), index);
+    }
+
+    function test_commitBatchWithProof_afterOneLap_commitsARevertedBatchAgain() public {
+        _commitAndFinalize(1, RING);
+        _commit(RING + 1);
+        _commit(RING + 2);
+        _revertFrom(RING + 1);
+        _setupDelayAndWarpForProof();
+        _mockVerifierForProof();
+
+        // The blob versioned hash of the first commit is still stored, so the blob is not sent again.
+        uint256 index = RING + 1;
+        bytes32 postStateRoot = bytes32(uint256(0xbeef));
+        IRollup.BatchDataInput memory input = _input(index, postStateRoot);
+        bytes memory header = _buildHeader(index, postStateRoot);
+        _setBlobHash(_blobHash(index));
+        hevm.prank(bob);
+        hevm.expectRevert("must not carry blob when using stored blob hash");
+        rollup.commitBatchWithProof(input, header, hex"deadbeef");
+
+        _setBlobHash(bytes32(0));
+        hevm.prank(bob);
+        rollup.commitBatchWithProof(input, header, hex"deadbeef");
+        // `_track` checks that the batch hash covers the blob hash of the first commit.
+        _track(index, postStateRoot);
+        assertEq(rollup.batchBlobVersionedHashes(index), _blobHash(index));
+        (, uint256 finalizeTimestamp, , address batchSubmitter) = rollup.batchDataStore(index);
+        assertEq(finalizeTimestamp, block.timestamp);
+        assertEq(batchSubmitter, address(0));
+
+        // The hash of the other reverted batch is still stored as well.
+        _commitState(RING + 2, bytes32(uint256(0xcafe)));
+        _finalize(RING + 1);
+        _finalize(RING + 2);
+    }
+
+    function test_proveState_afterOneLap_slashesTheSubmitterOfTheChallengedBatch() public {
+        // Every entry is first used by a batch from alice.
+        _commitAndFinalize(1, RING);
+        _registerAndStakeSubmitter(alice1);
+        uint256 index = RING + 1;
+        _commitAs(alice1, index, _root(index));
+        (, , , address batchSubmitter) = rollup.batchDataStore(index);
+        assertEq(batchSubmitter, alice1);
+
+        hevm.deal(bob, CHALLENGE_DEPOSIT);
+        bytes32 batchHash = rollup.committedBatches(index);
+        hevm.prank(bob);
+        rollup.challengeState{value: CHALLENGE_DEPOSIT}(uint64(index), batchHash);
+
+        // Nobody proves the batch in time.
+        hevm.warp(block.timestamp + proofWindow + 1);
+        hevm.prank(alice);
+        rollup.proveState(_headerOf(index), hex"deadbeef");
+
+        assertEq(rollup.revertReqIndex(), index);
+        assertEq(submitter.stakeOf(alice1), 0, "the submitter of the challenged batch is slashed");
+        assertEq(submitter.stakeOf(alice), STAKING_VALUE, "the submitter that used the entry before is not");
+        assertTrue(submitter.isActive(alice));
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               initialize2
+    //////////////////////////////////////////////////////////////*/
+
+    function test_initialize2_leavesABatchInTheRingAlone() public {
+        _commit(1);
+
+        rollup.initialize2(bytes32(uint256(0xdead)));
+
+        assertEq(rollup.committedStateRoots(1), _root(1));
+        // The state root of a batch in the ring is stored when the batch is committed. Nothing is
+        // written to the legacy mapping for it.
+        bytes32 legacySlot = keccak256(abi.encode(uint256(1), LEGACY_COMMITTED_STATE_ROOTS_SLOT));
+        assertEq(hevm.load(address(rollup), legacySlot), bytes32(0));
+    }
+}
+
+/// @dev `initialize2` on a deployment whose last committed batch is kept in the legacy mappings.
+contract RollupInitialize2Test is L1MessageBaseTest {
+    function test_initialize2_setsTheStateRootBeforeTheGenesisBatchIsImported() public {
+        rollup.initialize2(bytes32(uint256(7)));
+
+        assertEq(rollup.committedStateRoots(0), bytes32(uint256(7)));
+    }
+
+    function test_initialize2_keepsTheStateRootOfTheGenesisBatch() public {
+        bytes memory genesis = new bytes(249);
+        assembly {
+            mstore(add(genesis, add(0x20, 25)), 1) // dataHash
+            mstore(add(genesis, add(0x20, 57)), 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014)
+            mstore(add(genesis, add(0x20, 121)), 5) // postStateHash
+        }
+        hevm.prank(multisig);
+        rollup.importGenesisBatch(genesis);
+
+        // The order used by the deployment scripts.
+        rollup.initialize2(bytes32(uint256(7)));
+
+        assertEq(rollup.committedStateRoots(0), bytes32(uint256(5)));
     }
 }
 
@@ -625,9 +752,7 @@ contract RollupBatchRingRandomWalkTest is RollupBatchRingBase {
 contract RollupBatchRingCutoverTest is RollupBatchRingBase {
     function setUp() public virtual override {
         super.setUp();
-        // Put the proxy in the state of a deployment that predates the ring.
-        hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(0));
-        assertEq(rollup.batchRingStartIndex(), 0);
+        _useLegacyBatchStorage();
     }
 
     function _upgradeAndCall(bytes memory initializer) internal {
@@ -730,6 +855,15 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         _commitState(2, bytes32(uint256(0xbeef)));
         _startRing();
         assertEq(rollup.batchRingStartIndex(), 3);
+
+        // The revert before the ring was started has left highestRevertedBatchIndex at 2.
+        assertEq(rollup.highestRevertedBatchIndex(), 2);
+        assertEq(rollup.batchBlobVersionedHashes(3), bytes32(0));
+        _commit(3);
+        for (uint256 i = 1; i <= 3; i++) {
+            _assertBatchData(i);
+            _finalize(i);
+        }
     }
 
     function test_initialize5_runsOnce() public {
@@ -797,6 +931,15 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
             assertEq(rollup.batchBlobVersionedHashes(i), _blobHash(i));
             assertFalse(rollup.batchExist(i));
         }
+        // Batch 3 is in the legacy mappings, which behave as they did before the ring: the data of a
+        // reverted batch is reported until the batch is committed again. Batch 4 and 5 are in the ring.
+        (uint256 originTimestamp, , uint256 blockNumber, address batchSubmitter) = rollup.batchDataStore(3);
+        assertGt(originTimestamp, 0);
+        assertEq(blockNumber, 3);
+        assertEq(batchSubmitter, alice);
+        assertEq(rollup.committedStateRoots(3), _root(3));
+        _assertNoBatchData(4);
+        _assertNoBatchData(5);
 
         // Batch 3 goes back to the legacy mappings, batch 4 and 5 to the ring.
         _commitState(3, bytes32(uint256(0xa3)));
@@ -829,6 +972,61 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
             (, uint256 finalizeTimestamp, , ) = rollup.batchDataStore(i);
             assertEq(finalizeTimestamp, i == 3 ? before[i] : before[i] + proofWindow);
         }
+    }
+
+    function test_cutover_firstBatchInTheRingCommittedWithProof() public {
+        // Late enough for a missing commit time (zero) to look older than the delay period.
+        hevm.warp(block.timestamp + 10 * 3600);
+        _commit(1);
+        _commit(2);
+        _startRing();
+        hevm.store(address(rollup), bytes32(ROLLUP_DELAY_PERIOD_SLOT), bytes32(uint256(3600)));
+        _mockVerifierForProof();
+
+        // The permissionless commit is allowed once the last committed batch is old enough. That
+        // batch is in the legacy mappings.
+        uint256 index = 3;
+        IRollup.BatchDataInput memory input = _input(index, _root(index));
+        bytes memory header = _buildHeader(index, _root(index));
+        _setBlobHash(_blobHash(index));
+        hevm.prank(bob);
+        hevm.expectRevert("invalid timing");
+        rollup.commitBatchWithProof(input, header, hex"deadbeef");
+
+        hevm.warp(block.timestamp + 3601);
+        _setBlobHash(_blobHash(index));
+        hevm.prank(bob);
+        rollup.commitBatchWithProof(input, header, hex"deadbeef");
+        _track(index, _root(index));
+        (, uint256 finalizeTimestamp, , address batchSubmitter) = rollup.batchDataStore(index);
+        assertEq(finalizeTimestamp, block.timestamp);
+        assertEq(batchSubmitter, address(0));
+
+        for (uint256 i = 1; i <= 3; i++) {
+            _finalize(i);
+        }
+    }
+
+    function test_cutover_firstRingBatchWaitsWhileTooManyBatchesAreUnfinalized() public {
+        for (uint256 i = 1; i < RING; i++) {
+            uint256 memoryMark = _memoryMark();
+            _commit(i);
+            _releaseMemory(memoryMark);
+        }
+
+        // initialize5 does not look at the number of unfinalized batches.
+        _startRing();
+        assertEq(rollup.batchRingStartIndex(), RING);
+
+        IRollup.BatchDataInput memory input = _input(RING, _root(RING));
+        _setBlobHash(_blobHash(RING));
+        hevm.prank(alice);
+        hevm.expectRevert("batch ring full");
+        rollup.commitBatch(input);
+
+        _finalize(1);
+        _commit(RING);
+        _assertBatchData(RING);
     }
 
     function test_cutover_whileABatchIsChallenged() public {
