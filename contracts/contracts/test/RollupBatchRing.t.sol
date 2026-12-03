@@ -355,6 +355,36 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         rollup.commitBatchWithProof(input, header, hex"deadbeef");
     }
 
+    function test_commitBatchWithProof_fullRing_goesThroughOnceAnyoneFinalizesABatch() public {
+        for (uint256 i = 1; i < RING; i++) {
+            uint256 memoryMark = _memoryMark();
+            _commit(i);
+            _releaseMemory(memoryMark);
+        }
+        _setupDelayAndWarpForProof();
+        _mockVerifierForProof();
+
+        IRollup.BatchDataInput memory input = _input(RING, _root(RING));
+        bytes memory header = _buildHeader(RING, _root(RING));
+        _setBlobHash(_blobHash(RING));
+        hevm.prank(bob);
+        hevm.expectRevert("batch ring full");
+        rollup.commitBatchWithProof(input, header, hex"deadbeef");
+
+        // finalizeBatch is open to anyone: once the window of the oldest batch has passed, the account
+        // that commits with a proof can make room itself. bob is not a submitter.
+        assertFalse(submitter.isActive(bob));
+        assertFalse(rollup.batchInsideChallengeWindow(1));
+        hevm.prank(bob);
+        rollup.finalizeBatch(_headerOf(1));
+        assertEq(rollup.lastFinalizedBatchIndex(), 1);
+
+        _setBlobHash(_blobHash(RING));
+        hevm.prank(bob);
+        rollup.commitBatchWithProof(input, header, hex"deadbeef");
+        _track(RING, _root(RING));
+    }
+
     /*//////////////////////////////////////////////////////////////
                                  Views
     //////////////////////////////////////////////////////////////*/
