@@ -483,6 +483,8 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         } else {
             _blobVersionedHash = _computeBlobVersionedHash(batchDataInput.version);
         }
+        // A batch committed here has no submitter. In the storage ring the zero address clears the
+        // submitter slot of the entry, so the next batch that reuses the entry creates that slot again.
         _commitBatchWithBatchData(batchDataInput, address(0), _blobVersionedHash);
 
         // get batch data from batch header
@@ -804,8 +806,11 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
             _batchData(batchIndex, _ringStart).finalizeTimestamp > block.timestamp;
     }
 
-    /// @notice Return the data of a batch that is committed and not older than the last finalized batch.
-    ///         All values are zero for any other batch.
+    /// @notice Return the data stored for a batch.
+    /// @dev For a batch in the storage ring, all values are zero unless the batch is committed and not
+    ///      older than the last finalized batch. A batch in the legacy mappings behaves as before the
+    ///      ring: its data is deleted when the next batch is finalized, and the data of a reverted
+    ///      batch is returned until the batch is committed again.
     /// @param batchIndex The index of the batch.
     function batchDataStore(
         uint256 batchIndex
@@ -821,8 +826,8 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         }
     }
 
-    /// @notice Return the post state root of a batch that is committed and not older than the last
-    ///         finalized batch, zero for any other batch.
+    /// @notice Return the post state root stored for a batch.
+    /// @dev Zero in the same cases in which `batchDataStore` returns zero values.
     /// @param batchIndex The index of the batch.
     function committedStateRoots(uint256 batchIndex) external view returns (bytes32 stateRoot) {
         if (_hasBatchData(batchIndex, batchRingStartIndex)) {
@@ -877,7 +882,8 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev Whether the stored batch data and state root of `batchIndex` may be reported.
     ///      Ring entries are never cleared, so an entry describes `batchIndex` only while that batch is
     ///      committed and not older than the last finalized batch. Data in the legacy mappings is
-    ///      cleared on finalization and needs no such check.
+    ///      reported as it was before the ring: it is cleared on finalization, and the data of a
+    ///      reverted batch stays in place until the batch is committed again.
     /// @param batchIndex The index of the batch.
     /// @param ringStart  The value of `batchRingStartIndex`.
     function _hasBatchData(uint256 batchIndex, uint256 ringStart) private view returns (bool) {
