@@ -380,9 +380,17 @@ task("upgradeRollupBatchRing")
         const rollup = await hre.ethers.getContractAt("Rollup", taskArgs.rollupproxyaddr)
         const layer2ChainID = await rollup.LAYER_2_CHAIN_ID()
 
+        // Every preflight check reads the state of one block. Read at different blocks, a batch that
+        // is committed in between would be taken for a reverted batch that awaits its recommit.
+        const preflight = { blockTag: await hre.ethers.provider.getBlockNumber() }
+
         // Read from storage: an implementation that predates the ring has no batchRingStartIndex
         // getter, and a failed call could not be told apart from a failed request.
-        const ringState = await hre.ethers.provider.getStorageAt(taskArgs.rollupproxyaddr, batchRingStateSlot)
+        const ringState = await hre.ethers.provider.getStorageAt(
+            taskArgs.rollupproxyaddr,
+            batchRingStateSlot,
+            preflight.blockTag
+        )
         const ringStart = hre.ethers.BigNumber.from(ringState).mask(64)
         if (!ringStart.isZero()) {
             throw new Error(`Rollup batch ring already started at batch ${ringStart}`)
@@ -390,8 +398,8 @@ task("upgradeRollupBatchRing")
 
         // initialize5 makes initialize4 unusable, so the Submitter cutover must be done already.
         try {
-            const submitter = await hre.ethers.getContractAt("Submitter", await rollup.submitterContract())
-            const configuredRollup: string = await submitter.rollupContract()
+            const submitter = await hre.ethers.getContractAt("Submitter", await rollup.submitterContract(preflight))
+            const configuredRollup: string = await submitter.rollupContract(preflight)
             if (configuredRollup.toLowerCase() !== taskArgs.rollupproxyaddr.toLowerCase()) {
                 throw new Error(`Submitter is configured for Rollup ${configuredRollup}`)
             }
@@ -400,12 +408,12 @@ task("upgradeRollupBatchRing")
             throw new Error(`Rollup Submitter preflight failed: ${reason}`)
         }
 
-        const lastCommitted = await rollup.lastCommittedBatchIndex()
-        const lastFinalized = await rollup.lastFinalizedBatchIndex()
+        const lastCommitted = await rollup.lastCommittedBatchIndex(preflight)
+        const lastFinalized = await rollup.lastFinalizedBatchIndex(preflight)
         // A reverted batch keeps its blob versioned hash in the legacy mapping. It has to be committed
         // again before its index moves to the ring.
         const nextBatchIndex = lastCommitted.add(1)
-        if ((await rollup.batchBlobVersionedHashes(nextBatchIndex)) !== hre.ethers.constants.HashZero) {
+        if ((await rollup.batchBlobVersionedHashes(nextBatchIndex, preflight)) !== hre.ethers.constants.HashZero) {
             throw new Error(`Rollup batch ${nextBatchIndex} was reverted and must be committed again first`)
         }
 

@@ -51,7 +51,8 @@ the existing Rollup, deploys the replacement with that value, and calls
 `yarn hardhat upgradeRollupBatchRing --proxyadminaddr <proxy-admin> \
 --rollupproxyaddr <rollup-proxy> --network <l1-network>`
 
-The task checks all of these conditions before it deploys anything. `initialize5`
+The task checks all of these conditions against the state of one block, before
+it deploys anything. `initialize5`
 enforces them on chain as well, except for the number of batches awaiting
 finalization. When the upgrade is sent without the task, for example from a
 multisig, check that number by hand: with `BATCH_RING_SIZE - 1` or more

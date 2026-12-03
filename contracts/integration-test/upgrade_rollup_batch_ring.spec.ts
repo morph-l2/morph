@@ -213,6 +213,44 @@ describe("upgradeRollupBatchRing", () => {
         expect(await rollup.highestRevertedBatchIndex()).to.equal(7)
     })
 
+    it("does not take a batch committed during the preflight for a reverted one", async () => {
+        const deployment = await deployRollupBeforeTheRing()
+        const rollup = await ethers.getContractAt("Rollup", deployment.rollupProxyAddress)
+        const blobVersionedHash8Slot = ethers.utils.keccak256(
+            ethers.utils.defaultAbiCoder.encode(["uint256", "uint256"], [8, legacyBlobVersionedHashesSlot])
+        )
+
+        // Batch 8 is committed right after the task has read the last committed batch (7). The commit
+        // stores the blob versioned hash of batch 8, which is also what a reverted batch 8 leaves behind.
+        const lastCommittedCall = rollup.interface.encodeFunctionData("lastCommittedBatchIndex")
+        const provider = network.provider
+        const send = provider.send
+        let committed = false
+        provider.send = async (method: string, params?: any[]) => {
+            const result = await send.call(provider, method, params)
+            if (!committed && method === "eth_call" && params?.[0]?.data === lastCommittedCall) {
+                committed = true
+                // The commit is in a later block: hardhat_setStorageAt changes the state of the latest one.
+                await send.call(provider, "evm_mine", [])
+                await setStorage(deployment.rollupProxyAddress, blobVersionedHash8Slot, "0x1234")
+                await setUintStorage(deployment.rollupProxyAddress, lastCommittedBatchIndexSlot, 8)
+            }
+            return result
+        }
+        try {
+            await run("upgradeRollupBatchRing", {
+                proxyadminaddr: deployment.proxyAdminAddress,
+                rollupproxyaddr: deployment.rollupProxyAddress,
+            })
+        } finally {
+            provider.send = send
+        }
+
+        expect(committed).to.equal(true)
+        expect(await rollup.batchRingStartIndex()).to.equal(9)
+        expect(await rollup.lastCommittedBatchIndex()).to.equal(8)
+    })
+
     it("rejects a Rollup with too many unfinalized batches before deploying anything", async () => {
         const [owner] = await ethers.getSigners()
         const deployment = await deployRollupBeforeTheRing()
