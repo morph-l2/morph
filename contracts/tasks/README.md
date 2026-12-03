@@ -56,6 +56,11 @@ it deploys anything. `initialize5` enforces them on chain as well, so an upgrade
 that is sent without the task, for example from a multisig, reverts when one of
 them does not hold.
 
+The task makes one more check that `initialize5` does not: the Submitter has to
+report this Rollup in `rollupContract()`. That link is set up by the Submitter
+cutover and the ring does not change it, but an upgrade sent without the task
+should confirm it by hand.
+
 A new deployment starts the ring in `initialize` and does not need this task.
 
 For a new deployment, the `register` task reads `batchSubmitterAddresses` from
