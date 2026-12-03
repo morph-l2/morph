@@ -1,10 +1,12 @@
 import { expect } from "chai"
-import { ethers, network, run } from "hardhat"
+import { artifacts, ethers, network, run } from "hardhat"
 
 describe("upgradeRollupBatchRing", () => {
     const layer2ChainID = 900
     const lastFinalizedBatchIndexSlot = 157
     const lastCommittedBatchIndexSlot = 158
+    // Batch hashes, keyed by batch index.
+    const committedBatchesSlot = 161
     // Legacy blob versioned hashes, keyed by batch index.
     const legacyBlobVersionedHashesSlot = 173
     // batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex (next 8 bytes).
@@ -14,7 +16,12 @@ describe("upgradeRollupBatchRing", () => {
     const rewardPercentage = 25
 
     async function setStorage(address: string, slot: string, value: string): Promise<void> {
-        await network.provider.send("hardhat_setStorageAt", [address, slot, ethers.utils.hexZeroPad(value, 32)])
+        // The slot is a quantity: it must not have leading zeros.
+        await network.provider.send("hardhat_setStorageAt", [
+            address,
+            ethers.utils.hexValue(slot),
+            ethers.utils.hexZeroPad(value, 32),
+        ])
         await network.provider.send("evm_mine")
     }
 
@@ -147,5 +154,101 @@ describe("upgradeRollupBatchRing", () => {
         const failure = await runAndCatch(deployment)
 
         expect(failure?.message).to.contain("Rollup Submitter preflight failed")
+    })
+
+    it("reports success when a batch is reverted in the block of the upgrade", async () => {
+        const deployment = await deployRollupBeforeTheRing()
+        const rollup = await ethers.getContractAt("Rollup", deployment.rollupProxyAddress)
+        // Give batch 7 a known header (version 0, batch index 7), so that the owner can revert it.
+        const header7 = "0x00" + "0000000000000007" + "00".repeat(240)
+        const committedBatch7Slot = ethers.utils.keccak256(
+            ethers.utils.defaultAbiCoder.encode(["uint256", "uint256"], [7, committedBatchesSlot])
+        )
+        await setStorage(deployment.rollupProxyAddress, committedBatch7Slot, ethers.utils.keccak256(header7))
+
+        // The transaction of the task that upgrades the proxy is mined in one block with a revert of
+        // batch 7 after it. At the end of that block the last committed batch is 6, below the ring start.
+        const [owner] = await ethers.getSigners()
+        const revertBatch7 = {
+            from: owner.address,
+            to: deployment.rollupProxyAddress,
+            data: rollup.interface.encodeFunctionData("revertBatch", [header7, 1]),
+            gas: ethers.utils.hexValue(1_000_000),
+        }
+        const provider = network.provider
+        const send = provider.send
+        provider.send = async (method: string, params?: any[]) => {
+            const isUpgrade =
+                method === "eth_sendTransaction" &&
+                params?.[0]?.to?.toLowerCase() === deployment.proxyAdminAddress.toLowerCase()
+            if (!isUpgrade) {
+                return send.call(provider, method, params)
+            }
+            await send.call(provider, "evm_setAutomine", [false])
+            try {
+                const upgradeHash = await send.call(provider, method, params)
+                await send.call(provider, "eth_sendTransaction", [revertBatch7])
+                await send.call(provider, "evm_mine", [])
+                return upgradeHash
+            } finally {
+                await send.call(provider, "evm_setAutomine", [true])
+            }
+        }
+        try {
+            await run("upgradeRollupBatchRing", {
+                proxyadminaddr: deployment.proxyAdminAddress,
+                rollupproxyaddr: deployment.rollupProxyAddress,
+            })
+        } finally {
+            provider.send = send
+        }
+
+        const upgradeBlock = await ethers.provider.getBlockWithTransactions("latest")
+        expect(upgradeBlock.transactions.map((tx) => tx.to)).to.deep.equal([
+            deployment.proxyAdminAddress,
+            deployment.rollupProxyAddress,
+        ])
+        expect(await rollup.batchRingStartIndex()).to.equal(8)
+        expect(await rollup.lastCommittedBatchIndex()).to.equal(6)
+        expect(await rollup.highestRevertedBatchIndex()).to.equal(7)
+    })
+
+    it("rejects a Rollup with too many unfinalized batches before deploying anything", async () => {
+        const [owner] = await ethers.getSigners()
+        const deployment = await deployRollupBeforeTheRing()
+        const proxyAdmin = await ethers.getContractAt("ProxyAdmin", deployment.proxyAdminAddress)
+        // 1023 unfinalized batches: the first batch in the ring could not be committed.
+        await setUintStorage(deployment.rollupProxyAddress, lastCommittedBatchIndexSlot, 5 + 1023)
+        const nonceBefore = await owner.getTransactionCount()
+
+        const failure = await runAndCatch(deployment)
+
+        expect(failure?.message).to.contain("Rollup has 1023 unfinalized batches, the ring holds 1023")
+        expect(await owner.getTransactionCount()).to.equal(nonceBefore)
+        expect(await proxyAdmin.getProxyImplementation(deployment.rollupProxyAddress)).to.equal(
+            deployment.rollupImplementationAddress
+        )
+    })
+
+    it("accepts a Rollup with one unfinalized batch less than the ring holds", async () => {
+        const deployment = await deployRollupBeforeTheRing()
+        await setUintStorage(deployment.rollupProxyAddress, lastCommittedBatchIndexSlot, 5 + 1022)
+
+        await run("upgradeRollupBatchRing", {
+            proxyadminaddr: deployment.proxyAdminAddress,
+            rollupproxyaddr: deployment.rollupProxyAddress,
+        })
+
+        const rollup = await ethers.getContractAt("Rollup", deployment.rollupProxyAddress)
+        expect(await rollup.batchRingStartIndex()).to.equal(5 + 1022 + 1)
+    })
+})
+
+describe("Rollup implementation", () => {
+    it("fits in the contract code size limit", async () => {
+        // Neither the hardhat network of these tests nor the forge tests enforce the limit (EIP-170).
+        const artifact = await artifacts.readArtifact("Rollup")
+
+        expect(ethers.utils.hexDataLength(artifact.deployedBytecode)).to.be.at.most(24576)
     })
 })

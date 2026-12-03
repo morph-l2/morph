@@ -369,19 +369,21 @@ task("upgradeRollupBatchRing")
             throw new Error("invalid ProxyAdmin or Rollup address")
         }
 
+        // Rollup.BATCH_RING_SIZE. Checked against the new implementation once it is deployed.
+        const batchRingSize = 1024
+        // Storage slot of batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex.
+        const batchRingStateSlot = 175
+
         const ProxyAdminFactory = await hre.ethers.getContractFactory("ProxyAdmin")
         const proxyAdmin = ProxyAdminFactory.attach(taskArgs.proxyadminaddr)
         const RollupFactory = await hre.ethers.getContractFactory("Rollup")
         const rollup = await hre.ethers.getContractAt("Rollup", taskArgs.rollupproxyaddr)
         const layer2ChainID = await rollup.LAYER_2_CHAIN_ID()
 
-        // An implementation that predates the ring has no batchRingStartIndex getter.
-        let ringStart = hre.ethers.BigNumber.from(0)
-        try {
-            ringStart = hre.ethers.BigNumber.from(await rollup.batchRingStartIndex())
-        } catch {
-            // not started
-        }
+        // Read from storage: an implementation that predates the ring has no batchRingStartIndex
+        // getter, and a failed call could not be told apart from a failed request.
+        const ringState = await hre.ethers.provider.getStorageAt(taskArgs.rollupproxyaddr, batchRingStateSlot)
+        const ringStart = hre.ethers.BigNumber.from(ringState).mask(64)
         if (!ringStart.isZero()) {
             throw new Error(`Rollup batch ring already started at batch ${ringStart}`)
         }
@@ -407,17 +409,20 @@ task("upgradeRollupBatchRing")
             throw new Error(`Rollup batch ${nextBatchIndex} was reverted and must be committed again first`)
         }
 
+        // The first batch in the ring can only be committed while fewer than BATCH_RING_SIZE - 1
+        // batches await finalization.
+        if (lastCommitted.sub(lastFinalized).gte(batchRingSize - 1)) {
+            throw new Error(
+                `Rollup has ${lastCommitted.sub(lastFinalized)} unfinalized batches, the ring holds ${batchRingSize - 1}`
+            )
+        }
+
         const rollupNewImpl = await RollupFactory.deploy(layer2ChainID)
         await rollupNewImpl.deployed()
         console.log("new rollupNewImpl contract address: ", rollupNewImpl.address)
-
-        // The first batch in the ring can only be committed while fewer than BATCH_RING_SIZE - 1
-        // batches await finalization.
         const ringSize = await rollupNewImpl.BATCH_RING_SIZE()
-        if (lastCommitted.sub(lastFinalized).gte(ringSize.sub(1))) {
-            throw new Error(
-                `Rollup has ${lastCommitted.sub(lastFinalized)} unfinalized batches, the ring holds ${ringSize.sub(1)}`
-            )
+        if (!ringSize.eq(batchRingSize)) {
+            throw new Error(`Rollup implementation has a ring of ${ringSize} entries, expected ${batchRingSize}`)
         }
 
         const initializer = RollupFactory.interface.encodeFunctionData("initialize5")
