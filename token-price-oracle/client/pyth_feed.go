@@ -101,13 +101,13 @@ func (p *PythHermesPriceFeed) GetTokenPrice(ctx context.Context, tokenID uint16)
 		return nil, err
 	}
 
-	ethPrice, err := pythPriceToFloat(priceMap[ethUSDPriceID])
+	ethPrice, err := pythUsablePrice(priceMap, ethUSDPriceID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to convert ETH/USD Pyth price: %w", err)
+		return nil, fmt.Errorf("unusable ETH/USD Pyth price: %w", err)
 	}
-	tokenPrice, err := pythPriceToFloat(priceMap[priceID])
+	tokenPrice, err := pythUsablePrice(priceMap, priceID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to convert token Pyth price for token %d: %w", tokenID, err)
+		return nil, fmt.Errorf("unusable Pyth price for token %d: %w", tokenID, err)
 	}
 
 	p.log.Info("Fetched price from Pyth",
@@ -126,9 +126,10 @@ func (p *PythHermesPriceFeed) GetTokenPrice(ctx context.Context, tokenID uint16)
 }
 
 // GetBatchTokenPrices returns token prices in USD for multiple tokens. Tokens with no
-// configured price ID are omitted rather than failing the batch, so that a mapping
-// which covers only part of the requested set still contributes what it can and the
-// caller can source the rest elsewhere.
+// configured price ID, and tokens whose price is missing from the response or fails
+// validation, are omitted rather than failing the batch, so that the feed still
+// contributes what it can and the caller can source the rest elsewhere. An unusable
+// ETH/USD price fails the whole batch, because no ratio can be computed without it.
 func (p *PythHermesPriceFeed) GetBatchTokenPrices(ctx context.Context, tokenIDs []uint16) (map[uint16]*TokenPrice, error) {
 	p.mu.RLock()
 	priceIDs := make([]string, 0, len(tokenIDs)+1)
@@ -153,9 +154,9 @@ func (p *PythHermesPriceFeed) GetBatchTokenPrices(ctx context.Context, tokenIDs 
 		return nil, err
 	}
 
-	ethPrice, err := pythPriceToFloat(priceMap[p.ethUSDPriceID])
+	ethPrice, err := pythUsablePrice(priceMap, p.ethUSDPriceID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to convert ETH/USD Pyth price: %w", err)
+		return nil, fmt.Errorf("unusable ETH/USD Pyth price: %w", err)
 	}
 
 	prices := make(map[uint16]*TokenPrice, len(tokenPriceIDs))
@@ -164,9 +165,13 @@ func (p *PythHermesPriceFeed) GetBatchTokenPrices(ctx context.Context, tokenIDs 
 		if !exists {
 			continue
 		}
-		tokenPrice, err := pythPriceToFloat(priceMap[priceID])
+		tokenPrice, err := pythUsablePrice(priceMap, priceID)
 		if err != nil {
-			return nil, fmt.Errorf("failed to convert token Pyth price for token %d: %w", tokenID, err)
+			p.log.Warn("Unusable price from Pyth, skipping",
+				"token_id", tokenID,
+				"price_id", priceID,
+				"error", err)
+			continue
 		}
 		prices[tokenID] = &TokenPrice{
 			TokenID:       tokenID,
@@ -179,6 +184,19 @@ func (p *PythHermesPriceFeed) GetBatchTokenPrices(ctx context.Context, tokenIDs 
 	return prices, nil
 }
 
+// pythUsablePrice returns the price for one ID. fetchPrices leaves out a price that is
+// missing or fails validation, so an absent ID means "no usable price".
+func pythUsablePrice(prices map[string]pythPrice, priceID string) (*big.Float, error) {
+	price, exists := prices[priceID]
+	if !exists {
+		return nil, fmt.Errorf("no usable Pyth price for %s", priceID)
+	}
+	return pythPriceToFloat(price)
+}
+
+// fetchPrices reads the given price IDs in one request. A price that fails validation
+// is left out rather than failing the request, so that one bad price does not discard
+// the others.
 func (p *PythHermesPriceFeed) fetchPrices(ctx context.Context, priceIDs []string) (map[string]pythPrice, error) {
 	values := url.Values{}
 	values.Set("parsed", "true")
@@ -213,15 +231,10 @@ func (p *PythHermesPriceFeed) fetchPrices(ctx context.Context, priceIDs []string
 	for _, parsed := range resp.Parsed {
 		priceID := normalizePythPriceID(parsed.ID)
 		if err := validatePythPrice(parsed.Price, p.maxStaleness, p.maxConfidenceBPS, now); err != nil {
-			return nil, fmt.Errorf("invalid Pyth price for %s: %w", priceID, err)
+			p.log.Warn("Invalid Pyth price, skipping", "price_id", priceID, "error", err)
+			continue
 		}
 		priceMap[priceID] = parsed.Price
-	}
-
-	for priceID := range seen {
-		if _, exists := priceMap[priceID]; !exists {
-			return nil, fmt.Errorf("Pyth response missing price ID %s", priceID)
-		}
 	}
 
 	return priceMap, nil
