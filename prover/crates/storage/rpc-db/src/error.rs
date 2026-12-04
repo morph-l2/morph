@@ -1,5 +1,5 @@
 use alloy_transport::TransportError;
-use prover_mpt::FromProofError;
+use prover_state::MptError;
 use revm::primitives::{Address, U256};
 
 /// Errors that can occur when interacting with the [RpcDb].
@@ -7,8 +7,8 @@ use revm::primitives::{Address, U256};
 pub enum RpcDbError {
     #[error("Transport Error: {}", .0)]
     Transport(#[from] TransportError),
-    #[error("From proof Error: {}", .0)]
-    FromProof(#[from] FromProofError),
+    #[error("Mpt Error: {}", .0)]
+    Mpt(#[from] MptError),
     #[error("failed fetch proof at {0}: {1}")]
     GetProofError(Address, String),
     #[error("failed to fetch code at {0}: {1}")]
@@ -23,4 +23,8 @@ pub enum RpcDbError {
     PreimageNotFound,
     #[error("poisoned lock")]
     Poisoned,
+    #[error("trie witness error: {0}")]
+    TrieWitnessError(String),
+    #[error("failed to decode RLP header in witness: {0}")]
+    HeaderDecodeError(alloy_rlp::Error),
 }

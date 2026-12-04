@@ -1,0 +1,25 @@
+[package]
+name = "stateless-mpt"
+description = "In-tree fork of paradigmxyz/stateless crates/zeth-mpt (see FORK.md)"
+edition = "2021"
+version = "0.1.0"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+alloy-trie = { version = "0.9.4", default-features = false, features = ["ethereum"] }
+alloy-rlp.workspace = true
+alloy-primitives = { workspace = true, features = ["map-indexmap"] }
+arrayvec.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[features]
+default = []
+
+[lints.rust]
+# The upstream sources keep their `serde`/`rkyv`/`orphan`/`rlp_serialize` cfgs verbatim, but the
+# corresponding features (and their dependencies) are intentionally not provided by this fork.
+unexpected_cfgs = { level = "allow" }
