@@ -21,6 +21,7 @@ import "./tasks/token_deploy"
 import "./tasks/mainnet_upgrade"
 import "./src/plugin"
 import * as process from "process";
+import { Wallet } from "ethers";
 
 function getRemappings() {
     return fs
@@ -41,6 +42,18 @@ const QA_URL = process.env.QA_RPC_URL || 'http://127.0.0.1:8545'
 const SEPOLIA_URL = process.env.SEPOLIA_RPC_URL || 'http://127.0.0.1:8545'
 const HOLESKY_URL = process.env.HOLESKY_RPC_URL || 'http://127.0.0.1:8545'
 const HOODI_URL = process.env.HOODI_RPC_URL || 'http://127.0.0.1:8545'
+// hoodidev: a private Morph L2 whose L1 is the public Ethereum Hoodi testnet. Unlike the networks above it does NOT
+// fall back to the publicly known Anvil key: without DEPLOYER_PRIVATE_KEY (or with that public key) there is no
+// signer, so a deployment fails instead of putting admin rights behind a key that anyone can use.
+const PUBLIC_ANVIL_ADDRESS = '0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266'
+// a key is usable for hoodidev when it parses and is not the public Anvil account #0 (the key behind the fallback above)
+const usableHoodidevKey = (pk?: string): boolean => {
+    if (!pk) return false
+    try { return new Wallet(pk).address.toLowerCase() !== PUBLIC_ANVIL_ADDRESS } catch (e) { return false }
+}
+const HOODIDEV_URL = process.env.HOODIDEV_RPC_URL || 'http://127.0.0.1:8545'
+const HOODIDEV_PK = process.env.DEPLOYER_PRIVATE_KEY
+const HOODIDEV_ACCOUNTS = usableHoodidevKey(HOODIDEV_PK) ? [HOODIDEV_PK as string] : []
 
 module.exports = {
     defaultNetwork: 'hardhat',
@@ -107,6 +120,13 @@ module.exports = {
             gas: 'auto',
             gasPrice: 'auto',
             accounts: [DEPLOYER_PK]
+        },
+        hoodidev: {
+            url: HOODIDEV_URL,
+            chainId: 560048,
+            gas: 'auto',
+            gasPrice: 'auto',
+            accounts: HOODIDEV_ACCOUNTS
         }
     },
     foundry: {
