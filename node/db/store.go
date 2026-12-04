@@ -224,6 +224,59 @@ func (s *Store) DeleteDerivationL1BlocksFrom(height uint64) {
 	}
 }
 
+// DerivationBatch records where a derived batch sits on L1 and which L2 blocks
+// it covers. Derivation keeps the most recent ones so that, when the L2
+// execution client comes back with a head below what was already derived (it
+// acknowledges blocks before they are durable, so an unclean stop drops its
+// in-memory tail), the L1 cursor can be rewound to the batch holding the first
+// missing block and that batch derived again.
+type DerivationBatch struct {
+	L1BlockNumber    uint64
+	BatchIndex       uint64
+	FirstBlockNumber uint64
+	LastBlockNumber  uint64
+}
+
+// ReadDerivationBatches returns the retained batch records, oldest first.
+func (s *Store) ReadDerivationBatches() []*DerivationBatch {
+	data, err := s.db.Get(derivationBatchesKey)
+	if err != nil && !isNotFoundErr(err) {
+		panic(fmt.Sprintf("failed to read derivation batches, err: %v", err))
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	var batches []*DerivationBatch
+	if err := rlp.DecodeBytes(data, &batches); err != nil {
+		panic(fmt.Sprintf("invalid derivation batches RLP, err: %v", err))
+	}
+	return batches
+}
+
+// WriteDerivationProgress atomically replaces the retained batch records and
+// moves the derivation L1 cursor. The two must never be observed apart: a
+// cursor that passed a batch whose record is missing leaves nothing to rewind
+// to when the execution client loses that batch's blocks.
+func (s *Store) WriteDerivationProgress(l1Height uint64, batches []*DerivationBatch) {
+	if batches == nil {
+		batches = []*DerivationBatch{}
+	}
+	data, err := rlp.EncodeToBytes(batches)
+	if err != nil {
+		panic(fmt.Sprintf("failed to RLP encode derivation batches, err: %v", err))
+	}
+	batch := s.db.NewBatch()
+	if err := batch.Put(derivationBatchesKey, data); err != nil {
+		panic(fmt.Sprintf("failed to store derivation batches, err: %v", err))
+	}
+	if err := batch.Put(derivationL1HeightKey, new(big.Int).SetUint64(l1Height).Bytes()); err != nil {
+		panic(fmt.Sprintf("failed to update derivation synced L1 height, err: %v", err))
+	}
+	if err := batch.Write(); err != nil {
+		panic(fmt.Sprintf("failed to write derivation progress, err: %v", err))
+	}
+}
+
 func isNotFoundErr(err error) bool {
 	return err.Error() == leveldb.ErrNotFound.Error() || err.Error() == types.ErrMemoryDBNotFound.Error()
 }
