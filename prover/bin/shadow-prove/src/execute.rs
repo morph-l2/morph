@@ -6,7 +6,9 @@ use prover_executor_client::{
     verify,
 };
 use prover_executor_host::{
-    blob::get_blob_infos_from_blocks, execute::HostExecutor, witness::assemble_evm_input,
+    blob::get_blob_infos_from_blocks,
+    execute::{HostExecutor, InputSource},
+    witness::assemble_evm_input,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,12 +96,7 @@ pub async fn execute_range_basic_rpc(
     provider: &DynProvider,
 ) -> Result<EvmInput, anyhow::Error> {
     log::info!("Executing blocks from {} to {} using host execution", start_block, end_block);
-    let force_included = force_include_nodes(start_block, provider).await?;
-    let mut outputs = Vec::new();
-    for block_number in start_block..=end_block {
-        outputs.push(HostExecutor::execute_block_with_basic_rpc(block_number, provider).await?);
-    }
-    assemble_evm_input(force_included, outputs)
+    execute_range(start_block, end_block, provider, InputSource::Basic).await
 }
 
 /// Execute a range of blocks (inclusive) using `debug_executionWitness` RPC calls.
@@ -109,21 +106,23 @@ pub async fn execute_range_with_witness(
     provider: &DynProvider,
 ) -> Result<EvmInput, anyhow::Error> {
     log::info!("Executing blocks from {} to {} using witness execution", start_block, end_block);
-    let force_included = force_include_nodes(start_block, provider).await?;
-    let mut outputs = Vec::new();
-    for block_number in start_block..=end_block {
-        outputs.push(HostExecutor::execute_block_with_witness(block_number, provider).await?);
-    }
-    assemble_evm_input(force_included, outputs)
+    execute_range(start_block, end_block, provider, InputSource::ExecutionWitness).await
 }
 
-/// Fetches the force-included state in the pre-state of a batch starting at `start_block`.
-async fn force_include_nodes(
+/// Executes the range concurrently, together with fetching the force-included state in the
+/// pre-state of the batch.
+async fn execute_range(
     start_block: u64,
+    end_block: u64,
     provider: &DynProvider,
-) -> Result<Vec<alloy_primitives::Bytes>, anyhow::Error> {
+    source: InputSource,
+) -> Result<EvmInput, anyhow::Error> {
     let prev_block = start_block.checked_sub(1).context("start_block must be > 0")?;
-    HostExecutor::force_include_nodes(prev_block, provider).await
+    let (force_included, outputs) = futures::try_join!(
+        HostExecutor::force_include_nodes(prev_block, provider),
+        HostExecutor::execute_range(start_block, end_block, provider, source),
+    )?;
+    assemble_evm_input(force_included, outputs)
 }
 
 #[cfg(test)]

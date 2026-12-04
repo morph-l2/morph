@@ -26,6 +26,5 @@ serde_json = { workspace = true }
 log = { workspace = true }
 morph-rpc = { workspace = true }
 morph-primitives.workspace = true
-
-[dev-dependencies]
+futures = { workspace = true }
 tokio = { workspace = true }

@@ -2,38 +2,11 @@ use alloy_primitives::Bytes;
 use alloy_provider::DynProvider;
 use anyhow::Context;
 use prover_executor_client::{EVMVerifier, types::input::ExecutorInput};
+pub use prover_executor_host::execute::InputSource;
 use prover_executor_host::{
     EvmInput, blob::get_blob_infos_from_blocks, execute::HostExecutor, utils::HostExecutorOutput,
     witness::assemble_evm_input,
 };
-
-/// Data-source strategy for building the [`EvmInput`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InputSource {
-    /// Fetch state via per-account `eth_getProof` calls.
-    ///
-    /// Incomplete: blocks whose removals collapse a branch onto a sibling branch fail.
-    #[default]
-    Basic,
-    /// Fetch state via a single `debug_executionWitness` call (reth).
-    ExecutionWitness,
-}
-
-/// Executes a single block on the host with the given source.
-pub async fn execute_block(
-    block_number: u64,
-    provider: &DynProvider,
-    source: InputSource,
-) -> Result<HostExecutorOutput, anyhow::Error> {
-    match source {
-        InputSource::Basic => {
-            HostExecutor::execute_block_with_basic_rpc(block_number, provider).await
-        }
-        InputSource::ExecutionWitness => {
-            HostExecutor::execute_block_with_witness(block_number, provider).await
-        }
-    }
-}
 
 /// Executes the blocks `start_block..=end_block` and assembles the EVM input of the batch, which
 /// is verified natively.
@@ -44,8 +17,12 @@ pub async fn execute_range(
     source: InputSource,
 ) -> Result<EvmInput, anyhow::Error> {
     let prev_block = start_block.checked_sub(1).context("start_block must be > 0")?;
-    let force_included = HostExecutor::force_include_nodes(prev_block, provider).await?;
-    execute_range_with(start_block, end_block, provider, source, force_included).await
+    // The force-included nodes do not depend on the execution, so fetch them concurrently.
+    let (force_included, outputs) = futures::try_join!(
+        HostExecutor::force_include_nodes(prev_block, provider),
+        HostExecutor::execute_range(start_block, end_block, provider, source),
+    )?;
+    assemble_and_verify(force_included, outputs)
 }
 
 /// Like [`execute_range`], with the force-included pre-state nodes already fetched at
@@ -57,14 +34,15 @@ pub async fn execute_range_with(
     source: InputSource,
     force_included: Vec<Bytes>,
 ) -> Result<EvmInput, anyhow::Error> {
-    anyhow::ensure!(
-        end_block >= start_block,
-        "end_block ({end_block}) must be >= start_block ({start_block})"
-    );
-    let mut outputs = Vec::new();
-    for block_number in start_block..=end_block {
-        outputs.push(execute_block(block_number, provider, source).await?);
-    }
+    let outputs = HostExecutor::execute_range(start_block, end_block, provider, source).await?;
+    assemble_and_verify(force_included, outputs)
+}
+
+/// Assembles the EVM input of the batch and verifies it natively.
+fn assemble_and_verify(
+    force_included: Vec<Bytes>,
+    outputs: Vec<HostExecutorOutput>,
+) -> Result<EvmInput, anyhow::Error> {
     let input = assemble_evm_input(force_included, outputs)?;
     EVMVerifier::verify(input.clone())?;
     Ok(input)

@@ -464,7 +464,7 @@ where
         let blob_input: &[u8] = batch_header.get(57..89).unwrap_or_default();
 
         log::info!(
-            "calc_batch_pi, version = {}, prevStateRoot = {:?}, postStateRoot = {:?}, withdrawalRoot = {:?},
+            "shadow execute calc_batch_pi, version = {}, prevStateRoot = {:?}, postStateRoot = {:?}, withdrawalRoot = {:?},
             dataHash = {:?}, blobInput = {:?}", 
             version,
             hex::encode_prefixed(prev_state_root),

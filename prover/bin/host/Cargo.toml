@@ -29,6 +29,7 @@ alloy = { workspace = true }
 dotenv = { workspace = true }
 alloy-provider = { workspace = true }
 alloy-primitives = { workspace = true }
+futures = { workspace = true }
 # Must match the tonic version used by sp1-sdk, otherwise `downcast_ref::<tonic::Status>()`
 # silently fails (see `NetworkFailure::classify`).
 tonic = { version = "0.12.3", default-features = false, optional = true }

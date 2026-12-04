@@ -32,20 +32,11 @@ pub fn beneficiary_by_chain_id(chain_id: u64) -> Address {
 /// `TxEnvelope`, which cannot deserialize Morph's custom transaction types.
 /// This alias keeps the normal RPC block shape, but swaps in Morph's header and
 /// transaction envelope types from `morph-reth`.
-pub type MorphRpcBlock = alloy_rpc_types::Block<
-    morph_rpc::MorphRpcTransaction,
-    RpcHeader<morph_primitives::MorphHeader>,
->;
+pub type MorphRpcBlock = alloy_rpc_types::Block<morph_rpc::MorphRpcTransaction, MorphRpcHeader>;
 
-#[derive(Serialize, Deserialize, Default, Debug, Clone)]
-pub struct DiskRoot {
-    /// disk root(mpt root)
-    #[serde(default, rename = "diskRoot")]
-    pub disk_root: B256,
-    /// header root(zktrie root for headers)
-    #[serde(default, rename = "headerRoot")]
-    pub header_root: B256,
-}
+/// Morph RPC header: the consensus [`MorphHeader`](morph_primitives::MorphHeader) with the block
+/// hash reported by the node.
+pub type MorphRpcHeader = RpcHeader<morph_primitives::MorphHeader>;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HostExecutorOutput {
@@ -88,6 +79,22 @@ pub async fn query_morph_rpc_block(
     .await
     .with_context(|| format!("eth_getBlockByNumber failed for block {block_number}"))?
     .with_context(|| format!("block {block_number} not found"))
+}
+
+/// Queries the Morph RPC header at a given block number, without its transactions.
+pub async fn query_morph_rpc_header(
+    block_number: u64,
+    provider: &DynProvider,
+) -> Result<MorphRpcHeader, anyhow::Error> {
+    let block = EthGetBlock::<MorphRpcBlock>::by_number(
+        BlockNumberOrTag::Number(block_number),
+        provider.client(),
+    )
+    .hashes()
+    .await
+    .with_context(|| format!("eth_getBlockByNumber failed for block {block_number}"))?
+    .with_context(|| format!("block {block_number} not found"))?;
+    Ok(block.header)
 }
 
 #[cfg(test)]

@@ -98,6 +98,11 @@ async fn main() {
                     );
                     continue;
                 }
+                log::info!(
+                    "====> Shadow execute successfully, and batch pi check passed, batch_index: {:?}, pi-hash: {:?}",
+                    batch_info.batch_index,
+                    offchain_batch_pi
+                );
             }
 
             // Sync & Prove checks
