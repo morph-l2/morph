@@ -1,7 +1,11 @@
 package client
 
 import (
+	"context"
+	"encoding/json"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -130,5 +134,42 @@ func TestNormalizePythPriceID(t *testing.T) {
 	got := normalizePythPriceID("  0xAbC123  ")
 	if got != "abc123" {
 		t.Fatalf("normalizePythPriceID() = %q, want abc123", got)
+	}
+}
+
+// A stale price and a price absent from the response each used to fail the whole
+// batch, taking the healthy tokens down with them.
+func TestPythBatchSkipsUnusableTokens(t *testing.T) {
+	quote := func(id, price string, age time.Duration) pythParsedPrice {
+		return pythParsedPrice{ID: id, Price: pythPrice{Price: price, Confidence: "0", Exponent: -8, PublishTime: time.Now().Add(-age).Unix()}}
+	}
+	parsed := []pythParsedPrice{
+		quote("aa", "300000000000", time.Minute), // ETH
+		quote("bb", "100000000", time.Minute),    // token 1, healthy
+		quote("cc", "200000000", 2*time.Hour),    // token 2, stale; token 3 ("dd") is absent
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(pythLatestPriceResponse{Parsed: parsed})
+	}))
+	defer server.Close()
+
+	feed, err := NewPythHermesPriceFeed(map[uint16]string{1: "bb", 2: "cc", 3: "dd"}, server.URL, "key", "aa", time.Hour, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prices, err := feed.GetBatchTokenPrices(context.Background(), []uint16{1, 2, 3})
+	if err != nil {
+		t.Fatalf("GetBatchTokenPrices() failed: %v", err)
+	}
+	if len(prices) != 1 || prices[1] == nil || prices[1].TokenPriceUSD.Cmp(big.NewFloat(1)) != 0 {
+		t.Fatalf("GetBatchTokenPrices() = %v, want only token 1 priced at 1", prices)
+	}
+
+	// Without ETH/USD no ratio can be computed, so that failure still fails the batch.
+	parsed[0] = quote("aa", "300000000000", 2*time.Hour)
+	if _, err := feed.GetBatchTokenPrices(context.Background(), []uint16{1}); err == nil {
+		t.Fatal("GetBatchTokenPrices() succeeded with a stale ETH price, want error")
 	}
 }
