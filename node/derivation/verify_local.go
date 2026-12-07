@@ -2,13 +2,13 @@ package derivation
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 
 	"github.com/morph-l2/go-ethereum/common"
 	eth "github.com/morph-l2/go-ethereum/core/types"
+	geth "github.com/morph-l2/go-ethereum/eth"
 
 	commonbatch "morph-l2/common/batch"
 	commonblob "morph-l2/common/blob"
@@ -51,18 +51,26 @@ import (
 // -- they only exist on historical batches that have long since been
 // finalized.
 func (d *Derivation) fetchBatchInfoOutline(ctx context.Context, txHash common.Hash, blockNumber uint64) (*BatchInfo, error) {
-	tx, pending, err := d.l1Client.TransactionByHash(ctx, txHash)
+	tx, err := d.fetchCommitTx(ctx, txHash)
 	if err != nil {
 		return nil, err
 	}
-	if pending {
-		return nil, errors.New("pending transaction")
-	}
+	return d.batchInfoOutlineFromTx(tx, blockNumber)
+}
+
+// batchInfoOutlineFromTx is fetchBatchInfoOutline for an already fetched
+// commit transaction.
+func (d *Derivation) batchInfoOutlineFromTx(tx *eth.Transaction, blockNumber uint64) (*BatchInfo, error) {
 	batch, err := d.UnPackData(tx.Data())
 	if err != nil {
 		return nil, err
 	}
+	return d.outlineFromBatch(batch, tx, blockNumber)
+}
 
+// outlineFromBatch builds a BatchInfo from decoded commit calldata and the
+// blob hashes of the transaction. No blob is fetched.
+func (d *Derivation) outlineFromBatch(batch geth.RPCRollupBatch, tx *eth.Transaction, blockNumber uint64) (*BatchInfo, error) {
 	parentHeader := commonbatch.BatchHeaderBytes(batch.ParentBatchHeader)
 	parentBatchIndex, err := parentHeader.BatchIndex()
 	if err != nil {
@@ -81,7 +89,7 @@ func (d *Derivation) fetchBatchInfoOutline(ctx context.Context, txHash common.Ha
 		parentTotalL1MessagePopped: parentTotalL1Popped,
 		lastBlockNumber:            batch.LastBlockNumber,
 		l1BlockNumber:              blockNumber,
-		txHash:                     txHash,
+		txHash:                     tx.Hash(),
 		nonce:                      tx.Nonce(),
 		blobHashes:                 tx.BlobHashes(),
 	}

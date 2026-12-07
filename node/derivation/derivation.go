@@ -74,6 +74,11 @@ type Derivation struct {
 
 	tagAdvancer *tagAdvancer
 
+	// recommitScan is the look-ahead position used while the L1 cursor is
+	// held on a batch whose roots diverge (see recommit.go). Only touched by
+	// the derivation goroutine.
+	recommitScan *recommitScan
+
 	stop chan struct{}
 }
 
@@ -304,10 +309,48 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 		var (
 			batchInfo  *BatchInfo
 			lastHeader *eth.Header
+			commitTx   *eth.Transaction
 		)
-		switch d.verifyMode {
-		case VerifyModeLocal:
-			batchInfo, err = d.fetchBatchInfoOutline(ctx, lg.TxHash, lg.BlockNumber)
+		commitTx, err = d.fetchCommitTx(ctx, lg.TxHash)
+		if err != nil {
+			d.logger.Error("fetch commit tx failed", "txHash", lg.TxHash, "blockNumber", lg.BlockNumber, "error", err)
+			return
+		}
+		recommit, isRecommit, err := d.rootOnlyRecommitOutline(commitTx, lg.BlockNumber)
+		if err != nil {
+			d.logger.Error("decode root-only recommit failed", "txHash", lg.TxHash, "blockNumber", lg.BlockNumber, "error", err)
+			return
+		}
+		switch {
+		case isRecommit:
+			// commitState, or commitBatchWithProof without a blob: the batch
+			// index was committed before and this transaction only replaces
+			// its roots. There is no blob to derive from; the blocks come
+			// from the earlier commit. Only the roots are checked below.
+			batchInfo = recommit
+			d.logger.Info("fetched root-only recommit",
+				"batchIndex", batchInfo.batchIndex,
+				"txHash", batchInfo.txHash,
+				"l1BlockNumber", batchInfo.l1BlockNumber,
+				"lastL2BlockNumber", batchInfo.lastBlockNumber)
+			lastHeader, err = d.l2Client.HeaderByNumber(ctx, big.NewInt(int64(batchInfo.lastBlockNumber)))
+			if err != nil && !errors.Is(err, ethereum.NotFound) {
+				d.logger.Error("root-only recommit: HeaderByNumber for lastBlock failed",
+					"batchIndex", batchInfo.batchIndex, "lastBlockNumber", batchInfo.lastBlockNumber, "err", err)
+				return
+			}
+			if lastHeader == nil {
+				if enforceBatchRootVerification(d.verifyMode) {
+					d.logger.Error("root-only recommit: lastBlock missing locally; cannot verify roots, will retry next poll",
+						"batchIndex", batchInfo.batchIndex, "lastBlockNumber", batchInfo.lastBlockNumber)
+					return
+				}
+				d.logger.Info("root-only recommit: lastBlock missing locally; roots not verified",
+					"severity", "warning", "batchIndex", batchInfo.batchIndex, "lastBlockNumber", batchInfo.lastBlockNumber)
+				continue
+			}
+		case d.verifyMode == VerifyModeLocal:
+			batchInfo, err = d.batchInfoOutlineFromTx(commitTx, lg.BlockNumber)
 			if err != nil {
 				if errors.Is(err, types.ErrNotCommitBatchTx) {
 					continue
@@ -452,8 +495,8 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 
 			d.metrics.SetL2DeriveHeight(batchInfo.lastBlockNumber)
 			d.metrics.SetSyncedBatchIndex(batchInfo.batchIndex)
-		case VerifyModeLayer1:
-			batchInfo, err = d.fetchRollupDataByTxHash(lg.TxHash, lg.BlockNumber)
+		case d.verifyMode == VerifyModeLayer1:
+			batchInfo, err = d.rollupDataFromTx(commitTx, lg.BlockNumber)
 			if err != nil {
 				if errors.Is(err, types.ErrNotCommitBatchTx) {
 					continue
@@ -493,16 +536,43 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			}
 			if enforceBatchRootVerification(d.verifyMode) {
 				d.logger.Error("batch roots verification failed", "batchIndex", batchInfo.batchIndex, "error", err)
-				return
+				if !errors.Is(err, ErrBatchVerifyDivergence) {
+					return
+				}
+				// The roots of this commit will never match: its calldata is
+				// fixed. Hold the cursor here until the batch index has been
+				// committed again with roots that match the local chain.
+				corrected, findErr := d.findCorrectedCommit(ctx, lg, batchInfo, lastHeader, latest)
+				if findErr != nil {
+					d.logger.Error("look for a corrected commit failed; will retry next poll",
+						"batchIndex", batchInfo.batchIndex, "error", findErr)
+					return
+				}
+				if !corrected {
+					d.logger.Info("no corrected commit on L1 yet; holding the L1 cursor on this batch",
+						"batchIndex", batchInfo.batchIndex, "txHash", lg.TxHash, "l1BlockNumber", lg.BlockNumber)
+					return
+				}
+				d.metrics.SetBatchStatus(stateNormal)
+			} else {
+				// Tendermint's logger exposes debug/info/error but no warning
+				// method, so retain warning semantics as a structured info event.
+				d.logger.Info("batch roots verification warning; continuing in non-validator mode",
+					"severity", "warning", "batchIndex", batchInfo.batchIndex, "error", err)
 			}
-			// Tendermint's logger exposes debug/info/error but no warning
-			// method, so retain warning semantics as a structured info event.
-			d.logger.Info("batch roots verification warning; continuing in non-validator mode",
-				"severity", "warning", "batchIndex", batchInfo.batchIndex, "error", err)
 		} else {
 			d.metrics.SetBatchStatus(stateNormal)
 		}
 		d.metrics.SetL1SyncHeight(lg.BlockNumber)
+
+		if isRecommit {
+			// The blocks of a recommit were already counted by the earlier
+			// commit of the same batch index, and batches committed after it
+			// may have moved safe further. Never move safe backwards.
+			if _, safeNum := d.tagAdvancer.Safe(); lastHeader.Number.Uint64() <= safeNum {
+				continue
+			}
+		}
 
 		// SPEC-005 section 4.7.3: a content-verified batch advances safe.
 		// Regular nodes treat root verification as an observational check;
@@ -546,13 +616,17 @@ func (d *Derivation) fetchRollupLog(ctx context.Context, from, to uint64) ([]eth
 }
 
 func (d *Derivation) fetchRollupDataByTxHash(txHash common.Hash, blockNumber uint64) (*BatchInfo, error) {
-	tx, pending, err := d.l1Client.TransactionByHash(context.Background(), txHash)
+	tx, err := d.fetchCommitTx(context.Background(), txHash)
 	if err != nil {
 		return nil, err
 	}
-	if pending {
-		return nil, errors.New("pending transaction")
-	}
+	return d.rollupDataFromTx(tx, blockNumber)
+}
+
+// rollupDataFromTx decodes a commit transaction and pulls its blobs from the
+// beacon chain.
+func (d *Derivation) rollupDataFromTx(tx *eth.Transaction, blockNumber uint64) (*BatchInfo, error) {
+	txHash := tx.Hash()
 	batch, err := d.UnPackData(tx.Data())
 	if err != nil {
 		return nil, err
@@ -678,13 +752,21 @@ type modernBatchDataInput struct {
 }
 
 // unpackModernRollupCall intentionally recognizes only the two methods that
-// derivation supported before this upgrade. commitState remains unsupported.
+// carry batch data to derive. commitState carries none and is decoded
+// separately, as a root-only recommit (see recommit.go).
 func unpackModernRollupCall(contractABI *abi.ABI, data []byte) (geth.RPCRollupBatch, bool, error) {
+	return unpackModernRollupMethods(contractABI, data, "commitBatch", "commitBatchWithProof")
+}
+
+// unpackModernRollupMethods decodes calldata of the given Rollup methods,
+// which all take a BatchDataInput as their first argument. matched reports
+// whether the selector belongs to one of them.
+func unpackModernRollupMethods(contractABI *abi.ABI, data []byte, methodNames ...string) (geth.RPCRollupBatch, bool, error) {
 	var batch geth.RPCRollupBatch
 	if contractABI == nil || len(data) < 4 {
 		return batch, false, nil
 	}
-	for _, methodName := range []string{"commitBatch", "commitBatchWithProof"} {
+	for _, methodName := range methodNames {
 		method, ok := contractABI.Methods[methodName]
 		if !ok || !bytes.Equal(method.ID, data[:4]) {
 			continue

@@ -127,6 +127,10 @@ func (d *Derivation) rewindAndReset(rewindToL1Height uint64) {
 
 	d.db.DeleteDerivationL1BlocksFrom(rewindToL1Height)
 
+	// The look-ahead for a corrected commit was built on L1 blocks that may
+	// no longer be canonical. Drop it; it is rebuilt on demand.
+	d.recommitScan = nil
+
 	if rewindToL1Height > 0 {
 		d.db.WriteLatestDerivationL1Height(rewindToL1Height - 1)
 	} else {
