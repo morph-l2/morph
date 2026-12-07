@@ -166,7 +166,7 @@ func TestFailoverSticksToNewEndpoint(t *testing.T) {
 	assert.Equal(t, int32(3), secondary.hits.Load())
 }
 
-func TestFailoverKeepsClientErrors(t *testing.T) {
+func TestFailoverOnBadRequest(t *testing.T) {
 	primary := newEndpoint(t, http.StatusBadRequest)
 	secondary := newEndpoint(t, http.StatusOK)
 	tr := newTestTransport(t, primary.url(""), secondary.url(""))
@@ -175,11 +175,11 @@ func TestFailoverKeepsClientErrors(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 
-	// A 400 describes the request, not the endpoint. It is surfaced verbatim and
-	// the secondary is never consulted.
-	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	// A 400 is the gateway talking, not the node: a plan limit that differs per
+	// provider, or plain HTTP sent to a TLS port. The next endpoint gets a turn.
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, int32(1), primary.hits.Load())
-	assert.Equal(t, int32(0), secondary.hits.Load())
+	assert.Equal(t, int32(1), secondary.hits.Load())
 }
 
 // newRawEndpoint starts an endpoint that replies with a fixed status, content
@@ -344,12 +344,10 @@ func TestFailoverOnHTMLBlockPageWithoutContentType(t *testing.T) {
 	assert.Equal(t, int32(1), secondary.hits.Load())
 }
 
-// TestClientErrorBodyNotJudged pins the scoping decision: the JSON check applies
-// to 2xx only, so a 4xx with an empty or HTML body is still returned verbatim
-// rather than being turned into a failover.
-func TestClientErrorBodyNotJudged(t *testing.T) {
-	// 404 rather than 403: 403 now fails over on its own, which would hide what
-	// this test is about.
+// TestFailoverOnClientErrorWithHTMLBody: a 4xx carrying an HTML page is the
+// shape of a gateway rejecting the request before the node ever sees it (wrong
+// path, revoked key). It used to be returned verbatim; it now fails over.
+func TestFailoverOnClientErrorWithHTMLBody(t *testing.T) {
 	primary := newRawEndpoint(t, http.StatusNotFound, "text/html", "<html>not found</html>")
 	secondary := newEndpoint(t, http.StatusOK)
 	tr := newTestTransport(t, primary.url(""), secondary.url(""))
@@ -357,8 +355,8 @@ func TestClientErrorBodyNotJudged(t *testing.T) {
 	resp, err := post(t, tr)
 	require.NoError(t, err)
 	defer resp.Body.Close()
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-	assert.Equal(t, int32(0), secondary.hits.Load())
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, int32(1), secondary.hits.Load())
 }
 
 // breakableConn fails writes once the test flips its flag, while reads keep
@@ -502,20 +500,52 @@ func TestFailoverOnForbidden(t *testing.T) {
 	assert.Equal(t, int32(1), secondary.hits.Load())
 }
 
-// TestNoFailoverOnBadRequestOrNotFound keeps the other half of the rule: these
-// describe the request, so another endpoint would only reproduce them.
-func TestNoFailoverOnBadRequestOrNotFound(t *testing.T) {
-	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
+// TestFailoverOnAnyNon200 pins the rule that only 200 counts as an answer. The
+// 4xx here were all observed from real providers for reasons that are the
+// endpoint's, not the request's: 400 for a per-plan eth_getLogs range limit and
+// for plain HTTP sent to a TLS port, 402 for an exhausted quota, 404 for a wrong
+// path, 410 for a discontinued endpoint. 202 and 204 are successes that carry no
+// JSON-RPC reply.
+func TestFailoverOnAnyNon200(t *testing.T) {
+	for _, status := range []int{
+		http.StatusAccepted, http.StatusNoContent,
+		http.StatusBadRequest, http.StatusPaymentRequired, http.StatusNotFound,
+		http.StatusMethodNotAllowed, http.StatusGone,
+	} {
 		primary := newEndpoint(t, status)
 		secondary := newEndpoint(t, http.StatusOK)
 		tr := newTestTransport(t, primary.url(""), secondary.url(""))
 
 		resp, err := post(t, tr)
-		require.NoError(t, err)
+		require.NoError(t, err, "status %d", status)
 		resp.Body.Close()
-		assert.Equal(t, status, resp.StatusCode)
-		assert.Equal(t, int32(0), secondary.hits.Load(), "status %d must not fail over", status)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, "status %d must fail over", status)
+		assert.Equal(t, int32(1), secondary.hits.Load(), "status %d must fail over", status)
+		assert.Equal(t, int32(1), tr.cur.Load(), "status %d must move off the primary", status)
 	}
+}
+
+// TestAllEndpointsRejectingDoesNotFlap: a request every endpoint answers with a
+// non-200 costs one attempt each and ends in an error. cur must not move, since
+// it only follows an endpoint that succeeded — otherwise a genuinely bad request
+// would bounce the node between endpoints.
+func TestAllEndpointsRejectingDoesNotFlap(t *testing.T) {
+	primary := newEndpoint(t, http.StatusBadRequest)
+	secondary := newEndpoint(t, http.StatusBadRequest)
+	tr := newTestTransport(t, primary.url(""), secondary.url(""))
+
+	for i := 0; i < 3; i++ {
+		resp, err := post(t, tr)
+		require.Error(t, err)
+		require.Nil(t, resp)
+		<-primary.bodies
+		<-primary.auths
+		<-secondary.bodies
+		<-secondary.auths
+	}
+	assert.Equal(t, int32(0), tr.cur.Load(), "cur must stay put when nothing succeeded")
+	assert.Equal(t, int32(3), primary.hits.Load())
+	assert.Equal(t, int32(3), secondary.hits.Load())
 }
 
 // --- #5: a malformed endpoint must not leak its credentials into the error ---
@@ -614,6 +644,35 @@ func TestFailsBackToPrimaryAfterWindow(t *testing.T) {
 
 	assert.Equal(t, int32(0), tr.cur.Load(), "a healthy primary must be re-adopted")
 	assert.Equal(t, int32(1), secondary.hits.Load(), "the secondary should not have been needed again")
+}
+
+// TestFailbackProbeRejectsPrimaryAnsweringNon200 is the regression test for
+// passing a status through. When 410 was handed to the caller, RoundTrip saw a
+// nil error from the primary, re-adopted it on the failback probe, and stayed
+// there: a working fallback was displaced by an endpoint that rejected every
+// call, and nothing probes away from the primary.
+func TestFailbackProbeRejectsPrimaryAnsweringNon200(t *testing.T) {
+	primary := newRawEndpoint(t, http.StatusGone, "application/json",
+		`{"error":"This endpoint has been discontinued."}`)
+	secondary := newRecoverableEndpoint(t)
+	tr := newTestTransport(t, primary.url(""), secondary.url(""))
+	tr.failbackAfter = time.Millisecond
+	tr.cur.Store(1) // running on the fallback
+
+	time.Sleep(2 * time.Millisecond) // let the failback window elapse
+
+	for i := 0; i < 3; i++ {
+		resp, err := post(t, tr)
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		resp.Body.Close()
+		for len(primary.bodies) > 0 {
+			<-primary.bodies
+			<-primary.auths
+		}
+	}
+	assert.Equal(t, int32(1), tr.cur.Load(), "a primary answering 410 must not be re-adopted")
+	assert.Equal(t, int32(3), secondary.hits.Load(), "every call must have been served by the fallback")
 }
 
 // TestNormalCallDoesNotTouchProbeWindow pins that the failback clock is only
@@ -994,15 +1053,15 @@ func TestRedactedEndpointsAreDistinct(t *testing.T) {
 }
 
 func TestShouldFailover(t *testing.T) {
-	// 401 and 403 are in this list because endpoints can carry their own
-	// credentials: an expired key or exhausted quota on one provider says nothing
-	// about the next. 3xx is here because attempt() rewrites the URL, so a redirect
-	// could never be followed — only looped over.
-	for _, status := range []int{408, 429, 401, 403, 301, 302, 307, 308, 500, 502, 503, 504} {
+	// Only 200 is an answer. Everything else — other 2xx, 3xx, every 4xx
+	// including 400 and 404, 5xx — is the endpoint failing to give one.
+	for _, status := range []int{
+		201, 202, 204, 206,
+		301, 302, 307, 308,
+		400, 401, 402, 403, 404, 405, 408, 410, 413, 415, 429,
+		500, 502, 503, 504,
+	} {
 		assert.True(t, shouldFailover(status), "status %d should trigger failover", status)
 	}
-	// These describe the request, so another endpoint would only reproduce them.
-	for _, status := range []int{200, 201, 400, 404} {
-		assert.False(t, shouldFailover(status), "status %d should not trigger failover", status)
-	}
+	assert.False(t, shouldFailover(200), "200 must not trigger failover")
 }

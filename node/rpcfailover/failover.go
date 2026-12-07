@@ -36,9 +36,10 @@
 // # What counts as a failed endpoint
 //
 // A transport failure (connection refused, TLS and DNS errors, per-attempt
-// timeout), a status of 408, 429 or 5xx, or a reply that is not JSON at all.
+// timeout), any status other than 200, or a 200 whose body is not JSON at all.
+// See shouldFailover for why the status rule is that blunt.
 //
-// That last rule is not theoretical. On a network whose resolver answers for
+// The body rule is not theoretical. On a network whose resolver answers for
 // names that do not exist, a vanished endpoint does not produce "connection
 // refused": the name resolves to a captive-portal address that serves HTTP 200
 // and an HTML block page. Judged on status alone that reads as success, so the
@@ -468,15 +469,10 @@ const peekLimit = 8
 // peeks at the first few bytes and hands them back, so the rpc layer still
 // decodes the whole response — full bodies are never buffered, since a single
 // eth_getLogs reply can be megabytes.
+//
+// attempt only calls this for a 200: every other status has already been turned
+// into an endpoint failure by shouldFailover.
 func requireJSONBody(resp *http.Response) error {
-	// Only a success is expected to carry a JSON-RPC reply. The only statuses that
-	// reach here otherwise are the 4xx shouldFailover deliberately passes through,
-	// which describe the request rather than the endpoint and promise nothing about
-	// the body; judging them here would undo that decision.
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil
-	}
-
 	// A compressed body cannot be inspected without decompressing it, which is
 	// not worth paying for on every call. Go's transport strips Content-Encoding
 	// when it decompresses itself, so this only applies when a caller set
@@ -523,35 +519,41 @@ func replayBody(peeked []byte, rest io.ReadCloser) io.ReadCloser {
 	}{io.MultiReader(bytes.NewReader(peeked), rest), rest}
 }
 
-// shouldFailover reports whether an HTTP status justifies trying the next
-// endpoint. 5xx and 429 are the endpoint's problem, and 408 means it gave up on
-// us.
+// shouldFailover reports whether an HTTP status means the endpoint failed to
+// answer the request. Only 200 counts as an answer; every other status moves on
+// to the next endpoint.
 //
-// 401 and 403 count too, because endpoints can carry their own credentials (see
-// applyBasicAuth): an expired key or an exhausted quota on one provider says
-// nothing about the next one, and hosted providers use exactly these statuses
-// for it. Refusing to move would blind the node while a correctly configured
-// fallback sat idle. A genuine misconfiguration is still visible — every switch
-// is logged with its cause, and if all endpoints reject us the aggregate error
-// surfaces.
+// JSON-RPC over HTTP has exactly one success status. A request-level problem —
+// unknown method, bad params, even unparseable JSON — comes back from an
+// execution client as 200 with a JSON-RPC error object, which is not examined
+// here and is handed to the caller. So a non-200 is, in practice, the gateway in
+// front of the node talking rather than the node:
 //
-// 3xx counts as well. A JSON-RPC endpoint has no business redirecting, and
-// following one is not possible here: attempt() rewrites every request's URL to
-// its endpoint, so the redirect target would be discarded and the same endpoint
-// asked again until http.Client gives up after ten hops — ten wasted round trips
-// and no failover. An endpoint configured as http:// behind a server that
-// redirects to https:// is the realistic way to hit this.
+//   - 5xx, 429 and 408 are the endpoint's own trouble.
+//   - 401, 403 and 402 are per-endpoint credentials and quota: an expired key on
+//     one provider says nothing about the next.
+//   - 3xx cannot be followed. attempt() rewrites every request's URL to its
+//     endpoint, so the redirect target would be discarded and the same endpoint
+//     asked again until http.Client gives up after ten hops.
+//   - 400, 404 and 410 look like "the request is wrong", and an earlier version
+//     passed 400 and 404 through on that reasoning. Measured against real
+//     providers they mean something else: a plan limit that differs per provider
+//     (an eth_getLogs range one accepts and another rejects with 400), plain HTTP
+//     sent to a TLS port (400 from nginx), a wrong path or a revoked key (404), a
+//     discontinued endpoint (410).
+//   - 2xx other than 200 (202, 204, ...) carry no JSON-RPC reply.
 //
-// 400 and 404 are excluded: those describe the request itself, so the next
-// endpoint would reproduce them and moving on would only multiply the load. A
-// JSON-RPC error arrives as 200 and is not examined here.
+// Passing a status through is not neutral, either. RoundTrip treats a nil error
+// from attempt as "this endpoint answered" and adopts it, so a primary that
+// answered 410 to everything would win the failback probe, displace a working
+// fallback, and never be left again — it is the primary, so nothing probes away
+// from it. Counting it as a failure is what keeps the fallback in use.
+//
+// The cost of being blunt is bounded. cur only moves when an endpoint succeeds,
+// so a request every endpoint rejects ends in one "all endpoints failed" error
+// after one attempt each, with no flapping.
 func shouldFailover(status int) bool {
-	return status == http.StatusRequestTimeout ||
-		status == http.StatusTooManyRequests ||
-		status == http.StatusUnauthorized ||
-		status == http.StatusForbidden ||
-		(status >= 300 && status < 400) ||
-		status >= 500
+	return status != http.StatusOK
 }
 
 // applyBasicAuth re-derives the Authorization header for the endpoint actually
