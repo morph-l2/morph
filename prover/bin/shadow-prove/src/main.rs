@@ -40,7 +40,7 @@ async fn main() {
     metric_mng().await;
 
     let (batch_syncer, shadow_prover, l2_provider) = init_shadow_proving();
-    let chain_id = l2_provider.get_chain_id().await.unwrap_or_default();
+    let chain_id = fetch_chain_id(&batch_syncer, &l2_provider).await;
 
     let (tx, mut rx) = broadcast::channel(4);
     let batch_syncer_exec = batch_syncer.clone();
@@ -151,6 +151,41 @@ async fn main() {
         }
 
         sleep(Duration::from_secs(*SHADOW_PROVING_BATCH_INTERVAL)).await;
+    }
+}
+
+/// Fetch the L2 chain id from the L1 rollup contract (the value used on-chain for the batch
+/// public input hash) and cross-check it against the L2 RPC. Retries on RPC errors and panics
+/// on a mismatch, because a wrong chain id makes every batch pi check fail.
+async fn fetch_chain_id(
+    batch_syncer: &BatchSyncer<DynProvider, Ethereum>,
+    l2_provider: &DynProvider,
+) -> u64 {
+    const MAX_RETRIES: u32 = 10;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let result = async {
+            let rollup_chain_id = batch_syncer.layer2_chain_id().await?;
+            let l2_chain_id = l2_provider.get_chain_id().await?;
+            anyhow::Ok((rollup_chain_id, l2_chain_id))
+        }
+        .await;
+        match result {
+            Ok((rollup_chain_id, l2_chain_id)) => {
+                assert_eq!(
+                    rollup_chain_id, l2_chain_id,
+                    "L2 chain id mismatch: rollup LAYER_2_CHAIN_ID = {rollup_chain_id}, L2 RPC chain id = {l2_chain_id}"
+                );
+                log::info!("Loaded L2 chain id: {}", rollup_chain_id);
+                return rollup_chain_id;
+            }
+            Err(e) if attempt < MAX_RETRIES => {
+                log::warn!("fetch chain id failed (attempt {attempt}/{MAX_RETRIES}): {e:?}");
+                sleep(Duration::from_secs(3)).await;
+            }
+            Err(e) => panic!("fetch chain id failed after {MAX_RETRIES} attempts: {e:?}"),
+        }
     }
 }
 
@@ -321,7 +356,7 @@ async fn test_shadow() {
     let (batch_num, prove) = test_args::read_shadow_test_args_from_argv();
 
     let (batch_syncer, shadow_prover, l2_provider) = init_shadow_proving();
-    let chain_id = l2_provider.get_chain_id().await.unwrap_or_default();
+    let chain_id = fetch_chain_id(&batch_syncer, &l2_provider).await;
 
     let (batch_info, batch_header) =
         batch_syncer.get_specified_batch(batch_num).await.unwrap().unwrap();

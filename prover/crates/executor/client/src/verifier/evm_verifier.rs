@@ -216,11 +216,12 @@ mod tests {
         MorphTxEnvelope::L1Msg(Sealed::new(TxL1Msg { queue_index, ..Default::default() }))
     }
 
-    fn l2(nonce: u64) -> MorphTxEnvelope {
+    /// A placeholder L2 transaction; the ordering checks only distinguish L1 messages from L2 txs.
+    fn l2() -> MorphTxEnvelope {
         MorphTxEnvelope::Legacy(Signed::new_unchecked(
-            TxLegacy { nonce, ..Default::default() },
+            TxLegacy::default(),
             Signature::test_signature(),
-            B256::with_last_byte(nonce as u8),
+            B256::ZERO,
         ))
     }
 
@@ -238,19 +239,18 @@ mod tests {
     #[test]
     fn accepts_canonical_order() {
         let blocks = [
-            block(1, vec![l1(0), l1(1), l2(0), l2(1)]),
-            block(2, vec![l2(2)]),
+            block(1, vec![l1(0), l1(1), l2(), l2()]),
+            block(2, vec![l2()]),
             block(3, vec![]),
             block(4, vec![l1(2)]),
-            block(5, vec![l1(3), l2(3)]),
+            block(5, vec![l1(3), l2()]),
         ];
         validate_batch_l1_message_order(&blocks).unwrap();
     }
 
     #[test]
     fn rejects_l1_message_after_l2_tx() {
-        for txs in [vec![l2(0), l2(1), l1(0), l1(1)], vec![l1(0), l2(0), l1(1)], vec![l2(0), l1(0)]]
-        {
+        for txs in [vec![l2(), l2(), l1(0), l1(1)], vec![l1(0), l2(), l1(1)], vec![l2(), l1(0)]] {
             let err = validate_batch_l1_message_order(&[block(7, txs)]).unwrap_err();
             assert!(matches!(err, ClientError::L1MessageAfterL2Tx { block_num: 7, .. }), "{err}");
         }

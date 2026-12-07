@@ -43,6 +43,15 @@ where
         Self { l1_provider, l2_provider, l1_rollup, l1_shadow_rollup }
     }
 
+    /// Fetch the L2 chain id used by the L1 rollup contract for the batch public input hash.
+    pub async fn layer2_chain_id(&self) -> Result<u64> {
+        let chain_id = self.l1_rollup.LAYER_2_CHAIN_ID().call().await?;
+        if chain_id == 0 {
+            return Err(anyhow!("l1_rollup.LAYER_2_CHAIN_ID returned 0"));
+        }
+        Ok(chain_id)
+    }
+
     // Fetch the latest committed batch from l1-rollup if the batch_index has increased.
     pub async fn get_latest_batch(&self, batch_index: u64) -> Result<Option<(BatchInfo, Bytes)>> {
         let last_committed_batch_index = self.l1_rollup.lastCommittedBatchIndex().call().await?;
