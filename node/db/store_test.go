@@ -54,3 +54,19 @@ func TestSyncedL1Messages(t *testing.T) {
 	msg = db.ReadL1MessageByIndex(200)
 	require.Nil(t, msg)
 }
+
+func TestDerivationDivergentBatches(t *testing.T) {
+	store := NewMemoryStore()
+	require.Empty(t, store.ReadDerivationDivergentBatches())
+
+	batches := []*DerivationDivergentBatch{
+		{BatchIndex: 7, BatchHash: [32]byte{0x01}, TxHash: [32]byte{0x02}, L1BlockNumber: 12, LastL2BlockNumber: 42,
+			L1StateRoot: [32]byte{0x03}, L1WithdrawalRoot: [32]byte{0x04}, LocalStateRoot: [32]byte{0x05}, LocalWithdrawalRoot: [32]byte{0x06}},
+		{BatchIndex: 8, BatchHash: [32]byte{0x11}},
+	}
+	store.WriteDerivationDivergentBatches(batches)
+	require.Equal(t, batches, store.ReadDerivationDivergentBatches())
+
+	store.WriteDerivationDivergentBatches(nil)
+	require.Empty(t, store.ReadDerivationDivergentBatches())
+}

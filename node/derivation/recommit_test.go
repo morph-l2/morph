@@ -1,8 +1,10 @@
 package derivation
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"sync"
 	"testing"
@@ -43,19 +45,18 @@ var (
 type recommitTestEthAPI struct {
 	mu sync.Mutex
 
-	rollupAddress common.Address
-	committedSel  []byte
-	from          common.Address
-	header        *eth.Header
+	rollupAddress    common.Address
+	committedSel     []byte
+	lastFinalizedSel []byte
+	from             common.Address
+	header           *eth.Header
 
-	l1Head         uint64
-	committedBatch common.Hash
-	logs           []eth.Log
-	txs            map[common.Hash]*eth.Transaction
-
-	// batchLogQueries counts eth_getLogs calls that filter on a batch index,
-	// which only the corrected-commit look-ahead issues.
-	batchLogQueries int
+	l1Head          uint64
+	committed       map[uint64]common.Hash
+	lastFinalized   uint64
+	withdrawalFails bool
+	logs            []eth.Log
+	txs             map[common.Hash]*eth.Transaction
 }
 
 func (api *recommitTestEthAPI) BlockNumber(context.Context) (hexutil.Uint64, error) {
@@ -70,23 +71,9 @@ func (api *recommitTestEthAPI) GetLogs(_ context.Context, query map[string]inter
 
 	from := hexutil.MustDecodeUint64(query["fromBlock"].(string))
 	to := hexutil.MustDecodeUint64(query["toBlock"].(string))
-	var batchTopic *common.Hash
-	if topics, ok := query["topics"].([]interface{}); ok && len(topics) > 1 {
-		if alternatives, ok := topics[1].([]interface{}); ok && len(alternatives) == 1 {
-			h := common.HexToHash(alternatives[0].(string))
-			batchTopic = &h
-		}
-	}
-	if batchTopic != nil {
-		api.batchLogQueries++
-	}
-
 	out := make([]eth.Log, 0)
 	for _, lg := range api.logs {
 		if lg.BlockNumber < from || lg.BlockNumber > to {
-			continue
-		}
-		if batchTopic != nil && lg.Topics[1] != *batchTopic {
 			continue
 		}
 		out = append(out, lg)
@@ -100,6 +87,9 @@ func (api *recommitTestEthAPI) Call(_ context.Context, args map[string]interface
 
 	to := common.HexToAddress(args["to"].(string))
 	if to == predeploys.L2ToL1MessagePasserAddr {
+		if api.withdrawalFails {
+			return nil, errors.New("withdrawal root unavailable")
+		}
 		return recommitTestLocalWithdrawal.Bytes(), nil
 	}
 	input, _ := args["input"].(string)
@@ -107,8 +97,12 @@ func (api *recommitTestEthAPI) Call(_ context.Context, args map[string]interface
 		input, _ = args["data"].(string)
 	}
 	data := common.FromHex(input)
-	if len(data) >= 4 && string(data[:4]) == string(api.committedSel) {
-		return api.committedBatch.Bytes(), nil
+	switch {
+	case len(data) >= 36 && bytes.Equal(data[:4], api.committedSel):
+		index := new(big.Int).SetBytes(data[4:36]).Uint64()
+		return api.committed[index].Bytes(), nil
+	case len(data) >= 4 && bytes.Equal(data[:4], api.lastFinalizedSel):
+		return common.BigToHash(new(big.Int).SetUint64(api.lastFinalized)).Bytes(), nil
 	}
 	// Rollup.lastCommittedBatchIndex().
 	return common.LeftPadBytes([]byte{byte(recommitTestBatchIndex)}, 32), nil
@@ -140,18 +134,19 @@ func (api *recommitTestEthAPI) GetBlockByNumber(context.Context, string, bool) (
 	return api.header, nil
 }
 
-// addCommit registers a commit transaction and its CommitBatch log and
-// returns the batch hash carried by the log.
-func (api *recommitTestEthAPI) addCommit(t *testing.T, tx *eth.Transaction, l1Block uint64, batchHash common.Hash) eth.Log {
+// addCommit registers a commit transaction and its CommitBatch log, and makes
+// batchHash the committed batch of batchIndex, as Rollup does on a commit.
+func (api *recommitTestEthAPI) addCommit(t *testing.T, tx *eth.Transaction, l1Block, batchIndex uint64, batchHash common.Hash) eth.Log {
 	t.Helper()
 	api.mu.Lock()
 	defer api.mu.Unlock()
 
+	api.committed[batchIndex] = batchHash
 	lg := eth.Log{
 		Address: api.rollupAddress,
 		Topics: []common.Hash{
 			RollupEventTopicHash,
-			common.BigToHash(new(big.Int).SetUint64(recommitTestBatchIndex)),
+			common.BigToHash(new(big.Int).SetUint64(batchIndex)),
 			batchHash,
 		},
 		TxHash:      tx.Hash(),
@@ -164,22 +159,22 @@ func (api *recommitTestEthAPI) addCommit(t *testing.T, tx *eth.Transaction, l1Bl
 	return lg
 }
 
-func (api *recommitTestEthAPI) setCommitted(hash common.Hash) {
+func (api *recommitTestEthAPI) setCommitted(batchIndex uint64, hash common.Hash) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	api.committedBatch = hash
+	api.committed[batchIndex] = hash
 }
 
-func (api *recommitTestEthAPI) setL1Head(head uint64) {
+func (api *recommitTestEthAPI) setLastFinalized(batchIndex uint64) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	api.l1Head = head
+	api.lastFinalized = batchIndex
 }
 
-func (api *recommitTestEthAPI) batchQueries() int {
+func (api *recommitTestEthAPI) setWithdrawalFails(fails bool) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	return api.batchLogQueries
+	api.withdrawalFails = fails
 }
 
 type recommitTestEnv struct {
@@ -188,6 +183,7 @@ type recommitTestEnv struct {
 	api    *recommitTestEthAPI
 	tags   *fakeTagL2Client
 	abi    *abi.ABI
+	nonce  uint64
 	signer func(nonce uint64, calldata []byte) *eth.Transaction
 }
 
@@ -201,9 +197,10 @@ func newRecommitTestEnv(t *testing.T, verifyMode string) *recommitTestEnv {
 	require.NoError(t, err)
 
 	api := &recommitTestEthAPI{
-		rollupAddress: rollupAddress,
-		committedSel:  rollupABI.Methods["committedBatches"].ID,
-		from:          crypto.PubkeyToAddress(key.PublicKey),
+		rollupAddress:    rollupAddress,
+		committedSel:     rollupABI.Methods["committedBatches"].ID,
+		lastFinalizedSel: rollupABI.Methods["lastFinalizedBatchIndex"].ID,
+		from:             crypto.PubkeyToAddress(key.PublicKey),
 		header: &eth.Header{
 			Number:     new(big.Int).SetUint64(recommitTestLastBlock),
 			Root:       recommitTestLocalRoot,
@@ -212,8 +209,9 @@ func newRecommitTestEnv(t *testing.T, verifyMode string) *recommitTestEnv {
 			Time:       1,
 			Extra:      []byte{},
 		},
-		l1Head: 100,
-		txs:    make(map[common.Hash]*eth.Transaction),
+		l1Head:    100,
+		committed: make(map[uint64]common.Hash),
+		txs:       make(map[common.Hash]*eth.Transaction),
 	}
 	server := rpc.NewServer()
 	require.NoError(t, server.RegisterName("eth", api))
@@ -265,9 +263,13 @@ func newRecommitTestEnv(t *testing.T, verifyMode string) *recommitTestEnv {
 }
 
 func recommitTestInput(lastBlock uint64, postStateRoot, withdrawalRoot common.Hash) bindings.IRollupBatchDataInput {
+	return recommitTestInputAt(recommitTestBatchIndex, lastBlock, postStateRoot, withdrawalRoot)
+}
+
+func recommitTestInputAt(batchIndex, lastBlock uint64, postStateRoot, withdrawalRoot common.Hash) bindings.IRollupBatchDataInput {
 	parent := commonbatch.BatchHeaderV1{
 		BatchHeaderV0: commonbatch.BatchHeaderV0{
-			BatchIndex:           recommitTestBatchIndex - 1,
+			BatchIndex:           batchIndex - 1,
 			TotalL1MessagePopped: 3,
 		},
 		LastBlockNumber: 30,
@@ -282,21 +284,34 @@ func recommitTestInput(lastBlock uint64, postStateRoot, withdrawalRoot common.Ha
 	}
 }
 
-func (env *recommitTestEnv) commitStateTx(t *testing.T, nonce uint64, lastBlock uint64, postStateRoot, withdrawalRoot common.Hash) *eth.Transaction {
+// commit adds a commitState transaction for batchIndex in L1 block l1Block.
+func (env *recommitTestEnv) commit(t *testing.T, l1Block, batchIndex uint64, batchHash, postStateRoot, withdrawalRoot common.Hash) *eth.Transaction {
 	t.Helper()
-	calldata, err := env.abi.Pack("commitState", recommitTestInput(lastBlock, postStateRoot, withdrawalRoot))
+	calldata, err := env.abi.Pack("commitState",
+		recommitTestInputAt(batchIndex, recommitTestLastBlock, postStateRoot, withdrawalRoot))
 	require.NoError(t, err)
-	return env.signer(nonce, calldata)
+	tx := env.signer(env.nonce, calldata)
+	env.nonce++
+	env.api.addCommit(t, tx, l1Block, batchIndex, batchHash)
+	return tx
+}
+
+// poll runs one iteration of the derivation loop body.
+func (env *recommitTestEnv) poll() {
+	env.d.derivationBlock(context.Background())
+	env.d.refreshDivergentBatches(context.Background())
+}
+
+func (env *recommitTestEnv) divergentIndexes() []uint64 {
+	var out []uint64
+	for _, b := range env.db.ReadDerivationDivergentBatches() {
+		out = append(out, b.BatchIndex)
+	}
+	return out
 }
 
 func (env *recommitTestEnv) cursor() *uint64 {
 	return env.db.ReadLatestDerivationL1Height()
-}
-
-func (env *recommitTestEnv) requireHeld(t *testing.T) {
-	t.Helper()
-	require.Nil(t, env.cursor(), "the L1 cursor must stay on the batch whose roots diverge")
-	require.Empty(t, env.tags.calls, "safe must not advance past a batch that is held")
 }
 
 func (env *recommitTestEnv) requirePassed(t *testing.T) {
@@ -308,7 +323,8 @@ func (env *recommitTestEnv) requirePassed(t *testing.T) {
 
 func TestUnpackCommitState(t *testing.T) {
 	env := newRecommitTestEnv(t, VerifyModeLayer1)
-	tx := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestLocalRoot, recommitTestLocalWithdrawal)
+	tx := env.commit(t, recommitTestHeldBlock, recommitTestBatchIndex, common.HexToHash("0x1111"),
+		recommitTestLocalRoot, recommitTestLocalWithdrawal)
 
 	batch, matched, err := env.d.unpackCommitState(tx.Data())
 	require.NoError(t, err)
@@ -380,15 +396,15 @@ func TestDerivationBlockRootOnlyRecommitMatchingRoots(t *testing.T) {
 	for _, verifyMode := range []string{VerifyModeLayer1, VerifyModeLocal} {
 		t.Run(verifyMode, func(t *testing.T) {
 			env := newRecommitTestEnv(t, verifyMode)
-			tx := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestLocalRoot, recommitTestLocalWithdrawal)
-			env.api.addCommit(t, tx, recommitTestHeldBlock, common.HexToHash("0x1111"))
+			env.commit(t, recommitTestHeldBlock, recommitTestBatchIndex, common.HexToHash("0x1111"),
+				recommitTestLocalRoot, recommitTestLocalWithdrawal)
 
-			env.d.derivationBlock(context.Background())
+			env.poll()
 
 			env.requirePassed(t)
 			require.Len(t, env.tags.calls, 1)
 			require.Equal(t, env.api.header.Hash(), env.tags.calls[0].safe)
-			require.Zero(t, env.api.batchQueries())
+			require.Nil(t, env.d.FirstDivergentBatch())
 		})
 	}
 }
@@ -403,146 +419,196 @@ func TestDerivationBlockBloblessCommitBatchWithProof(t *testing.T) {
 				recommitTestInput(recommitTestLastBlock, recommitTestLocalRoot, recommitTestLocalWithdrawal),
 				[]byte{0x01}, []byte{0x02})
 			require.NoError(t, err)
-			env.api.addCommit(t, env.signer(0, calldata), recommitTestHeldBlock, common.HexToHash("0x1111"))
+			env.api.addCommit(t, env.signer(0, calldata), recommitTestHeldBlock, recommitTestBatchIndex, common.HexToHash("0x1111"))
 
-			env.d.derivationBlock(context.Background())
+			env.poll()
 
 			env.requirePassed(t)
 		})
 	}
 }
 
-// Local mode keeps root verification advisory: diverging roots do not hold
-// the cursor and no look-ahead is started.
-func TestDerivationBlockLocalModeDoesNotHoldOnDivergingRoots(t *testing.T) {
-	env := newRecommitTestEnv(t, VerifyModeLocal)
-	tx := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestWrongRoot, recommitTestLocalWithdrawal)
-	env.api.addCommit(t, tx, recommitTestHeldBlock, common.HexToHash("0x1111"))
-	env.api.setCommitted(common.HexToHash("0x2222"))
+// A commit whose roots diverge does not stop derivation in either mode: the
+// blocks are fixed by the blob. The batch is recorded with everything a
+// challenger needs.
+func TestDerivationBlockDivergentCommitIsRecordedAndDoesNotStop(t *testing.T) {
+	for _, verifyMode := range []string{VerifyModeLayer1, VerifyModeLocal} {
+		t.Run(verifyMode, func(t *testing.T) {
+			env := newRecommitTestEnv(t, verifyMode)
+			batchHash := common.HexToHash("0x1111")
+			tx := env.commit(t, recommitTestHeldBlock, recommitTestBatchIndex, batchHash,
+				recommitTestWrongRoot, recommitTestLocalWithdrawal)
 
-	env.d.derivationBlock(context.Background())
+			env.poll()
 
-	env.requirePassed(t)
-	require.Zero(t, env.api.batchQueries())
+			env.requirePassed(t)
+			require.Len(t, env.tags.calls, 1, "safe advances: the blocks are not in question")
+
+			first := env.d.FirstDivergentBatch()
+			require.NotNil(t, first)
+			require.Equal(t, recommitTestBatchIndex, first.BatchIndex)
+			require.Equal(t, batchHash, common.Hash(first.BatchHash))
+			require.Equal(t, tx.Hash(), common.Hash(first.TxHash))
+			require.Equal(t, recommitTestHeldBlock, first.L1BlockNumber)
+			require.Equal(t, recommitTestLastBlock, first.LastL2BlockNumber)
+			require.Equal(t, recommitTestWrongRoot, common.Hash(first.L1StateRoot))
+			require.Equal(t, recommitTestLocalRoot, common.Hash(first.LocalStateRoot))
+			require.Equal(t, recommitTestLocalWithdrawal, common.Hash(first.L1WithdrawalRoot))
+			require.Equal(t, recommitTestLocalWithdrawal, common.Hash(first.LocalWithdrawalRoot))
+		})
+	}
 }
 
-func TestDerivationBlockLayer1HoldsUntilCorrectedCommit(t *testing.T) {
-	heldHash := common.HexToHash("0x1111")
-	correctedHash := common.HexToHash("0x2222")
+func TestDerivationBlockWrongWithdrawalRootAloneIsDivergent(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, recommitTestHeldBlock, recommitTestBatchIndex, common.HexToHash("0x1111"),
+		recommitTestLocalRoot, recommitTestWrongRoot)
 
-	t.Run("held commit is still the valid one", func(t *testing.T) {
+	env.poll()
+
+	first := env.d.FirstDivergentBatch()
+	require.NotNil(t, first)
+	require.Equal(t, recommitTestWrongRoot, common.Hash(first.L1WithdrawalRoot))
+	require.Equal(t, recommitTestLocalWithdrawal, common.Hash(first.LocalWithdrawalRoot))
+}
+
+// When the verifier cannot reach a verdict nothing is recorded. Layer1 mode
+// retries the poll; local mode goes on.
+func TestDerivationBlockNoVerdictIsNotDivergence(t *testing.T) {
+	t.Run(VerifyModeLayer1, func(t *testing.T) {
 		env := newRecommitTestEnv(t, VerifyModeLayer1)
-		held := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestWrongRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, held, recommitTestHeldBlock, heldHash)
-		env.api.setCommitted(heldHash)
+		env.commit(t, recommitTestHeldBlock, recommitTestBatchIndex, common.HexToHash("0x1111"),
+			recommitTestWrongRoot, recommitTestLocalWithdrawal)
+		env.api.setWithdrawalFails(true)
 
-		env.d.derivationBlock(context.Background())
+		env.poll()
 
-		env.requireHeld(t)
-		require.Zero(t, env.api.batchQueries(), "nothing to scan while the chain still reports the held commit")
+		require.Nil(t, env.cursor(), "the poll is retried until the verifier can run")
+		require.Nil(t, env.d.FirstDivergentBatch())
+
+		env.api.setWithdrawalFails(false)
+		env.poll()
+		env.requirePassed(t)
+		require.NotNil(t, env.d.FirstDivergentBatch())
 	})
 
-	t.Run("reverted and not committed again", func(t *testing.T) {
-		env := newRecommitTestEnv(t, VerifyModeLayer1)
-		held := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestWrongRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, held, recommitTestHeldBlock, heldHash)
-		env.api.setCommitted(common.Hash{})
+	t.Run(VerifyModeLocal, func(t *testing.T) {
+		env := newRecommitTestEnv(t, VerifyModeLocal)
+		env.commit(t, recommitTestHeldBlock, recommitTestBatchIndex, common.HexToHash("0x1111"),
+			recommitTestWrongRoot, recommitTestLocalWithdrawal)
+		env.api.setWithdrawalFails(true)
 
-		env.d.derivationBlock(context.Background())
-
-		env.requireHeld(t)
-		require.Zero(t, env.api.batchQueries())
-	})
-
-	t.Run("wrong withdrawal root alone holds", func(t *testing.T) {
-		env := newRecommitTestEnv(t, VerifyModeLayer1)
-		held := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestLocalRoot, recommitTestWrongRoot)
-		env.api.addCommit(t, held, recommitTestHeldBlock, heldHash)
-		env.api.setCommitted(heldHash)
-
-		env.d.derivationBlock(context.Background())
-
-		env.requireHeld(t)
-	})
-
-	t.Run("committed again with matching roots", func(t *testing.T) {
-		env := newRecommitTestEnv(t, VerifyModeLayer1)
-		held := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestWrongRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, held, recommitTestHeldBlock, heldHash)
-		// Far ahead of the main cursor's first range, several scan chunks away.
-		corrected := env.commitStateTx(t, 1, recommitTestLastBlock, recommitTestLocalRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, corrected, 77, correctedHash)
-		env.api.setCommitted(correctedHash)
-
-		env.d.derivationBlock(context.Background())
+		env.poll()
 
 		env.requirePassed(t)
-		require.Len(t, env.tags.calls, 1)
-		require.Nil(t, env.d.recommitScan, "the look-ahead is dropped once the batch passes")
-		require.Greater(t, env.api.batchQueries(), 1, "the look-ahead is chunked by fetchBlockRange")
+		require.Nil(t, env.d.FirstDivergentBatch())
 	})
+}
 
-	t.Run("committed again with roots that still diverge", func(t *testing.T) {
-		env := newRecommitTestEnv(t, VerifyModeLayer1)
-		held := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestWrongRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, held, recommitTestHeldBlock, heldHash)
-		stillWrong := env.commitStateTx(t, 1, recommitTestLastBlock, recommitTestLocalRoot, recommitTestWrongRoot)
-		env.api.addCommit(t, stillWrong, 77, correctedHash)
-		env.api.setCommitted(correctedHash)
+// The batch to challenge is the first divergent one, not each one seen.
+func TestDerivationBlockReportsFirstDivergentBatch(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.commit(t, 16, 9, common.HexToHash("0x3333"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
 
-		env.d.derivationBlock(context.Background())
-		env.requireHeld(t)
-		queries := env.api.batchQueries()
-		require.NotZero(t, queries)
+	env.poll()
 
-		// The chain still reports the commit that was already rejected.
-		env.d.derivationBlock(context.Background())
-		env.requireHeld(t)
-		require.Equal(t, queries, env.api.batchQueries(), "a rejected commit is not scanned for again")
+	env.requirePassed(t)
+	require.Equal(t, []uint64{7, 8}, env.divergentIndexes())
+	require.Equal(t, uint64(7), env.d.FirstDivergentBatch().BatchIndex)
+}
 
-		// A third commit with matching roots releases the batch.
-		finalHash := common.HexToHash("0x3333")
-		final := env.commitStateTx(t, 2, recommitTestLastBlock, recommitTestLocalRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, final, 90, finalHash)
-		env.api.setCommitted(finalHash)
+// A commit of batch index i means every earlier commit at or above i was
+// reverted. A corrected recommit therefore clears the batch and all that
+// followed it.
+func TestDerivationBlockCorrectedRecommitClearsDivergentBatches(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.poll()
+	require.Equal(t, []uint64{7, 8}, env.divergentIndexes())
 
-		env.d.derivationBlock(context.Background())
-		env.requirePassed(t)
-	})
+	// Second range of the cursor: batch 7 is committed again with matching roots.
+	env.commit(t, 35, 7, common.HexToHash("0x7777"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
+	env.api.setCommitted(8, common.Hash{})
+	env.poll()
 
-	t.Run("committed again over a different block range", func(t *testing.T) {
-		env := newRecommitTestEnv(t, VerifyModeLayer1)
-		held := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestWrongRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, held, recommitTestHeldBlock, heldHash)
-		otherRange := env.commitStateTx(t, 1, recommitTestLastBlock+1, recommitTestLocalRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, otherRange, 77, correctedHash)
-		env.api.setCommitted(correctedHash)
+	require.Nil(t, env.d.FirstDivergentBatch())
+}
 
-		env.d.derivationBlock(context.Background())
+func TestDerivationBlockRecommitThatStillDivergesReplacesEntry(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.poll()
 
-		env.requireHeld(t)
-	})
+	recommitHash := common.HexToHash("0x7777")
+	recommit := env.commit(t, 35, 7, recommitHash, recommitTestLocalRoot, recommitTestWrongRoot)
+	env.api.setCommitted(8, common.Hash{})
+	env.poll()
 
-	t.Run("corrected commit not yet inside the confirmed range", func(t *testing.T) {
-		env := newRecommitTestEnv(t, VerifyModeLayer1)
-		held := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestWrongRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, held, recommitTestHeldBlock, heldHash)
-		corrected := env.commitStateTx(t, 1, recommitTestLastBlock, recommitTestLocalRoot, recommitTestLocalWithdrawal)
-		env.api.addCommit(t, corrected, 120, correctedHash)
-		env.api.setCommitted(correctedHash)
+	require.Equal(t, []uint64{7}, env.divergentIndexes())
+	first := env.d.FirstDivergentBatch()
+	require.Equal(t, recommitHash, common.Hash(first.BatchHash), "the entry now points at the commit that is valid on L1")
+	require.Equal(t, recommit.Hash(), common.Hash(first.TxHash))
+	require.Equal(t, uint64(35), first.L1BlockNumber)
+}
 
-		env.d.derivationBlock(context.Background())
-		env.requireHeld(t)
-		require.NotNil(t, env.d.recommitScan)
-		require.Equal(t, uint64(100), env.d.recommitScan.scannedTo)
-		queries := env.api.batchQueries()
+// A reverted commit can no longer be challenged. It is dropped as soon as
+// Rollup stops reporting its batch hash, before any recommit is seen.
+func TestRefreshDivergentBatchesDropsRevertedCommit(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.poll()
+	require.Equal(t, []uint64{7}, env.divergentIndexes())
 
-		env.api.setL1Head(130)
-		env.d.derivationBlock(context.Background())
-		env.requirePassed(t)
-		require.Less(t, env.api.batchQueries()-queries, queries,
-			"the second poll resumes after the blocks already scanned")
-	})
+	env.api.setCommitted(7, common.Hash{})
+	env.d.refreshDivergentBatches(context.Background())
+
+	require.Nil(t, env.d.FirstDivergentBatch())
+}
+
+// A finalized batch is past its challenge window. The batch to challenge
+// moves on to the next divergent batch that is still open.
+func TestRefreshDivergentBatchesSkipsFinalizedBatch(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.poll()
+	require.Equal(t, uint64(7), env.d.FirstDivergentBatch().BatchIndex)
+
+	env.api.setLastFinalized(7)
+	env.d.refreshDivergentBatches(context.Background())
+
+	require.Equal(t, []uint64{8}, env.divergentIndexes())
+	require.Equal(t, uint64(8), env.d.FirstDivergentBatch().BatchIndex)
+}
+
+// The list lives in the database: a node restarted while a batch is still to
+// be challenged keeps reporting it.
+func TestDivergentBatchesSurviveRestart(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.poll()
+
+	restarted := newRecommitTestEnv(t, VerifyModeLayer1)
+	restarted.d.db = env.db
+
+	first := restarted.d.FirstDivergentBatch()
+	require.NotNil(t, first)
+	require.Equal(t, uint64(7), first.BatchIndex)
+}
+
+func TestRewindAndResetDropsDivergentBatchesFromRewoundBlocks(t *testing.T) {
+	env := newRecommitTestEnv(t, VerifyModeLayer1)
+	env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+	env.poll()
+
+	env.d.rewindAndReset(14)
+
+	require.Equal(t, []uint64{7}, env.divergentIndexes())
 }
 
 // A recommit is processed after batches committed later may already have
@@ -553,23 +619,14 @@ func TestDerivationBlockRecommitDoesNotMoveSafeBackwards(t *testing.T) {
 	env.d.tagAdvancer.advanceSafe(context.Background(), recommitTestBatchIndex+1, ahead)
 	require.Len(t, env.tags.calls, 1)
 
-	tx := env.commitStateTx(t, 0, recommitTestLastBlock, recommitTestLocalRoot, recommitTestLocalWithdrawal)
-	env.api.addCommit(t, tx, recommitTestHeldBlock, common.HexToHash("0x1111"))
+	env.commit(t, recommitTestHeldBlock, recommitTestBatchIndex, common.HexToHash("0x1111"),
+		recommitTestLocalRoot, recommitTestLocalWithdrawal)
 
-	env.d.derivationBlock(context.Background())
+	env.poll()
 
 	env.requirePassed(t)
 	require.Len(t, env.tags.calls, 1, "safe stays where the later batch put it")
 	safeHash, safeNum := env.d.tagAdvancer.Safe()
 	require.Equal(t, ahead.Hash(), safeHash)
 	require.Equal(t, recommitTestLastBlock+8, safeNum)
-}
-
-func TestRewindAndResetDropsRecommitScan(t *testing.T) {
-	env := newRecommitTestEnv(t, VerifyModeLayer1)
-	env.d.recommitScan = &recommitScan{batchIndex: recommitTestBatchIndex, scannedTo: 50}
-
-	env.d.rewindAndReset(20)
-
-	require.Nil(t, env.d.recommitScan)
 }

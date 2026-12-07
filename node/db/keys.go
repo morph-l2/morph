@@ -9,6 +9,9 @@ var (
 
 	derivationL1HeightKey   = []byte("LastDerivationL1Height")
 	derivationL1BlockPrefix = []byte("derivL1Block")
+	// derivationDivergentBatchesKey holds the list of committed batches whose
+	// roots diverge from the local chain and have not been corrected on L1.
+	derivationDivergentBatchesKey = []byte("derivDivergentBatches")
 )
 
 // encodeBlockNumber encodes an L1 enqueue index as big endian uint64

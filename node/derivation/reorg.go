@@ -127,9 +127,9 @@ func (d *Derivation) rewindAndReset(rewindToL1Height uint64) {
 
 	d.db.DeleteDerivationL1BlocksFrom(rewindToL1Height)
 
-	// The look-ahead for a corrected commit was built on L1 blocks that may
-	// no longer be canonical. Drop it; it is rebuilt on demand.
-	d.recommitScan = nil
+	// Divergent batches recorded from the rewound L1 blocks are derived
+	// again; they are recreated if they still apply.
+	d.dropDivergentBatchesFromL1(rewindToL1Height)
 
 	if rewindToL1Height > 0 {
 		d.db.WriteLatestDerivationL1Height(rewindToL1Height - 1)

@@ -74,11 +74,6 @@ type Derivation struct {
 
 	tagAdvancer *tagAdvancer
 
-	// recommitScan is the look-ahead position used while the L1 cursor is
-	// held on a batch whose roots diverge (see recommit.go). Only touched by
-	// the derivation goroutine.
-	recommitScan *recommitScan
-
 	stop chan struct{}
 }
 
@@ -210,6 +205,7 @@ func (d *Derivation) Start() {
 		for {
 			// don't wait for ticker during startup
 			d.derivationBlock(d.ctx)
+			d.refreshDivergentBatches(d.ctx)
 			d.finalizerTick()
 
 			select {
@@ -534,26 +530,20 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			if errors.Is(err, ErrBatchVerifyDivergence) {
 				d.metrics.SetBatchStatus(stateException)
 			}
-			if enforceBatchRootVerification(d.verifyMode) {
+			var divergence *batchRootDivergence
+			if errors.As(err, &divergence) {
+				// The commit on L1 carries wrong roots. The blocks are fixed
+				// by the blob and are not in question, so derivation goes on
+				// in every mode; the batch is recorded so that the first
+				// divergent batch can be reported for a challenge.
+				d.logger.Error("batch roots diverge from the local chain; recorded as divergent, derivation continues",
+					"batchIndex", batchInfo.batchIndex, "txHash", lg.TxHash, "error", err)
+				d.recordBatchVerdict(lg, batchInfo, lastHeader, divergence)
+			} else if enforceBatchRootVerification(d.verifyMode) {
+				// The verifier could not run (e.g. the withdrawal root read
+				// failed). No verdict yet: retry on the next poll.
 				d.logger.Error("batch roots verification failed", "batchIndex", batchInfo.batchIndex, "error", err)
-				if !errors.Is(err, ErrBatchVerifyDivergence) {
-					return
-				}
-				// The roots of this commit will never match: its calldata is
-				// fixed. Hold the cursor here until the batch index has been
-				// committed again with roots that match the local chain.
-				corrected, findErr := d.findCorrectedCommit(ctx, lg, batchInfo, lastHeader, latest)
-				if findErr != nil {
-					d.logger.Error("look for a corrected commit failed; will retry next poll",
-						"batchIndex", batchInfo.batchIndex, "error", findErr)
-					return
-				}
-				if !corrected {
-					d.logger.Info("no corrected commit on L1 yet; holding the L1 cursor on this batch",
-						"batchIndex", batchInfo.batchIndex, "txHash", lg.TxHash, "l1BlockNumber", lg.BlockNumber)
-					return
-				}
-				d.metrics.SetBatchStatus(stateNormal)
+				return
 			} else {
 				// Tendermint's logger exposes debug/info/error but no warning
 				// method, so retain warning semantics as a structured info event.
@@ -562,6 +552,7 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			}
 		} else {
 			d.metrics.SetBatchStatus(stateNormal)
+			d.recordBatchVerdict(lg, batchInfo, lastHeader, nil)
 		}
 		d.metrics.SetL1SyncHeight(lg.BlockNumber)
 
@@ -593,10 +584,13 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 	d.logger.Info("write latest derivation l1 height success", "l1BlockNumber", end)
 }
 
-// enforceBatchRootVerification reports whether a root verification failure must
-// stop derivation. Layer1 mode is the validator deployment mode; local mode is
-// used by regular nodes, which still verify roots for observability but must not
-// lose sync when historical state is unavailable.
+// enforceBatchRootVerification reports whether derivation must wait until root
+// verification can run. Layer1 mode is the validator deployment mode: when the
+// verifier cannot reach a verdict the poll is retried. Local mode is used by
+// regular nodes, which must not lose sync when historical state is unavailable.
+//
+// A verdict of divergence does not stop derivation in either mode; see
+// divergence.go.
 func enforceBatchRootVerification(verifyMode string) bool {
 	return verifyMode == VerifyModeLayer1
 }

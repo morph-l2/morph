@@ -16,6 +16,9 @@ type Reader interface {
 	// ReadDerivationL1BlockRange returns saved L1 block records in [from, to]
 	// inclusive. Used by SPEC-005 §4.7.6 reorg detection.
 	ReadDerivationL1BlockRange(from, to uint64) []*db.DerivationL1Block
+	// ReadDerivationDivergentBatches returns the committed batches whose
+	// roots diverge from the local chain, ordered by batch index.
+	ReadDerivationDivergentBatches() []*db.DerivationDivergentBatch
 }
 
 type Writer interface {
@@ -26,4 +29,7 @@ type Writer interface {
 	// DeleteDerivationL1BlocksFrom drops saved L1 block records at height >=
 	// height; used after a reorg is detected to clear stale hashes.
 	DeleteDerivationL1BlocksFrom(height uint64)
+	// WriteDerivationDivergentBatches replaces the stored list of divergent
+	// batches; an empty list clears it.
+	WriteDerivationDivergentBatches(batches []*db.DerivationDivergentBatch)
 }
