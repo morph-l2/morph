@@ -164,7 +164,7 @@ func defaultAttemptTimeouts() attemptTimeouts {
 //
 // name identifies which set of endpoints these are ("L1", say). It appears in
 // log fields and error messages so that a process dialing more than one set can
-// be read, and has no effect on behaviour.
+// be read, and has no effect on behavior.
 //
 // A single endpoint is dialed exactly as a plain ethclient.DialContext would,
 // including non-HTTP schemes such as ws:// and IPC paths — failover is opt-in by
@@ -299,7 +299,7 @@ func newBaseTransport(to attemptTimeouts) *http.Transport {
 	// If the TLS config still advertises h2 the server may select it, and then the
 	// HTTP/1.x code reads frames as a response and reports the connection broken.
 	// Pinning NextProtos means h2 can never be selected, whatever else is set here.
-	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}, MinVersion: tls.VersionTLS12}
 	dialer := &net.Dialer{Timeout: to.dial, KeepAlive: 30 * time.Second}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dialer.DialContext(ctx, network, addr)
@@ -408,7 +408,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if req.Body != nil {
 		var err error
 		body, err = io.ReadAll(req.Body)
-		req.Body.Close()
+		_ = req.Body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("%s: read rpc request body: %w", t.name, err)
 		}
@@ -455,7 +455,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		lastErr = err
 		t.log.Debug("rpc endpoint attempt failed", "target", t.name, "endpoint", t.redacted[idx], "err", err)
 
-		// No budget left for another endpoint: the caller either cancelled or ran
+		// No budget left for another endpoint: the caller either canceled or ran
 		// out of time. Report that rather than an "all endpoints failed" error
 		// assembled from attempts that never left the process.
 		if ctxErr := req.Context().Err(); ctxErr != nil {
@@ -494,11 +494,11 @@ func (t *failoverTransport) attempt(req *http.Request, body []byte, idx int) (*h
 		return nil, err
 	}
 	if shouldFailover(resp.StatusCode) {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("http %s", resp.Status)
 	}
 	if err := requireJSONBody(resp); err != nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, err
 	}
 	return resp, nil

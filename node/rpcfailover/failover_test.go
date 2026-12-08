@@ -537,6 +537,9 @@ func TestAllEndpointsRejectingDoesNotFlap(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		resp, err := post(t, tr)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
 		require.Error(t, err)
 		require.Nil(t, resp)
 		<-primary.bodies
@@ -966,6 +969,9 @@ func TestFailoverAllEndpointsFail(t *testing.T) {
 	tr := newTestTransport(t, primary.url(""), secondary.url(""))
 
 	resp, err := post(t, tr)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
 	require.Error(t, err)
 	assert.Nil(t, resp)
 	assert.Contains(t, err.Error(), "all 2 rpc endpoints failed")
