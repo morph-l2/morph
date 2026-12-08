@@ -7,8 +7,12 @@ import (
 
 // The metrics are registered once, on the default Prometheus registry, as
 // morphnode_rpc_*. The target label is the name given to Dial ("L1"), so that
-// several endpoint sets in one process stay apart. The endpoint label is the
-// redacted scheme://host, never the configured URL.
+// several endpoint sets in one process stay apart. An endpoint is identified by
+// its index, its position in the configured list; the endpoint label is the
+// redacted scheme://host, for reading, and never the configured URL. The index is
+// what keeps two endpoints apart when they differ only by path or key, such as
+// two keys of one provider or two routes of one proxy: redacted, they are the
+// same string.
 //
 // What to alert on:
 //   - endpoint_up == 0: an endpoint is not answering. For one that is not in use
@@ -20,7 +24,7 @@ var (
 	endpointUp = prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
 		Namespace: "morphnode", Subsystem: "rpc", Name: "endpoint_up",
 		Help: "1 if the endpoint answered its last request or health check, 0 if it did not.",
-	}, []string{"target", "endpoint"})
+	}, []string{"target", "index", "endpoint"})
 
 	activeEndpoint = prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
 		Namespace: "morphnode", Subsystem: "rpc", Name: "active_endpoint",
@@ -35,5 +39,5 @@ var (
 	endpointFailures = prometheus.NewCounterFrom(stdprometheus.CounterOpts{
 		Namespace: "morphnode", Subsystem: "rpc", Name: "endpoint_failures_total",
 		Help: "Requests and health checks the endpoint failed to answer.",
-	}, []string{"target", "endpoint"})
+	}, []string{"target", "index", "endpoint"})
 )

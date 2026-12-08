@@ -83,6 +83,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -267,8 +268,8 @@ const checkTimeout = 5 * time.Second
 // The request goes through attempt, so "answers" means what it means for any
 // other request: a 200 with a JSON body. eth_chainId is the cheapest call there
 // is; its result is not looked at. The requests go out in parallel.
-func (t *failoverTransport) checkEndpoints(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+func (t *failoverTransport) checkEndpoints(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, checkTimeout)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -285,28 +286,53 @@ func (t *failoverTransport) checkEndpoints(ctx context.Context) {
 					_ = resp.Body.Close()
 				}
 			}
+			// Running out of checkTimeout is the endpoint not answering. The parent
+			// context ending is not: the check itself was called off.
+			if parent.Err() != nil {
+				return
+			}
 			t.observe(i, err)
 			if err != nil {
 				t.log.Error("rpc endpoint did not answer the health check; failover to it will not work until it does",
-					"target", t.name, "endpoint", t.redacted[i], "err", err)
+					"target", t.name, "index", i, "endpoint", t.redacted[i], "err", err)
 			}
 		}(i)
 	}
 	wg.Wait()
 }
 
-// observe records the outcome of one request to endpoints[idx]. A request the
-// caller canceled says nothing about the endpoint and is ignored.
+// observe records the outcome of one request to endpoints[idx].
 func (t *failoverTransport) observe(idx int, err error) {
-	if errors.Is(err, context.Canceled) {
-		return
-	}
+	labels := []string{"target", t.name, "index", strconv.Itoa(idx), "endpoint", t.redacted[idx]}
 	up := 1.0
 	if err != nil {
 		up = 0
-		endpointFailures.With("target", t.name, "endpoint", t.redacted[idx]).Add(1)
+		endpointFailures.With(labels...).Add(1)
 	}
-	endpointUp.With("target", t.name, "endpoint", t.redacted[idx]).Set(up)
+	endpointUp.With(labels...).Set(up)
+}
+
+// setCurrent makes idx the endpoint in use and reports whether that changed
+// anything. The index, the active_endpoint gauge and the switch counter move
+// together under one lock, and only when the index really changes.
+//
+// Without that, two calls that both started on the primary and both ended on the
+// fallback would count one switch twice, and two calls switching in opposite
+// directions could store the index in one order and publish the gauge in the
+// other — leaving a gauge that says "fallback" for a node back on its primary,
+// with nothing to correct it, since a call served by the endpoint already in use
+// does not come through here. Switches are rare, so the lock costs nothing; cur
+// stays atomic so that reading it never waits.
+func (t *failoverTransport) setCurrent(idx int) bool {
+	t.switchMu.Lock()
+	defer t.switchMu.Unlock()
+	if int(t.cur.Load()) == idx {
+		return false
+	}
+	t.cur.Store(int32(idx))
+	activeEndpoint.With("target", t.name).Set(float64(idx))
+	endpointSwitches.With("target", t.name).Add(1)
+	return true
 }
 
 // checkLoop runs checkEndpoints once per interval until ctx is done. It is the
@@ -459,6 +485,10 @@ type failoverTransport struct {
 	// matters: without it every call would pay the dead primary's timeout again.
 	cur atomic.Int32
 
+	// switchMu serializes changes of cur with the metrics that mirror it; see
+	// setCurrent. Reads of cur do not take it.
+	switchMu sync.Mutex
+
 	// failbackAfter is how long to stay on a fallback before letting one call try
 	// the primary again. A field rather than a constant so tests can shrink it.
 	failbackAfter time.Duration
@@ -521,34 +551,40 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		idx := (start + i) % len(t.endpoints)
 
 		resp, err := t.attempt(req, body, idx)
-		t.observe(idx, err)
+		// An attempt cut short by the caller's own context — canceled, or out of
+		// time — says nothing about the endpoint, so it is not recorded.
+		if err == nil || req.Context().Err() == nil {
+			t.observe(idx, err)
+		}
 		if err == nil {
 			// Compared against prev, not start, so a successful failback probe moves
 			// back to the primary.
 			//
-			// cur is an approximation on purpose — calls do not coordinate, and no
-			// scheme for agreeing on one endpoint is worth its cost here, because a
-			// wrong cur only makes the next call spend one failed attempt before
-			// moving on. Two consequences worth knowing rather than fixing: a call
-			// that began before someone else switched can write its older index over
-			// the newer one, and a call whose endpoint equals the one it started from
-			// records nothing, so a working primary is not re-adopted here — the
-			// failback probe is what does that.
+			// cur is an approximation on purpose — calls do not coordinate on which
+			// endpoint to use, and no scheme for agreeing on one is worth its cost
+			// here, because a wrong cur only makes the next call spend one failed
+			// attempt before moving on. Two consequences worth knowing rather than
+			// fixing: a call that began before someone else switched can write its
+			// older index over the newer one, and a call whose endpoint equals the one
+			// it started from records nothing, so a working primary is not re-adopted
+			// here — the failback probe is what does that.
+			//
+			// setCurrent does not change any of that. Its lock only keeps the metrics
+			// in step with whatever cur ends up being; it does not stop a call with a
+			// stale prev from moving cur.
 			//
 			// cause is nil when this was a failback probe, since nothing failed on the
 			// way here. Recovery is therefore logged at Error with a nil cause; the
 			// from/to pair is what distinguishes it from a degradation.
 			if idx != prev {
-				t.cur.Store(int32(idx))
-				activeEndpoint.With("target", t.name).Set(float64(idx))
-				endpointSwitches.With("target", t.name).Add(1)
+				t.setCurrent(idx)
 				t.log.Error("switched rpc endpoint", "target", t.name,
-					"from", t.redacted[prev], "to", t.redacted[idx], "cause", lastErr)
+					"from", t.redacted[prev], "to", t.redacted[idx], "fromIndex", prev, "toIndex", idx, "cause", lastErr)
 			}
 			return resp, nil
 		}
 		lastErr = err
-		t.log.Debug("rpc endpoint attempt failed", "target", t.name, "endpoint", t.redacted[idx], "err", err)
+		t.log.Debug("rpc endpoint attempt failed", "target", t.name, "index", idx, "endpoint", t.redacted[idx], "err", err)
 
 		// No budget left for another endpoint: the caller either canceled or ran
 		// out of time. Report that rather than an "all endpoints failed" error

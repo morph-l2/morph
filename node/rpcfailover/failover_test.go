@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1062,7 +1063,8 @@ func newChainEndpoint(t *testing.T, chainID string) *httptest.Server {
 }
 
 // metricValue reads one sample of a morphnode_rpc_* metric from the default
-// registry. ok is false when no sample carries exactly these labels.
+// registry: the one carrying all of the given labels. ok is false when there is
+// none.
 func metricValue(t *testing.T, name string, labels map[string]string) (value float64, ok bool) {
 	t.Helper()
 	families, err := stdprometheus.DefaultGatherer.Gather()
@@ -1073,21 +1075,32 @@ func metricValue(t *testing.T, name string, labels map[string]string) (value flo
 		}
 	samples:
 		for _, m := range family.GetMetric() {
-			if len(m.GetLabel()) != len(labels) {
-				continue
-			}
+			matched := 0
 			for _, l := range m.GetLabel() {
-				if labels[l.GetName()] != l.GetValue() {
+				want, asked := labels[l.GetName()]
+				if !asked {
+					continue
+				}
+				if want != l.GetValue() {
 					continue samples
 				}
+				matched++
 			}
+			if matched != len(labels) {
+				continue
+			}
+			// Several samples carrying these labels would make the answer depend on
+			// gathering order: the caller has to say which one it means.
+			require.False(t, ok, "labels %v match more than one %s sample", labels, name)
+			ok = true
 			if m.GetGauge() != nil {
-				return m.GetGauge().GetValue(), true
+				value = m.GetGauge().GetValue()
+			} else {
+				value = m.GetCounter().GetValue()
 			}
-			return m.GetCounter().GetValue(), true
 		}
 	}
-	return 0, false
+	return value, ok
 }
 
 func endpointUpValue(t *testing.T, target, endpoint string) float64 {
@@ -1215,6 +1228,141 @@ func TestMetricsFollowFailoverAndFailback(t *testing.T) {
 	assert.Equal(t, 0.0, active, "back on the primary")
 	switches, _ = metricValue(t, "endpoint_switches_total", target)
 	assert.Equal(t, switchesBefore+2, switches, "the failback counts as a switch too")
+}
+
+// TestMetricsKeepEndpointsOnTheSameHostApart: two endpoints that differ only by
+// path or key redact to the same string. Labeled by that string alone they would
+// share one series, and a working endpoint would hide a failing one. The index
+// label is what tells them apart.
+func TestMetricsKeepEndpointsOnTheSameHostApart(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		if strings.HasSuffix(req.URL.Path, "key-b") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+	}))
+	t.Cleanup(server.Close)
+	tr := newTestTransport(t, server.URL+"/v3/key-a", server.URL+"/v3/key-b")
+	tr.name = t.Name()
+	require.Equal(t, tr.redacted[0], tr.redacted[1], "the premise: both redact to the same string")
+
+	tr.checkEndpoints(context.Background())
+
+	up := func(index string) float64 {
+		v, ok := metricValue(t, "endpoint_up", map[string]string{"target": t.Name(), "index": index, "endpoint": server.URL})
+		require.True(t, ok, "no endpoint_up sample for index %s", index)
+		return v
+	}
+	assert.Equal(t, 1.0, up("0"))
+	assert.Equal(t, 0.0, up("1"), "the failing endpoint must not be hidden by the working one")
+}
+
+// TestConcurrentSwitchIsCountedOnce: two calls that both started on the primary
+// and both end on the fallback are one switch, not two.
+func TestConcurrentSwitchIsCountedOnce(t *testing.T) {
+	arrived := make(chan struct{}, 8)
+	release := make(chan struct{})
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		arrived <- struct{}{}
+		<-release // hold both requests until both are in flight
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(primary.Close)
+	secondary := newChainEndpoint(t, "0x1")
+	tr := newTestTransport(t, primary.URL, secondary.URL)
+	tr.name = t.Name()
+	target := map[string]string{"target": t.Name()}
+	before, _ := metricValue(t, "endpoint_switches_total", target)
+
+	// The requests are built here: a helper that fails the test must not be called
+	// from another goroutine.
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		req, err := http.NewRequest(http.MethodPost, "http://placeholder.invalid", strings.NewReader(probeBody))
+		require.NoError(t, err)
+		go func() {
+			resp, err := tr.RoundTrip(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the two requests did not both reach the primary")
+		}
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, <-errs)
+	}
+
+	after, _ := metricValue(t, "endpoint_switches_total", target)
+	assert.Equal(t, before+1, after)
+	assert.Equal(t, int32(1), tr.cur.Load())
+}
+
+// TestActiveEndpointGaugeMatchesCurUnderConcurrentSwitches: however switches in
+// opposite directions interleave, the gauge must end up naming the endpoint that
+// is actually in use.
+func TestActiveEndpointGaugeMatchesCurUnderConcurrentSwitches(t *testing.T) {
+	tr := newTestTransport(t, "http://a.invalid", "http://b.invalid")
+	tr.name = t.Name()
+
+	for round := 0; round < 500; round++ {
+		var wg sync.WaitGroup
+		for _, idx := range []int{1, 0, 1, 0} {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				tr.setCurrent(idx)
+			}(idx)
+		}
+		wg.Wait()
+		gauge, ok := metricValue(t, "active_endpoint", map[string]string{"target": t.Name()})
+		require.True(t, ok)
+		require.Equal(t, float64(tr.cur.Load()), gauge, "round %d", round)
+	}
+}
+
+// TestCallerDeadlineIsNotCountedAgainstTheEndpoint: a request that ends because
+// its caller ran out of time says nothing about the endpoint, which was simply
+// slower than the caller was willing to wait.
+func TestCallerDeadlineIsNotCountedAgainstTheEndpoint(t *testing.T) {
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		<-release
+	}))
+	t.Cleanup(slow.Close)
+	t.Cleanup(func() { close(release) })
+	other := newEndpoint(t, http.StatusOK)
+	tr := newTestTransport(t, slow.URL, other.url(""))
+	tr.name = t.Name()
+	onSlow := map[string]string{"target": t.Name(), "index": "0", "endpoint": slow.URL}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://placeholder.invalid", strings.NewReader(probeBody))
+	require.NoError(t, err)
+	resp, err := tr.RoundTrip(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	_, recorded := metricValue(t, "endpoint_up", onSlow)
+	assert.False(t, recorded, "the caller's deadline must not mark the endpoint down")
+	_, recorded = metricValue(t, "endpoint_failures_total", onSlow)
+	assert.False(t, recorded)
+	assert.Equal(t, int32(0), other.hits.Load(), "and with no time left the next endpoint is not tried")
 }
 
 // TestCheckLoopSeesAnIdleEndpointGoDown is why the health check exists. While the
