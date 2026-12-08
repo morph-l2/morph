@@ -231,6 +231,10 @@ func (r *Rollup) Start() error {
 			defer r.lockIfShared()()
 
 			if err := r.finalize(); err != nil {
+				if errors.Is(err, ErrSignBackoff) {
+					log.Debug("finalize skipped", "reason", err)
+					return
+				}
 				log.Error("finalize failed", "error", err)
 				if utils.IsRpcErr(err) {
 					r.metrics.IncRpcErrors()
@@ -245,6 +249,10 @@ func (r *Rollup) Start() error {
 		processtxMu.Lock()
 		defer processtxMu.Unlock()
 		if err := r.ProcessTx(); err != nil {
+			if errors.Is(err, ErrSignBackoff) {
+				log.Debug("process tx skipped", "reason", err)
+				return
+			}
 			log.Error("process tx err", "error", err)
 			if utils.IsRpcErr(err) {
 				r.metrics.IncRpcErrors()
@@ -309,6 +317,10 @@ func (r *Rollup) startRollupLoop() {
 	go utils.Loop(r.ctx, r.cfg.RollupInterval, func() {
 		defer r.lockIfShared()()
 		if err := r.rollup(); err != nil {
+			if errors.Is(err, ErrSignBackoff) {
+				log.Debug("rollup skipped", "reason", err)
+				return
+			}
 			if utils.IsRpcErr(err) {
 				r.metrics.IncRpcErrors()
 			}
@@ -355,9 +367,15 @@ func (r *Rollup) ProcessTx() error {
 
 	// Each account is processed independently so one stuck account cannot
 	// block the other; the first error is returned after all were attempted.
+	// A real error takes precedence over a sign-backoff skip so it is still
+	// logged and counted by the caller.
 	var firstErr error
 	for _, acc := range r.accounts() {
-		if err := r.processAccountTxs(acc); err != nil && firstErr == nil {
+		err := r.processAccountTxs(acc)
+		if err == nil {
+			continue
+		}
+		if firstErr == nil || (errors.Is(firstErr, ErrSignBackoff) && !errors.Is(err, ErrSignBackoff)) {
 			firstErr = err
 		}
 	}
@@ -370,8 +388,17 @@ func (r *Rollup) processAccountTxs(acc *Account) error {
 		return nil
 	}
 
+	var backoffErr error
 	for _, txRecord := range txRecords {
 		if err := r.processSingleTx(acc, txRecord); err != nil {
+			if errors.Is(err, ErrSignBackoff) {
+				// Nothing was signed or sent for this tx; keep processing the
+				// rest so confirmations/removals are not held up by the backoff.
+				if backoffErr == nil {
+					backoffErr = err
+				}
+				continue
+			}
 			log.Error("Transaction processing failed",
 				"account", acc.name,
 				"tx_hash", txRecord.Tx.Hash().String(),
@@ -379,7 +406,7 @@ func (r *Rollup) processAccountTxs(acc *Account) error {
 			return fmt.Errorf("transaction processing failed: %w", err)
 		}
 	}
-	return nil
+	return backoffErr
 }
 
 // Helper function to detect reorgs with retry
@@ -549,6 +576,9 @@ func (r *Rollup) handlePendingTx(acc *Account, txRecord *types.TxRecord, tx *eth
 
 			cancelTx, err := r.CancelTx(acc, tx)
 			if err != nil {
+				if errors.Is(err, ErrSignBackoff) {
+					return err
+				}
 				log.Error("Failed to cancel commit batch transaction",
 					"error", err,
 					"tx", tx.Hash().Hex(),
@@ -587,6 +617,9 @@ func (r *Rollup) handlePendingTx(acc *Account, txRecord *types.TxRecord, tx *eth
 
 			cancelTx, err := r.CancelTx(acc, tx)
 			if err != nil {
+				if errors.Is(err, ErrSignBackoff) {
+					return err
+				}
 				log.Error("Failed to cancel finalize batch transaction",
 					"error", err,
 					"tx", tx.Hash().Hex(),
@@ -626,6 +659,9 @@ func (r *Rollup) handlePendingTx(acc *Account, txRecord *types.TxRecord, tx *eth
 func (r *Rollup) replaceTimedOutTx(acc *Account, tx *ethtypes.Transaction) error {
 	newTx, err := r.ReSubmitTx(acc, false, tx)
 	if err != nil {
+		if errors.Is(err, ErrSignBackoff) {
+			return err
+		}
 		log.Error("Failed to resubmit transaction",
 			"error", err,
 			"tx", tx.Hash().Hex(),
@@ -673,6 +709,9 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 	// Try to resubmit with original parameters
 	replacedTx, err := r.ReSubmitTx(acc, true, tx)
 	if err != nil {
+		if errors.Is(err, ErrSignBackoff) {
+			return err
+		}
 		if utils.ErrStringMatch(err, core.ErrNonceTooLow) {
 			// The tx was probably confirmed in a reorg
 			log.Info("Discarded transaction removed (nonce too low)",
@@ -923,7 +962,7 @@ func (r *Rollup) finalize() error {
 
 	signedTx, err := acc.Sign(tx)
 	if err != nil {
-		return fmt.Errorf("sign tx error:%v", err)
+		return fmt.Errorf("sign tx error:%w", err)
 	}
 
 	log.Info("finalize tx info",
@@ -1953,8 +1992,10 @@ func (r *Rollup) createReplacementTransferTx(acc *Account, tx *ethtypes.Transact
 		"to", senderAddr.Hex(),
 	)
 
-	// Sign transaction
-	newTx, err = acc.Sign(newTx)
+	// Sign transaction. This runs right after ReSubmitTx failed in the same
+	// pass (handleDiscardedTx); if that failure was a sign error it just armed
+	// the backoff, which would otherwise block this fallback forever.
+	newTx, err = acc.SignIgnoringBackoff(newTx)
 	if err != nil {
 		return nil, fmt.Errorf("sign tx error: %w", err)
 	}
