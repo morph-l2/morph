@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"fmt"
+	"strings"
 
 	"github.com/morph-l2/externalsign"
 	"github.com/morph-l2/go-ethereum/accounts/abi"
@@ -47,12 +48,15 @@ func NewLocalAccount(name string, privKey *ecdsa.PrivateKey, signer ethtypes.Sig
 
 // NewExternalAccount creates an account that signs through the external sign
 // service on behalf of addr, reusing the shared app credentials.
+// The address is sent to the sign machine in lowercase: the sign machine's
+// whitelist is keyed by the lowercase address (the historical convention),
+// and a checksummed address fails its signature verification.
 func NewExternalAccount(name string, addr common.Address, cfg ExternalSignConfig, signer ethtypes.Signer, journal *localpool.Journal) *Account {
 	return &Account{
 		name:       name,
 		extAddress: addr,
 		useExtSign: true,
-		extSigner:  externalsign.NewExternalSign(cfg.Appid, cfg.RsaPriv, addr.Hex(), cfg.Chain, signer),
+		extSigner:  externalsign.NewExternalSign(cfg.Appid, cfg.RsaPriv, strings.ToLower(addr.Hex()), cfg.Chain, signer),
 		extURL:     cfg.Url,
 		signer:     signer,
 		journal:    journal,
