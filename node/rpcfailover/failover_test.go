@@ -1,6 +1,7 @@
 package rpcfailover
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	stdprometheus "github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tmlog "github.com/tendermint/tendermint/libs/log"
@@ -1035,7 +1037,220 @@ func TestDialFailoverThroughEthclient(t *testing.T) {
 	height, err := client.BlockNumber(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, uint64(0x10), height)
-	assert.Equal(t, int32(1), secondary.hits.Load())
+	// Two requests: Dial's startup chain ID check, then the call above.
+	assert.Equal(t, int32(2), secondary.hits.Load())
+}
+
+// newChainEndpoint starts an endpoint that answers eth_chainId with chainID and
+// any other method with a fixed result.
+func newChainEndpoint(t *testing.T, chainID string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var call struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(req.Body).Decode(&call)
+		result := "0x10"
+		if call.Method == "eth_chainId" {
+			result = chainID
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"` + result + `"}`))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// metricValue reads one sample of a morphnode_rpc_* metric from the default
+// registry. ok is false when no sample carries exactly these labels.
+func metricValue(t *testing.T, name string, labels map[string]string) (value float64, ok bool) {
+	t.Helper()
+	families, err := stdprometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "morphnode_rpc_"+name {
+			continue
+		}
+	samples:
+		for _, m := range family.GetMetric() {
+			if len(m.GetLabel()) != len(labels) {
+				continue
+			}
+			for _, l := range m.GetLabel() {
+				if labels[l.GetName()] != l.GetValue() {
+					continue samples
+				}
+			}
+			if m.GetGauge() != nil {
+				return m.GetGauge().GetValue(), true
+			}
+			return m.GetCounter().GetValue(), true
+		}
+	}
+	return 0, false
+}
+
+func endpointUpValue(t *testing.T, target, endpoint string) float64 {
+	t.Helper()
+	v, ok := metricValue(t, "endpoint_up", map[string]string{"target": target, "endpoint": endpoint})
+	require.True(t, ok, "no endpoint_up sample for %s", endpoint)
+	return v
+}
+
+// TestDialChecksReachabilityOnly: with every endpoint answering, the health check
+// Dial runs marks them all up and logs nothing. It deliberately does not compare
+// chain IDs — which chain an endpoint is on is the operator's business — so two
+// endpoints that disagree must not keep the node from starting.
+func TestDialChecksReachabilityOnly(t *testing.T) {
+	a := newChainEndpoint(t, "0x88bb0")
+	b := newChainEndpoint(t, "0x1")
+
+	var logs bytes.Buffer
+	client, err := Dial(context.Background(), t.Name(), a.URL+","+b.URL, tmlog.NewTMLogger(tmlog.NewSyncWriter(&logs)))
+	require.NoError(t, err)
+	client.Close()
+	assert.Equal(t, 1.0, endpointUpValue(t, t.Name(), a.URL))
+	assert.Equal(t, 1.0, endpointUpValue(t, t.Name(), b.URL))
+	assert.NotContains(t, logs.String(), "did not answer the health check")
+}
+
+// TestDialStartsWhenAnEndpointIsUnreachable: an endpoint that is down at startup
+// is reported, in the metric and in the log, but must not keep the node from
+// starting on the ones that work — that is what configuring more than one is for.
+func TestDialStartsWhenAnEndpointIsUnreachable(t *testing.T) {
+	const secret = "s3cr3t-api-key"
+	up := newChainEndpoint(t, "0x88bb0")
+	down := newChainEndpoint(t, "0x88bb0")
+	downURL := down.URL
+	down.Close()
+
+	var logs bytes.Buffer
+	client, err := Dial(context.Background(), t.Name(), up.URL+","+downURL+"/v3/"+secret,
+		tmlog.NewTMLogger(tmlog.NewSyncWriter(&logs)))
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	assert.Equal(t, 1.0, endpointUpValue(t, t.Name(), up.URL))
+	assert.Equal(t, 0.0, endpointUpValue(t, t.Name(), downURL), "the endpoint label is the redacted URL")
+	assert.Contains(t, logs.String(), "did not answer the health check")
+	assert.Contains(t, logs.String(), downURL, "the log must name the endpoint that is down")
+	assert.NotContains(t, logs.String(), secret)
+
+	number, err := client.BlockNumber(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(16), number)
+}
+
+// TestDialStartsWhenNoEndpointAnswers: with every endpoint down Dial behaves as
+// the single-endpoint path always has — it returns a client and the failure
+// surfaces on the first call.
+func TestDialStartsWhenNoEndpointAnswers(t *testing.T) {
+	a := newChainEndpoint(t, "0x1")
+	b := newChainEndpoint(t, "0x1")
+	urlA, urlB := a.URL, b.URL
+	a.Close()
+	b.Close()
+
+	client, err := Dial(context.Background(), "L1", urlA+","+urlB, tmlog.NewNopLogger())
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	_, err = client.BlockNumber(context.Background())
+	require.Error(t, err)
+}
+
+// TestDialReportsEndpointRejectingTheCheck: an endpoint that is reachable but
+// answers the health check with a non-200 is reported like one that is down.
+func TestDialReportsEndpointRejectingTheCheck(t *testing.T) {
+	good := newChainEndpoint(t, "0x88bb0")
+	rejecting := newEndpoint(t, http.StatusUnauthorized)
+
+	var logs bytes.Buffer
+	client, err := Dial(context.Background(), t.Name(), good.URL+","+rejecting.url(""),
+		tmlog.NewTMLogger(tmlog.NewSyncWriter(&logs)))
+	require.NoError(t, err)
+	client.Close()
+	assert.Equal(t, 0.0, endpointUpValue(t, t.Name(), rejecting.url("")))
+	assert.Contains(t, logs.String(), "did not answer the health check")
+	assert.Contains(t, logs.String(), "401")
+}
+
+// TestMetricsFollowFailoverAndFailback: the metrics are what an operator alerts
+// on, so they must tell the same story as the transport: which endpoint failed,
+// which one is in use, and how often that changed.
+func TestMetricsFollowFailoverAndFailback(t *testing.T) {
+	primary := newRecoverableEndpoint(t)
+	secondary := newEndpoint(t, http.StatusOK)
+	tr := newTestTransport(t, primary.url(""), secondary.url(""))
+	tr.name = t.Name() // metrics are keyed by target; keep this test's apart
+	tr.failbackAfter = time.Millisecond
+	target := map[string]string{"target": t.Name()}
+	onPrimary := map[string]string{"target": t.Name(), "endpoint": primary.url("")}
+	// Counters live for the whole process; compare against where they started so
+	// the test also holds under -count.
+	failuresBefore, _ := metricValue(t, "endpoint_failures_total", onPrimary)
+	switchesBefore, _ := metricValue(t, "endpoint_switches_total", target)
+
+	primary.healthy.Store(false)
+	resp, err := post(t, tr)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	assert.Equal(t, 0.0, endpointUpValue(t, t.Name(), primary.url("")))
+	assert.Equal(t, 1.0, endpointUpValue(t, t.Name(), secondary.url("")))
+	failures, _ := metricValue(t, "endpoint_failures_total", onPrimary)
+	assert.Equal(t, failuresBefore+1, failures)
+	active, _ := metricValue(t, "active_endpoint", target)
+	assert.Equal(t, 1.0, active, "the fallback is in use")
+	switches, _ := metricValue(t, "endpoint_switches_total", target)
+	assert.Equal(t, switchesBefore+1, switches)
+
+	primary.healthy.Store(true)
+	time.Sleep(2 * time.Millisecond) // let the failback window elapse
+	resp, err = post(t, tr)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+
+	assert.Equal(t, 1.0, endpointUpValue(t, t.Name(), primary.url("")))
+	active, _ = metricValue(t, "active_endpoint", target)
+	assert.Equal(t, 0.0, active, "back on the primary")
+	switches, _ = metricValue(t, "endpoint_switches_total", target)
+	assert.Equal(t, switchesBefore+2, switches, "the failback counts as a switch too")
+}
+
+// TestCheckLoopSeesAnIdleEndpointGoDown is why the health check exists. While the
+// primary is healthy the fallback gets no requests, so nothing a request does can
+// show that the fallback has become unreachable; only the periodic check can.
+// Here no request is sent at all.
+func TestCheckLoopSeesAnIdleEndpointGoDown(t *testing.T) {
+	primary := newChainEndpoint(t, "0x88bb0")
+	fallback := newRecoverableEndpoint(t)
+	tr := newTestTransport(t, primary.URL, fallback.url(""))
+	tr.name = t.Name() // metrics are keyed by target; keep this test's apart
+	fallbackUp := func() (float64, bool) {
+		return metricValue(t, "endpoint_up", map[string]string{"target": t.Name(), "endpoint": fallback.url("")})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { tr.checkLoop(ctx, time.Millisecond); close(done) }()
+	t.Cleanup(cancel)
+
+	require.Eventually(t, func() bool { v, ok := fallbackUp(); return ok && v == 1 },
+		2*time.Second, 5*time.Millisecond, "a healthy idle fallback must be reported up")
+
+	fallback.healthy.Store(false)
+	require.Eventually(t, func() bool { v, ok := fallbackUp(); return ok && v == 0 },
+		2*time.Second, 5*time.Millisecond, "the idle fallback must be reported down")
+	assert.Equal(t, int32(0), tr.cur.Load(), "a health check never changes the endpoint in use")
+	assert.Equal(t, 1.0, endpointUpValue(t, t.Name(), primary.URL))
+
+	// The loop ends with its context.
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("checkLoop did not stop when its context was canceled")
+	}
 }
 
 // TestDialSingleEndpoint pins the compatibility promise: one endpoint behaves

@@ -84,6 +84,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -170,6 +171,10 @@ func defaultAttemptTimeouts() attemptTimeouts {
 // including non-HTTP schemes such as ws:// and IPC paths — failover is opt-in by
 // configuring more than one endpoint. Two or more must all be http(s), since the
 // failover transport is HTTP-only.
+//
+// With two or more, every endpoint is health-checked before Dial returns and
+// periodically afterwards (see checkEndpoints). One that does not answer is
+// reported, but does not stop the node from starting.
 func Dial(ctx context.Context, name, raw string, log tmlog.Logger) (*ethclient.Client, error) {
 	parts := splitEndpoints(raw)
 	switch len(parts) {
@@ -216,6 +221,11 @@ func Dial(ctx context.Context, name, raw string, log tmlog.Logger) (*ethclient.C
 		log:           log,
 	}
 	transport.lastProbe.Store(time.Now().UnixNano())
+	activeEndpoint.With("target", name).Set(0)
+	transport.checkEndpoints(ctx)
+	// The loop is given its own context on purpose: ctx bounds this call, while the
+	// client is built once and lives as long as the process does.
+	go transport.checkLoop(context.Background(), defaultCheckEvery)
 	// The URL handed to DialOptions is only a bootstrap: it selects the transport
 	// by scheme and becomes the default target, which attempt() always replaces.
 	// Give it a redacted one, because it is also the URL http.Client reports when
@@ -231,6 +241,88 @@ func Dial(ctx context.Context, name, raw string, log tmlog.Logger) (*ethclient.C
 	}
 	log.Info("dialed rpc endpoints with failover", "target", name, "endpoints", strings.Join(redacted, ","))
 	return ethclient.NewClient(rpcClient), nil
+}
+
+// defaultCheckEvery is how often every endpoint is health-checked. The same
+// length as the failback window, for the same reason: often enough to matter,
+// rare enough to cost nothing.
+const defaultCheckEvery = defaultFailbackAfter
+
+// checkTimeout bounds one health check of one endpoint.
+const checkTimeout = 5 * time.Second
+
+// checkEndpoints sends one request to every endpoint and records which of them
+// answer, in the endpoint_up metric and, for the ones that do not, in the log.
+//
+// Requests alone cannot show this. While the primary is healthy a fallback
+// receives no traffic, so one that cannot be reached — typically because a
+// firewall or egress policy lets the node through to one provider and not the
+// other — would stay unnoticed until the primary fails and it is needed.
+//
+// Dial runs it once, so the metric is set from the start, and checkLoop runs it
+// again every defaultCheckEvery. It only reports: an endpoint that is down never stops
+// the node from starting, since that would defeat the purpose of configuring more
+// than one, and it never changes which endpoint is in use.
+//
+// The request goes through attempt, so "answers" means what it means for any
+// other request: a 200 with a JSON body. eth_chainId is the cheapest call there
+// is; its result is not looked at. The requests go out in parallel.
+func (t *failoverTransport) checkEndpoints(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i := range t.endpoints {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			// The URL is a placeholder that attempt replaces with endpoints[i].
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.redacted[i], nil)
+			if err == nil {
+				req.Header.Set("Content-Type", "application/json")
+				var resp *http.Response
+				if resp, err = t.attempt(req, []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`), i); err == nil {
+					_ = resp.Body.Close()
+				}
+			}
+			t.observe(i, err)
+			if err != nil {
+				t.log.Error("rpc endpoint did not answer the health check; failover to it will not work until it does",
+					"target", t.name, "endpoint", t.redacted[i], "err", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// observe records the outcome of one request to endpoints[idx]. A request the
+// caller canceled says nothing about the endpoint and is ignored.
+func (t *failoverTransport) observe(idx int, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	up := 1.0
+	if err != nil {
+		up = 0
+		endpointFailures.With("target", t.name, "endpoint", t.redacted[idx]).Add(1)
+	}
+	endpointUp.With("target", t.name, "endpoint", t.redacted[idx]).Set(up)
+}
+
+// checkLoop runs checkEndpoints once per interval until ctx is done. It is the
+// only goroutine this package starts, and it is independent of requests: an
+// endpoint going down is noticed even while nothing is being sent to it.
+func (t *failoverTransport) checkLoop(ctx context.Context, every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			t.checkEndpoints(ctx)
+		}
+	}
 }
 
 // endpointSeparator matches a comma that starts a new endpoint: one followed,
@@ -429,6 +521,7 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		idx := (start + i) % len(t.endpoints)
 
 		resp, err := t.attempt(req, body, idx)
+		t.observe(idx, err)
 		if err == nil {
 			// Compared against prev, not start, so a successful failback probe moves
 			// back to the primary.
@@ -447,6 +540,8 @@ func (t *failoverTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			// from/to pair is what distinguishes it from a degradation.
 			if idx != prev {
 				t.cur.Store(int32(idx))
+				activeEndpoint.With("target", t.name).Set(float64(idx))
+				endpointSwitches.With("target", t.name).Add(1)
 				t.log.Error("switched rpc endpoint", "target", t.name,
 					"from", t.redacted[prev], "to", t.redacted[idx], "cause", lastErr)
 			}
