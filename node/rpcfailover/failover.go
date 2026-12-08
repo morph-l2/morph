@@ -53,17 +53,23 @@
 // sometimes mislabelled (Go's own content sniffer reports text/plain for a JSON
 // body), and rejecting a working endpoint is worse than missing a broken one.
 //
-// Two cases are deliberately out of scope:
+// Three cases are deliberately out of scope:
 //
 //   - A well-formed JSON-RPC error inside an HTTP 200. That is the endpoint
 //     doing its job; the error belongs to the caller. Treating it as a failure
 //     would multiply load across every endpoint and return the same error.
 //   - An endpoint that answers promptly with a stale view of the chain. Nothing
 //     at the HTTP layer can see that.
+//   - A 200 whose body starts like JSON but is not a valid document, such as a
+//     truncated reply or a gateway error like `{upstream unavailable`. The body
+//     check only looks at the first non-whitespace byte; telling a complete
+//     document from a broken one means reading all of it, and bodies are
+//     deliberately not buffered. The response is handed to the caller, whose
+//     decode fails, and the endpoint is not left.
 //
-// For the L1 caller both are backstopped by the L1Tracker halt state machine,
-// which stops block production once the node's L1 view has been blind for too
-// long. A new caller needs its own answer for them.
+// For the L1 caller all three are backstopped by the L1Tracker halt state
+// machine, which stops block production once the node's L1 view has been blind
+// for too long. A new caller needs its own answer for them.
 package rpcfailover
 
 import (
@@ -76,6 +82,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -134,7 +141,8 @@ type attemptTimeouts struct {
 	//
 	// It also applies to a pooled connection waiting for its next response, so it
 	// doubles as the idle-connection lifetime. Kept below the inherited
-	// IdleConnTimeout of 90s so that relationship stays one-way.
+	// IdleConnTimeout of 90s so that relationship stays one-way. Reusing such a
+	// connection restarts the window: see idleReadConn.Write.
 	//
 	// The bound is per connection, so it only holds while one request occupies a
 	// connection at a time. That is why newBaseTransport disables HTTP/2.
@@ -150,7 +158,9 @@ func defaultAttemptTimeouts() attemptTimeouts {
 }
 
 // Dial builds a client from a comma-separated list of endpoints, in priority
-// order with the primary first.
+// order with the primary first. A comma separates two endpoints only when a URL
+// scheme follows it (see splitEndpoints), so a single URL that contains commas
+// is still one endpoint.
 //
 // name identifies which set of endpoints these are ("L1", say). It appears in
 // log fields and error messages so that a process dialing more than one set can
@@ -223,17 +233,33 @@ func Dial(ctx context.Context, name, raw string, log tmlog.Logger) (*ethclient.C
 	return ethclient.NewClient(rpcClient), nil
 }
 
-// splitEndpoints splits a comma-separated endpoint list and trims each entry,
-// preserving order. A plain single URL yields a one-element slice, so existing
-// single-endpoint configs keep working unchanged. Mirrors
-// derivation.Config.BeaconRpcList.
+// endpointSeparator matches a comma that starts a new endpoint: one followed,
+// after optional whitespace, by a URL scheme.
+var endpointSeparator = regexp.MustCompile(`,\s*[a-zA-Z][a-zA-Z0-9+.-]*://`)
+
+// splitEndpoints splits a comma-separated endpoint list, preserving order. The
+// separator is the same as derivation.Config.BeaconRpcList uses.
+//
+// A comma only separates when a scheme follows it. A comma is a legal character
+// inside a URL, and before this flag took a list the whole value was one
+// endpoint, so splitting on every comma would break a config such as
+// https://host/rpc?token=a,b that used to work: the tail would become a second
+// "endpoint" with no scheme and the node would refuse to start. Each entry is
+// trimmed of surrounding whitespace and stray commas, so "a, b" and "a,,b" keep
+// working.
 func splitEndpoints(raw string) []string {
 	var parts []string
-	for _, part := range strings.Split(raw, ",") {
-		if part = strings.TrimSpace(part); part != "" {
+	add := func(part string) {
+		if part = strings.Trim(part, ", \t\r\n"); part != "" {
 			parts = append(parts, part)
 		}
 	}
+	start := 0
+	for _, loc := range endpointSeparator.FindAllStringIndex(raw, -1) {
+		add(raw[start:loc[0]])
+		start = loc[0] + 1 // skip the comma, keep the scheme
+	}
+	add(raw[start:])
 	return parts
 }
 
@@ -288,7 +314,7 @@ func newBaseTransport(to attemptTimeouts) *http.Transport {
 
 // idleReadConn fails a read that makes no progress for idle. The deadline is
 // pushed forward before every read, so it measures inactivity rather than total
-// time.
+// time, and again whenever a request is written (see Write).
 type idleReadConn struct {
 	net.Conn
 	idle time.Duration
@@ -299,6 +325,24 @@ func (c *idleReadConn) Read(b []byte) (int, error) {
 		return 0, err
 	}
 	return c.Conn.Read(b)
+}
+
+// Write pushes the read deadline forward as a request goes out, so the response
+// gets a full idle window.
+//
+// Read alone is not enough for a pooled connection. While a connection sits idle
+// net/http's read loop is already blocked in a Read waiting for the next
+// response, and that Read set its deadline when the connection went idle. A
+// request written 55s later would leave its response only the remaining 5s: a
+// healthy endpoint that takes longer than that to answer fails with an i/o
+// timeout, and since the request was fully written net/http does not retry it —
+// the transport would count it against the endpoint and move off a working
+// primary. Setting the deadline here applies to that pending Read as well.
+func (c *idleReadConn) Write(b []byte) (int, error) {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Write(b)
 }
 
 // failoverTransport sends each JSON-RPC request to the endpoint currently in
@@ -469,6 +513,9 @@ const peekLimit = 8
 // peeks at the first few bytes and hands them back, so the rpc layer still
 // decodes the whole response — full bodies are never buffered, since a single
 // eth_getLogs reply can be megabytes.
+//
+// This is a prefix check, not validation: a body that opens with '{' or '['
+// passes even if what follows is not valid JSON (see the package comment).
 //
 // attempt only calls this for a 200: every other status has already been turned
 // into an endpoint failure by shouldFailover.

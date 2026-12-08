@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -861,6 +862,54 @@ func TestStalledBodyMidStreamFailsBounded(t *testing.T) {
 	assert.Less(t, time.Since(started), 5*time.Second)
 }
 
+// TestReusedPooledConnectionGetsFreshIdleWindow pins idleReadConn.Write. A
+// connection resting in the pool already has a Read pending, whose deadline was
+// set when it went idle. Without refreshing it on the next request, the response
+// only gets what is left of that window: here the connection has been idle for
+// 700ms of its 1s, so a reply that takes 500ms would be cut off at 300ms and a
+// healthy endpoint reported as failed.
+func TestReusedPooledConnectionGetsFreshIdleWindow(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		if hits.Add(1) == 2 {
+			time.Sleep(500 * time.Millisecond) // well inside idleRead
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	tr := newBaseTransport(attemptTimeouts{dial: time.Second, responseHeader: 5 * time.Second, idleRead: time.Second})
+	t.Cleanup(tr.CloseIdleConnections)
+
+	do := func() (reused bool, err error) {
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
+		req, reqErr := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace),
+			http.MethodPost, server.URL, strings.NewReader(probeBody))
+		require.NoError(t, reqErr)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			return reused, err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return reused, resp.Body.Close()
+	}
+
+	_, err := do()
+	require.NoError(t, err)
+
+	time.Sleep(700 * time.Millisecond) // the connection rests in the pool
+
+	reused, err := do()
+	if !reused {
+		// The machine was slow enough for the idle connection to expire first, so
+		// this run did not exercise the case; it is not a failure of the code.
+		t.Skip("the pooled connection was not reused; timing too slow to exercise the case")
+	}
+	require.NoError(t, err, "a reply inside idleRead must not be cut short by time the connection spent idle")
+}
+
 // TestHTTP2IsDisabled pins the assumption idleRead rests on. Under HTTP/2 one
 // connection carries many concurrent streams, so traffic on any of them would
 // push a per-connection read deadline forward and a single stalled stream would
@@ -1023,7 +1072,39 @@ func TestSplitEndpoints(t *testing.T) {
 	assert.Equal(t, []string{"http://a"}, splitEndpoints("http://a"))
 	assert.Equal(t, []string{"http://a", "http://b"}, splitEndpoints(" http://a , http://b "))
 	assert.Equal(t, []string{"http://a", "http://b"}, splitEndpoints("http://a,,http://b"))
+	assert.Equal(t, []string{"http://a"}, splitEndpoints("http://a,"))
 	assert.Nil(t, splitEndpoints(""))
+
+	// A comma separates only when a scheme follows it: a URL may contain commas.
+	assert.Equal(t, []string{"https://a/rpc?token=p1,p2"}, splitEndpoints("https://a/rpc?token=p1,p2"))
+	assert.Equal(t, []string{"https://u:p1,p2@a/rpc"}, splitEndpoints("https://u:p1,p2@a/rpc"))
+	assert.Equal(t, []string{"https://a/rpc?token=p1,p2", "http://b/x,y"},
+		splitEndpoints("https://a/rpc?token=p1,p2, http://b/x,y"))
+	// Any scheme separates, so a non-HTTP entry in a list is still seen as its own
+	// endpoint and rejected by Dial with a clear message.
+	assert.Equal(t, []string{"http://a", "ws://b"}, splitEndpoints("http://a,ws://b"))
+}
+
+// TestDialSingleEndpointWithLiteralComma: before --l1.rpc took a list its whole
+// value was one endpoint. A URL containing a comma must keep reaching
+// ethclient.Dial unchanged instead of being cut in two and refused.
+func TestDialSingleEndpointWithLiteralComma(t *testing.T) {
+	var gotQuery atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotQuery.Store(req.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := Dial(context.Background(), "L1", server.URL+"/rpc?token=part1,part2", tmlog.NewNopLogger())
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	number, err := client.BlockNumber(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(16), number)
+	assert.Equal(t, "token=part1,part2", gotQuery.Load(), "the endpoint must be dialed with its comma intact")
 }
 
 func TestRedactEndpoint(t *testing.T) {

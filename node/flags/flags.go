@@ -60,7 +60,7 @@ var (
 
 	L1NodeAddr = cli.StringFlag{
 		Name:   "l1.rpc",
-		Usage:  "Address of L1 User JSON-RPC endpoint to use (eth namespace required). Accepts a comma-separated list, primary first, to fail over when an endpoint stops answering; multiple endpoints must all be http(s)",
+		Usage:  "Address of L1 User JSON-RPC endpoint to use (eth namespace required). Accepts a comma-separated list, primary first, to fail over when an endpoint stops answering; multiple endpoints must all be http(s). A comma starts a new endpoint only when a scheme such as https:// follows it, so a URL may itself contain commas",
 		EnvVar: prefixEnvVar("L1_ETH_RPC"),
 	}
 
