@@ -44,15 +44,42 @@ contract L1MessageBaseTest is CommonTest {
 
     address public l1FeeVault = address(3033);
 
-    // Rollup storage slot for batchBlobVersionedHashes (forge inspect Rollup storage-layout)
+    // Rollup storage slots (forge inspect Rollup storage-layout)
+    // Legacy blob versioned hashes, used by the batches below batchRingStartIndex.
     uint256 internal constant BATCH_BLOB_VERSIONED_HASHES_SLOT = 173;
     uint256 internal constant ROLLUP_DELAY_PERIOD_SLOT = 172;
+    // batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex (next 8 bytes).
+    uint256 internal constant BATCH_RING_STATE_SLOT = 175;
+    uint256 internal constant BATCH_RING_SLOT = 176;
+    uint256 internal constant BATCH_RING_SIZE = 1024;
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
 
-    /// @dev Sets batchBlobVersionedHashes[batchIndex] so commitState/commitBatchWithProof can use stored hash in tests.
+    /// @dev Puts the rollup in the state left by committing `batchIndex` without a blob and reverting it,
+    ///      so commitState/commitBatchWithProof can use the stored hash in tests.
     function _setStoredBlobHash(uint256 batchIndex) internal {
-        bytes32 slot = keccak256(abi.encode(batchIndex, BATCH_BLOB_VERSIONED_HASHES_SLOT));
-        hevm.store(address(rollup), slot, ZERO_VERSIONED_HASH);
+        uint256 ringState = uint256(hevm.load(address(rollup), bytes32(BATCH_RING_STATE_SLOT)));
+        uint256 ringStart = uint64(ringState);
+        if (ringStart != 0 && batchIndex >= ringStart) {
+            // BatchRingEntry.blobVersionedHash is the sixth slot of the entry.
+            bytes32 entry = keccak256(abi.encode(batchIndex % BATCH_RING_SIZE, BATCH_RING_SLOT));
+            hevm.store(address(rollup), bytes32(uint256(entry) + 5), ZERO_VERSIONED_HASH);
+        } else {
+            bytes32 legacySlot = keccak256(abi.encode(batchIndex, BATCH_BLOB_VERSIONED_HASHES_SLOT));
+            hevm.store(address(rollup), legacySlot, ZERO_VERSIONED_HASH);
+        }
+
+        // revertBatch records the highest batch index it has reverted.
+        ringState = (ringState & type(uint64).max) | (batchIndex << 64);
+        hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(ringState));
+    }
+
+    /// @dev Puts the rollup in the state of a deployment that predates the batch ring: every batch keeps
+    ///      its per-batch data in the legacy mappings. Must be called before any batch after the genesis
+    ///      batch is committed.
+    function _useLegacyBatchStorage() internal {
+        require(rollup.lastCommittedBatchIndex() == 0, "batches already committed");
+        hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(0));
+        assertEq(rollup.batchRingStartIndex(), 0);
     }
 
     /// @dev Data hash for batch when numL1Messages=0: keccak256(8 bytes lastBlockNumber || 2 bytes numL1Messages).

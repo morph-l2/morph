@@ -23,6 +23,11 @@ func TestCurrentRollupBindingShape(t *testing.T) {
 		"commitState":          {selector: "67caa37a", inputs: 1},
 		"commitBatchWithProof": {selector: "1544ba3a", inputs: 3},
 		"initialize4":          {selector: "843bc9a1", inputs: 2},
+		"initialize5":          {selector: "7ae64261", inputs: 0},
+		// The per-batch getters keep the selectors of the public mappings they replaced.
+		"batchDataStore":           {selector: "5ef7a94a", inputs: 1},
+		"committedStateRoots":      {selector: "68589dfa", inputs: 1},
+		"batchBlobVersionedHashes": {selector: "2a213ba1", inputs: 1},
 	}
 	for name, want := range expected {
 		method, ok := current.Methods[name]
@@ -50,6 +55,17 @@ func TestCurrentRollupBindingShape(t *testing.T) {
 	if method, ok := current.Methods["legacyCutoverBatchIndex"]; !ok ||
 		len(method.Outputs) != 1 || method.Outputs[0].Type.String() != "uint256" {
 		t.Fatalf("generated Rollup binding has invalid legacyCutoverBatchIndex getter: %v", method)
+	}
+	for _, name := range []string{"batchRingStartIndex", "highestRevertedBatchIndex"} {
+		if method, ok := current.Methods[name]; !ok ||
+			len(method.Outputs) != 1 || method.Outputs[0].Type.String() != "uint64" {
+			t.Fatalf("generated Rollup binding has invalid %s getter: %v", name, method)
+		}
+	}
+	ringEvent, ok := current.Events["BatchRingStarted"]
+	if !ok || len(ringEvent.Inputs) != 1 ||
+		!ringEvent.Inputs[0].Indexed || ringEvent.Inputs[0].Type.String() != "uint256" {
+		t.Fatalf("BatchRingStarted must index the start batch: %v", ringEvent)
 	}
 	cutoverEvent, ok := current.Events["SubmitterContractUpdated"]
 	if !ok || len(cutoverEvent.Inputs) != 3 ||
@@ -102,11 +118,16 @@ func TestCurrentSubmitterBindingShape(t *testing.T) {
 }
 
 func TestCurrentStorageLayoutsAreGenerated(t *testing.T) {
+	// The per-batch mappings keep their slots under their legacy names. The batch ring is appended.
 	wantRollupSlots := map[string]uint{
-		"submitterContract":        151,
-		"batchDataStore":           162,
-		"batchBlobVersionedHashes": 173,
-		"legacyCutoverBatchIndex":  174,
+		"submitterContract":               151,
+		"_legacyBatchDataStore":           162,
+		"_legacyCommittedStateRoots":      171,
+		"_legacyBatchBlobVersionedHashes": 173,
+		"legacyCutoverBatchIndex":         174,
+		"batchRingStartIndex":             175,
+		"highestRevertedBatchIndex":       175,
+		"_batchRing":                      176,
 	}
 	for _, entry := range RollupStorageLayout.Storage {
 		if entry.Label == "pendingBatchCount" {
