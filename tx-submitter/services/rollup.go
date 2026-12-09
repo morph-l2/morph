@@ -736,8 +736,14 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		}
 	}
 
-	if err = acc.pendingTxs.Remove(tx.Hash()); err != nil {
-		log.Error("failed to remove transaction", "hash", tx.Hash().String(), "error", err)
+	// A resend reuses the original fields with the current market fee, so when
+	// base fee / tip are unchanged the re-signed tx has the same hash as the
+	// original. SendTx has already overwritten the pool entry under that hash
+	// with the new record, so removing it here would untrack the in-flight nonce.
+	if replacedTx.Hash() != tx.Hash() {
+		if err = acc.pendingTxs.Remove(tx.Hash()); err != nil {
+			log.Error("failed to remove transaction", "hash", tx.Hash().String(), "error", err)
+		}
 	}
 	log.Info("Successfully resubmitted discarded transaction",
 		"old_tx", tx.Hash().String(),

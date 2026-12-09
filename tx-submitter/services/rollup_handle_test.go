@@ -179,6 +179,45 @@ func TestHandleDiscardedTx(t *testing.T) {
 	require.Equal(t, 1, len(r.rollupAcc.pendingTxs.GetAll()), "New transaction should be added to pending pool")
 }
 
+// TestHandleDiscardedTxSameHashKeepsRecord covers a resend whose re-signed tx is
+// byte-identical to the original (same nonce and unchanged market fees), so the
+// new tx has the same hash. The record must stay tracked instead of being
+// removed together with the "old" tx.
+func TestHandleDiscardedTxSameHashKeepsRecord(t *testing.T) {
+	r, l1Mock, _, _ := setupTestRollup(t)
+	acc := r.rollupAcc
+
+	// Same fee as a resend computes from the mock market:
+	// tip = TipCap * TipFeeBump / 100, feeCap = tip + 2 * BaseFee.
+	tip := new(big.Int).Set(l1Mock.TipCap)
+	feeCap := new(big.Int).Add(tip, new(big.Int).Mul(l1Mock.Header.BaseFee, big.NewInt(2)))
+	unsigned := ethtypes.NewTx(&ethtypes.DynamicFeeTx{
+		ChainID:   big.NewInt(1),
+		Nonce:     7,
+		GasTipCap: tip,
+		GasFeeCap: feeCap,
+		Gas:       21000,
+		To:        &common.Address{},
+	})
+	tx, err := acc.Sign(unsigned)
+	require.NoError(t, err)
+	require.NoError(t, acc.pendingTxs.Add(tx))
+
+	txRecord := acc.pendingTxs.GetTxRecord(tx.Hash())
+	require.NotNil(t, txRecord)
+	txRecord.QueryTimes = 5
+	txRecord.SendTime = 1
+
+	l1Mock.SendTxErr = nil
+	require.NoError(t, r.handleDiscardedTx(acc, txRecord, tx, "commitBatch"))
+
+	require.Equal(t, 1, acc.pendingTxs.Len(), "resent tx with identical hash must stay tracked")
+	record := acc.pendingTxs.GetTxRecord(tx.Hash())
+	require.NotNil(t, record)
+	require.Equal(t, uint64(0), record.QueryTimes, "resent tx should restart missing-query counting")
+	require.Greater(t, record.SendTime, uint64(1), "resent tx should have a fresh send time")
+}
+
 // TestHandleReorg tests the handling of chain reorganizations
 func TestHandleReorg(t *testing.T) {
 	r, _, _, _ := setupTestRollup(t)
