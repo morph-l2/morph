@@ -60,6 +60,8 @@ func newDiscardMetrics() *Metrics {
 		FinalizedL2BlockNumber:     discard.NewGauge(),
 		L1ReorgResetTotal:          discard.NewCounter(),
 		TagInvariantViolationTotal: discard.NewCounter(),
+		FirstDivergentBatchIndex:   discard.NewGauge(),
+		NextUnverifiedBatchIndex:   discard.NewGauge(),
 	}
 }
 

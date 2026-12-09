@@ -49,10 +49,12 @@ func (d *Derivation) verifyBatchRoots(batchInfo *BatchInfo, lastHeader *eth.Head
 	withdrawalMismatch := !bytes.Equal(withdrawalRoot[:], batchInfo.withdrawalRoot.Bytes())
 
 	if rootMismatch || withdrawalMismatch {
-		return fmt.Errorf("root mismatch: stateRoot(l1=%s, local=%s) withdrawalRoot(l1=%s, local=%s): %w",
-			batchInfo.root.Hex(), lastHeader.Root.Hex(),
-			batchInfo.withdrawalRoot.Hex(), common.BytesToHash(withdrawalRoot[:]).Hex(),
-			ErrBatchVerifyDivergence)
+		return &batchRootDivergence{
+			l1StateRoot:         batchInfo.root,
+			localStateRoot:      lastHeader.Root,
+			l1WithdrawalRoot:    batchInfo.withdrawalRoot,
+			localWithdrawalRoot: common.BytesToHash(withdrawalRoot[:]),
+		}
 	}
 	return nil
 }
