@@ -111,8 +111,16 @@ func (c *SequencerVerifier) syncHistory() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if len(raw) == len(c.history) {
-		return nil // no change
+	// The contract's history is append-only, so a read that is not longer than the
+	// cache adds nothing. A shorter one is an older view of L1 (a lagging endpoint
+	// after a failover, or another backend behind the same provider); accepting it
+	// would drop the newest record and make the rotated-out sequencer valid again.
+	if len(raw) <= len(c.history) {
+		if len(raw) < len(c.history) {
+			c.logger.Error("Ignoring sequencer history shorter than the cached one; the L1 endpoint is likely behind",
+				"cached", len(c.history), "received", len(raw))
+		}
+		return nil
 	}
 
 	prev := len(c.history)
