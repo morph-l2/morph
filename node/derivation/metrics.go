@@ -38,13 +38,11 @@ type Metrics struct {
 	L1ReorgResetTotal          metrics.Counter
 	TagInvariantViolationTotal metrics.Counter
 
-	// FirstDivergentBatchIndex is the lowest batch index whose commit on L1
-	// has roots that differ from the local chain, is still the committed
-	// batch and is not finalized -- the batch to challenge. 0 means none.
-	// Unlike BatchStatus it does not clear when a later batch verifies.
+	// FirstDivergentBatchIndex is the first batch whose commit on L1 has
+	// roots that differ from the local chain, is still the committed batch
+	// and is not finalized -- the batch to challenge. 0 means none. Unlike
+	// BatchStatus it does not clear when a later batch verifies.
 	FirstDivergentBatchIndex metrics.Gauge
-	// DivergentBatchCount is the number of such batches currently tracked.
-	DivergentBatchCount metrics.Gauge
 
 	// BeaconRequestFailure counts beacons that failed to serve blob sidecars
 	// (unreachable, non-200, or an incomplete/empty result), labeled by
@@ -141,13 +139,7 @@ func PrometheusMetrics(namespace string, labelsAndValues ...string) *Metrics {
 			Namespace: namespace,
 			Subsystem: metricsSubsystem,
 			Name:      "first_divergent_batch_index",
-			Help:      "Lowest batch index whose committed roots on L1 differ from the local chain and that is still committed and not finalized (the batch to challenge); 0 when there is none.",
-		}, labels).With(labelsAndValues...),
-		DivergentBatchCount: prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
-			Namespace: namespace,
-			Subsystem: metricsSubsystem,
-			Name:      "divergent_batch_count",
-			Help:      "Number of committed, unfinalized batches whose roots on L1 differ from the local chain.",
+			Help:      "First batch whose committed roots on L1 differ from the local chain and that is still committed and not finalized (the batch to challenge); 0 when there is none.",
 		}, labels).With(labelsAndValues...),
 		// The endpoint label is bound per-increment in IncBeaconRequestFailure,
 		// so it is declared here rather than pre-bound via With.
@@ -208,9 +200,8 @@ func (m *Metrics) IncL1ReorgReset() {
 	m.L1ReorgResetTotal.Add(1)
 }
 
-func (m *Metrics) SetDivergentBatches(firstBatchIndex uint64, count int) {
-	m.FirstDivergentBatchIndex.Set(float64(firstBatchIndex))
-	m.DivergentBatchCount.Set(float64(count))
+func (m *Metrics) SetFirstDivergentBatchIndex(batchIndex uint64) {
+	m.FirstDivergentBatchIndex.Set(float64(batchIndex))
 }
 
 func (m *Metrics) IncTagInvariantViolation() {

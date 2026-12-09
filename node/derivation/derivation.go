@@ -74,6 +74,10 @@ type Derivation struct {
 
 	tagAdvancer *tagAdvancer
 
+	// divergence is the walk that reports the first challengeable batch
+	// (see divergence.go). Only touched by the derivation goroutine.
+	divergence divergenceWatch
+
 	stop chan struct{}
 }
 
@@ -205,7 +209,7 @@ func (d *Derivation) Start() {
 		for {
 			// don't wait for ticker during startup
 			d.derivationBlock(d.ctx)
-			d.refreshDivergentBatches(d.ctx)
+			d.watchDivergentBatch(d.ctx)
 			d.finalizerTick()
 
 			select {
@@ -530,15 +534,13 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			if errors.Is(err, ErrBatchVerifyDivergence) {
 				d.metrics.SetBatchStatus(stateException)
 			}
-			var divergence *batchRootDivergence
-			if errors.As(err, &divergence) {
+			if errors.Is(err, ErrBatchVerifyDivergence) {
 				// The commit on L1 carries wrong roots. The blocks are fixed
 				// by the blob and are not in question, so derivation goes on
-				// in every mode; the batch is recorded so that the first
-				// divergent batch can be reported for a challenge.
-				d.logger.Error("batch roots diverge from the local chain; recorded as divergent, derivation continues",
+				// in every mode. Which batch to challenge is reported by the
+				// divergent batch watch, not from here.
+				d.logger.Error("batch roots diverge from the local chain; derivation continues",
 					"batchIndex", batchInfo.batchIndex, "txHash", lg.TxHash, "error", err)
-				d.recordBatchVerdict(lg, batchInfo, lastHeader, divergence)
 			} else if enforceBatchRootVerification(d.verifyMode) {
 				// The verifier could not run (e.g. the withdrawal root read
 				// failed). No verdict yet: retry on the next poll.
@@ -552,7 +554,6 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			}
 		} else {
 			d.metrics.SetBatchStatus(stateNormal)
-			d.recordBatchVerdict(lg, batchInfo, lastHeader, nil)
 		}
 		d.metrics.SetL1SyncHeight(lg.BlockNumber)
 

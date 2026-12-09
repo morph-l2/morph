@@ -28,7 +28,6 @@ const selectorCursorTestL1Height = uint64(42)
 type selectorCursorTestDB struct {
 	latestDerivation *uint64
 	derivationBlocks map[uint64]*nodedb.DerivationL1Block
-	divergentBatches []*nodedb.DerivationDivergentBatch
 }
 
 func newSelectorCursorTestDB() *selectorCursorTestDB {
@@ -72,23 +71,6 @@ func (db *selectorCursorTestDB) DeleteDerivationL1BlocksFrom(height uint64) {
 		if number >= height {
 			delete(db.derivationBlocks, number)
 		}
-	}
-}
-
-func (db *selectorCursorTestDB) ReadDerivationDivergentBatches() []*nodedb.DerivationDivergentBatch {
-	out := make([]*nodedb.DerivationDivergentBatch, 0, len(db.divergentBatches))
-	for _, batch := range db.divergentBatches {
-		copy := *batch
-		out = append(out, &copy)
-	}
-	return out
-}
-
-func (db *selectorCursorTestDB) WriteDerivationDivergentBatches(batches []*nodedb.DerivationDivergentBatch) {
-	db.divergentBatches = db.divergentBatches[:0]
-	for _, batch := range batches {
-		copy := *batch
-		db.divergentBatches = append(db.divergentBatches, &copy)
 	}
 }
 

@@ -94,3 +94,18 @@ func (d *Derivation) rootOnlyRecommitOutline(tx *eth.Transaction, blockNumber ui
 	}
 	return outline, true, nil
 }
+
+// commitOutline decodes the calldata of any transaction that commits a batch,
+// with or without a blob. It is used where only the roots and the block range
+// of a commit are needed; no block data is taken from it.
+func (d *Derivation) commitOutline(tx *eth.Transaction, blockNumber uint64) (*BatchInfo, error) {
+	data := tx.Data()
+	batch, matched, err := d.unpackCommitState(data)
+	if !matched {
+		batch, err = d.UnPackData(data)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return d.outlineFromBatch(batch, tx, blockNumber)
+}

@@ -39,7 +39,7 @@ import (
 // Mode is selected at startup via --derivation.verify-mode and is not
 // switchable at runtime.
 
-// fetchBatchInfoOutline pulls the L1 commitBatch tx, decodes its calldata,
+// batchInfoOutlineFromTx decodes the calldata of an L1 commitBatch tx
 // and populates a BatchInfo using only the calldata + tx blob hashes -- no
 // beacon blob fetch. Returned BatchInfo is sufficient for
 // verifyBatchContentLocal and verifyBatchRoots.
@@ -50,16 +50,6 @@ import (
 // batches (calldata BlockContexts + V1 blob encoding) are not handled here
 // -- they only exist on historical batches that have long since been
 // finalized.
-func (d *Derivation) fetchBatchInfoOutline(ctx context.Context, txHash common.Hash, blockNumber uint64) (*BatchInfo, error) {
-	tx, err := d.fetchCommitTx(ctx, txHash)
-	if err != nil {
-		return nil, err
-	}
-	return d.batchInfoOutlineFromTx(tx, blockNumber)
-}
-
-// batchInfoOutlineFromTx is fetchBatchInfoOutline for an already fetched
-// commit transaction.
 func (d *Derivation) batchInfoOutlineFromTx(tx *eth.Transaction, blockNumber uint64) (*BatchInfo, error) {
 	batch, err := d.UnPackData(tx.Data())
 	if err != nil {

@@ -61,7 +61,6 @@ func newDiscardMetrics() *Metrics {
 		L1ReorgResetTotal:          discard.NewCounter(),
 		TagInvariantViolationTotal: discard.NewCounter(),
 		FirstDivergentBatchIndex:   discard.NewGauge(),
-		DivergentBatchCount:        discard.NewGauge(),
 	}
 }
 
