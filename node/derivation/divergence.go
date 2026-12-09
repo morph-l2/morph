@@ -59,6 +59,12 @@ type divergenceWatch struct {
 	// nextL1Block is the next L1 block to scan. While held is set it is the
 	// block of the held commit, so the walk resumes right there.
 	nextL1Block uint64
+	// nextBatchIndex is the next batch whose commit the walk has to verify:
+	// every open commit below it has roots that match the local chain. It
+	// equals held.BatchIndex while held is set. It also stays put while the
+	// walk waits for a reverted batch to be committed again, and while the
+	// commit of that batch cannot be judged yet.
+	nextBatchIndex uint64
 	// held is the commit the watch is stopped on: the first divergent batch
 	// that can be challenged. nil when there is none.
 	held *DivergentBatch
@@ -73,6 +79,9 @@ type divergenceWatch struct {
 func (d *Derivation) watchDivergentBatch(ctx context.Context) {
 	if err := d.advanceDivergenceWatch(ctx); err != nil {
 		d.logger.Error("divergent batch watch: round not completed; will retry next poll", "err", err)
+	}
+	if d.divergence.started {
+		d.metrics.SetNextUnverifiedBatchIndex(d.divergence.nextBatchIndex)
 	}
 	held := d.divergence.held
 	if held == nil {
@@ -124,7 +133,12 @@ func (d *Derivation) advanceDivergenceWatch(ctx context.Context) error {
 			return err
 		}
 		w.nextL1Block = start
+		w.nextBatchIndex = lastFinalized + 1
 		w.started = true
+	}
+	if w.nextBatchIndex <= lastFinalized {
+		// Finalized batches are behind the walk, verified or not.
+		w.nextBatchIndex = lastFinalized + 1
 	}
 
 	for from := w.nextL1Block; from <= confirmedL1; {
@@ -140,18 +154,26 @@ func (d *Derivation) advanceDivergenceWatch(ctx context.Context) error {
 			return fmt.Errorf("fetch CommitBatch logs in [%d, %d]: %w", from, to, err)
 		}
 		for _, lg := range logs {
-			divergent, err := d.checkCommitRoots(ctx, opts, lg, lastFinalized)
+			batchIndex, open, divergent, err := d.checkCommitRoots(ctx, opts, lg, lastFinalized)
 			if err != nil {
 				// Resume from this block: no commit is passed over without
 				// a verdict.
 				w.nextL1Block = lg.BlockNumber
+				if open {
+					w.nextBatchIndex = batchIndex
+				}
 				return fmt.Errorf("check commit %s in L1 block %d: %w", lg.TxHash.Hex(), lg.BlockNumber, err)
+			}
+			if !open {
+				continue
 			}
 			if divergent != nil {
 				w.held = divergent
 				w.nextL1Block = lg.BlockNumber
+				w.nextBatchIndex = batchIndex
 				return nil
 			}
+			w.nextBatchIndex = batchIndex + 1
 		}
 		from = to + 1
 		w.nextL1Block = from
@@ -173,65 +195,65 @@ func (d *Derivation) commitIsOpen(opts *bind.CallOpts, batchIndex uint64, batchH
 	return common.Hash(onChain) == batchHash, nil
 }
 
-// checkCommitRoots judges one CommitBatch log. It returns a DivergentBatch
-// when the commit is open to a challenge and its roots differ from the local
-// chain, and nil when the commit is fine or not relevant: finalized, reverted,
-// at or below baseHeight, or not a batch commit this node can decode.
+// checkCommitRoots judges one CommitBatch log.
+//
+// open is false when the commit is not open to a challenge -- it is
+// finalized or was reverted -- and the walk simply passes it. For an open
+// commit, divergent is set when its roots differ from the local chain and
+// nil when it is fine or exempt (at or below baseHeight, or calldata this
+// node cannot decode).
 //
 // An error means no verdict could be reached this round (an RPC failed, or
 // the local chain has not reached the batch yet). The caller retries.
-func (d *Derivation) checkCommitRoots(ctx context.Context, opts *bind.CallOpts, lg eth.Log, lastFinalized uint64) (*DivergentBatch, error) {
+func (d *Derivation) checkCommitRoots(ctx context.Context, opts *bind.CallOpts, lg eth.Log, lastFinalized uint64) (batchIndex uint64, open bool, divergent *DivergentBatch, err error) {
 	if len(lg.Topics) < 3 || !lg.Topics[1].Big().IsUint64() {
 		// CommitBatch(uint256 indexed batchIndex, bytes32 indexed batchHash).
-		return nil, nil
+		return 0, false, nil, nil
 	}
-	batchIndex := lg.Topics[1].Big().Uint64()
+	batchIndex = lg.Topics[1].Big().Uint64()
 	batchHash := lg.Topics[2]
-	open, err := d.commitIsOpen(opts, batchIndex, batchHash, lastFinalized)
-	if err != nil {
-		return nil, err
-	}
-	if !open {
-		return nil, nil
+	open, err = d.commitIsOpen(opts, batchIndex, batchHash, lastFinalized)
+	if err != nil || !open {
+		return batchIndex, false, nil, err
 	}
 
 	tx, err := d.fetchCommitTx(ctx, lg.TxHash)
 	if err != nil {
-		return nil, fmt.Errorf("fetch commit tx: %w", err)
+		return batchIndex, true, nil, fmt.Errorf("fetch commit tx: %w", err)
 	}
 	outline, err := d.commitOutline(tx, lg.BlockNumber)
 	if err != nil {
 		if errors.Is(err, types.ErrNotCommitBatchTx) {
 			d.logger.Info("divergent batch watch: commit with unsupported calldata skipped",
 				"batchIndex", batchIndex, "txHash", lg.TxHash)
-			return nil, nil
+			return batchIndex, true, nil, nil
 		}
-		return nil, fmt.Errorf("decode commit calldata: %w", err)
+		return batchIndex, true, nil, fmt.Errorf("decode commit calldata: %w", err)
 	}
 	if outline.lastBlockNumber == 0 || outline.lastBlockNumber <= d.baseHeight {
 		// lastBlockNumber is absent from legacy calldata, which only exists
 		// on long-finalized batches. Blocks at or below baseHeight are not
 		// verified anywhere in derivation.
-		return nil, nil
+		return batchIndex, true, nil, nil
 	}
 
 	lastHeader, err := d.l2Client.HeaderByNumber(ctx, new(big.Int).SetUint64(outline.lastBlockNumber))
 	if err != nil && !errors.Is(err, ethereum.NotFound) {
-		return nil, fmt.Errorf("read local header %d: %w", outline.lastBlockNumber, err)
+		return batchIndex, true, nil, fmt.Errorf("read local header %d: %w", outline.lastBlockNumber, err)
 	}
 	if lastHeader == nil {
-		return nil, fmt.Errorf("local chain has not reached L2 block %d of batch %d yet", outline.lastBlockNumber, batchIndex)
+		return batchIndex, true, nil, fmt.Errorf("local chain has not reached L2 block %d of batch %d yet", outline.lastBlockNumber, batchIndex)
 	}
 
 	err = d.verifyBatchRoots(outline, lastHeader)
 	if err == nil {
-		return nil, nil
+		return batchIndex, true, nil, nil
 	}
 	var divergence *batchRootDivergence
 	if !errors.As(err, &divergence) {
-		return nil, err
+		return batchIndex, true, nil, err
 	}
-	return &DivergentBatch{
+	return batchIndex, true, &DivergentBatch{
 		BatchIndex:          batchIndex,
 		BatchHash:           batchHash,
 		TxHash:              lg.TxHash,

@@ -206,6 +206,12 @@ func (api *recommitTestEthAPI) revertFrom(batchIndex uint64) {
 	api.lastCommitted = batchIndex - 1
 }
 
+func (api *recommitTestEthAPI) setL1Head(head uint64) {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	api.l1Head = head
+}
+
 func (api *recommitTestEthAPI) setLastFinalized(batchIndex uint64) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
@@ -561,6 +567,7 @@ func TestDivergentWatchStopsOnFirstDivergentBatch(t *testing.T) {
 
 	env.requireHeldBatch(t, 8)
 	require.Equal(t, uint64(14), env.d.divergence.nextL1Block, "the walk waits on the held commit")
+	require.Equal(t, uint64(8), env.d.divergence.nextBatchIndex)
 }
 
 // Once the held batch is reverted the watch moves on. The recommits further
@@ -703,4 +710,75 @@ func TestDerivationBlockRecommitDoesNotMoveSafeBackwards(t *testing.T) {
 	safeHash, safeNum := env.d.tagAdvancer.Safe()
 	require.Equal(t, ahead.Hash(), safeHash)
 	require.Equal(t, recommitTestLastBlock+8, safeNum)
+}
+
+// nextBatchIndex is where the watch stands, in batch indexes. It is the batch
+// reported while one is held, and it tells the other states apart: moving,
+// waiting for a recommit, and unable to judge the next commit.
+func TestDivergentWatchPosition(t *testing.T) {
+	t.Run("moves past commits that match", func(t *testing.T) {
+		env := newRecommitTestEnv(t, VerifyModeLayer1)
+		env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
+		env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
+
+		env.poll()
+
+		require.Nil(t, env.held())
+		require.Equal(t, uint64(9), env.d.divergence.nextBatchIndex)
+	})
+
+	t.Run("stands on the divergent batch and equals the reported one", func(t *testing.T) {
+		env := newRecommitTestEnv(t, VerifyModeLayer1)
+		env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
+		env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+		env.commit(t, 16, 9, common.HexToHash("0x3333"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
+
+		env.poll()
+
+		env.requireHeldBatch(t, 8)
+		require.Equal(t, env.held().BatchIndex, env.d.divergence.nextBatchIndex)
+	})
+
+	t.Run("stays while the reverted batch is not committed again, then moves on", func(t *testing.T) {
+		env := newRecommitTestEnv(t, VerifyModeLayer1)
+		env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+		env.poll()
+
+		env.api.revertFrom(7)
+		env.poll()
+		require.Nil(t, env.held(), "nothing to challenge")
+		require.Equal(t, uint64(7), env.d.divergence.nextBatchIndex, "batch 7 is still to be verified")
+
+		// The recommit lands in a new L1 block, above what the walk has seen.
+		env.api.setL1Head(120)
+		env.commit(t, 105, 7, common.HexToHash("0x7777"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
+		env.poll()
+		require.Nil(t, env.held())
+		require.Equal(t, uint64(8), env.d.divergence.nextBatchIndex)
+	})
+
+	t.Run("stays on a commit it cannot judge, without reporting it", func(t *testing.T) {
+		env := newRecommitTestEnv(t, VerifyModeLocal)
+		env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestLocalRoot, recommitTestLocalWithdrawal)
+		env.commit(t, 14, 8, common.HexToHash("0x2222"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+		env.api.setWithdrawalFails(true)
+
+		env.poll()
+
+		require.Nil(t, env.held())
+		require.Equal(t, uint64(7), env.d.divergence.nextBatchIndex)
+	})
+
+	t.Run("steps over a batch that was finalized without a challenge", func(t *testing.T) {
+		env := newRecommitTestEnv(t, VerifyModeLayer1)
+		env.commit(t, 12, 7, common.HexToHash("0x1111"), recommitTestWrongRoot, recommitTestLocalWithdrawal)
+		env.poll()
+		require.Equal(t, uint64(7), env.d.divergence.nextBatchIndex)
+
+		env.api.setLastFinalized(7)
+		env.poll()
+
+		require.Nil(t, env.held())
+		require.Equal(t, uint64(8), env.d.divergence.nextBatchIndex)
+	})
 }

@@ -43,6 +43,14 @@ type Metrics struct {
 	// and is not finalized -- the batch to challenge. 0 means none. Unlike
 	// BatchStatus it does not clear when a later batch verifies.
 	FirstDivergentBatchIndex metrics.Gauge
+	// NextUnverifiedBatchIndex is where the divergent batch watch stands:
+	// the next batch whose commit it has to verify. Every open commit below
+	// it has roots that match the local chain. It equals
+	// FirstDivergentBatchIndex while that one is set. When
+	// FirstDivergentBatchIndex is 0 and this gauge stops moving while L1
+	// has commits at or above it (LatestBatchIndex), the watch cannot judge
+	// that commit; when L1 has none, it is waiting for the next commit.
+	NextUnverifiedBatchIndex metrics.Gauge
 
 	// BeaconRequestFailure counts beacons that failed to serve blob sidecars
 	// (unreachable, non-200, or an incomplete/empty result), labeled by
@@ -141,6 +149,12 @@ func PrometheusMetrics(namespace string, labelsAndValues ...string) *Metrics {
 			Name:      "first_divergent_batch_index",
 			Help:      "First batch whose committed roots on L1 differ from the local chain and that is still committed and not finalized (the batch to challenge); 0 when there is none.",
 		}, labels).With(labelsAndValues...),
+		NextUnverifiedBatchIndex: prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: metricsSubsystem,
+			Name:      "next_unverified_batch_index",
+			Help:      "Next batch whose committed roots on L1 still have to be verified against the local chain; every open commit below it matches. Equals first_divergent_batch_index while that is set.",
+		}, labels).With(labelsAndValues...),
 		// The endpoint label is bound per-increment in IncBeaconRequestFailure,
 		// so it is declared here rather than pre-bound via With.
 		BeaconRequestFailure: prometheus.NewCounterFrom(stdprometheus.CounterOpts{
@@ -198,6 +212,10 @@ func (m *Metrics) SetFinalizedL2BlockNumber(n uint64) {
 
 func (m *Metrics) IncL1ReorgReset() {
 	m.L1ReorgResetTotal.Add(1)
+}
+
+func (m *Metrics) SetNextUnverifiedBatchIndex(batchIndex uint64) {
+	m.NextUnverifiedBatchIndex.Set(float64(batchIndex))
 }
 
 func (m *Metrics) SetFirstDivergentBatchIndex(batchIndex uint64) {

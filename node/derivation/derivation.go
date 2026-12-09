@@ -533,8 +533,6 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			// MessageRoot RPC error) must not be reported as divergence.
 			if errors.Is(err, ErrBatchVerifyDivergence) {
 				d.metrics.SetBatchStatus(stateException)
-			}
-			if errors.Is(err, ErrBatchVerifyDivergence) {
 				// The commit on L1 carries wrong roots. The blocks are fixed
 				// by the blob and are not in question, so derivation goes on
 				// in every mode. Which batch to challenge is reported by the
@@ -567,8 +565,8 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 		}
 
 		// SPEC-005 section 4.7.3: a content-verified batch advances safe.
-		// Regular nodes treat root verification as an observational check;
-		// layer1 validator nodes enforce it above.
+		// Safe depends on block content only. Diverging roots do not hold it
+		// back in either mode; they are reported by the divergent batch watch.
 		d.tagAdvancer.advanceSafe(d.ctx, batchInfo.batchIndex, lastHeader)
 	}
 
