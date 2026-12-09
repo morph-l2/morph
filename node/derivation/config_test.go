@@ -116,6 +116,50 @@ func TestMetricsPort_RejectsOutOfRange(t *testing.T) {
 	}
 }
 
+func TestBatchRetentionBlocks(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		values map[string]string
+		want   uint64
+	}{
+		{name: "unset uses the default", want: DefaultBatchRetentionBlocks},
+		{name: "explicit value", values: map[string]string{flags.DerivationBatchRetentionBlocks.Name: "600"}, want: 600},
+		{name: "zero falls back to the default", values: map[string]string{flags.DerivationBatchRetentionBlocks.Name: "0"}, want: DefaultBatchRetentionBlocks},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if err := cfg.SetCliContext(newVerifyModeTestContext(t, test.values)); err != nil {
+				t.Fatalf("SetCliContext: %v", err)
+			}
+			if cfg.BatchRetentionBlocks != test.want {
+				t.Fatalf("BatchRetentionBlocks = %d, want %d", cfg.BatchRetentionBlocks, test.want)
+			}
+		})
+	}
+}
+
+func TestResetL1Height(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		values map[string]string
+		want   uint64
+	}{
+		{name: "unset", want: 0},
+		{name: "zero is the same as unset", values: map[string]string{flags.DerivationResetL1Height.Name: "0"}, want: 0},
+		{name: "explicit height", values: map[string]string{flags.DerivationResetL1Height.Name: "4078920"}, want: 4078920},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if err := cfg.SetCliContext(newVerifyModeTestContext(t, test.values)); err != nil {
+				t.Fatalf("SetCliContext: %v", err)
+			}
+			if cfg.ResetL1Height != test.want {
+				t.Fatalf("ResetL1Height = %d, want %d", cfg.ResetL1Height, test.want)
+			}
+		})
+	}
+}
+
 func TestBeaconRpcList(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -153,6 +197,8 @@ func newVerifyModeTestContext(t *testing.T, values map[string]string) *cli.Conte
 		flags.LegacyValidatorMode,
 		flags.DerivationVerifyMode,
 		flags.MetricsPort,
+		flags.DerivationBatchRetentionBlocks,
+		flags.DerivationResetL1Height,
 		flags.L1BeaconAddr,
 		flags.L2EngineJWTSecret,
 	} {

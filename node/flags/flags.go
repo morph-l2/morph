@@ -328,6 +328,19 @@ var (
 		EnvVar: prefixEnvVar("DERIVATION_REORG_CHECK_DEPTH"),
 		Value:  64,
 	}
+
+	DerivationBatchRetentionBlocks = cli.Uint64Flag{
+		Name:   "derivation.batch-retention-blocks",
+		Usage:  "Keep records of the most recently derived batches covering at least this many L2 blocks (layer1 verify mode). When the L2 execution client restarts with a head below what was already derived, derivation rewinds its L1 cursor to the recorded batch holding the first missing block and derives it again. Should exceed the number of blocks the execution client can lose on an unclean stop; a larger loss is not recovered automatically and needs --derivation.reset-l1-height. Default 128.",
+		EnvVar: prefixEnvVar("DERIVATION_BATCH_RETENTION_BLOCKS"),
+		Value:  128,
+	}
+
+	DerivationResetL1Height = cli.Uint64Flag{
+		Name:   "derivation.reset-l1-height",
+		Usage:  "One-off manual recovery: at startup, overwrite the persisted derivation L1 cursor with this height, so derivation scans L1 again from the next block. Blocks the execution client already has are skipped. Remove the flag after the node has started with it; while it stays set, every restart resets the cursor again. 0 (the default) does nothing.",
+		EnvVar: prefixEnvVar("DERIVATION_RESET_L1_HEIGHT"),
+	}
 	// Logger
 	LogLevel = &cli.StringFlag{
 		Name:   "log.level",
@@ -420,6 +433,8 @@ var Flags = []cli.Flag{
 	DerivationConfirmations,
 	DerivationVerifyMode,
 	DerivationReorgCheckDepth,
+	DerivationBatchRetentionBlocks,
+	DerivationResetL1Height,
 	L1BeaconAddr,
 
 	// L1 Sequencer options

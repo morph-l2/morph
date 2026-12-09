@@ -54,3 +54,26 @@ func TestSyncedL1Messages(t *testing.T) {
 	msg = db.ReadL1MessageByIndex(200)
 	require.Nil(t, msg)
 }
+
+func TestDerivationProgress(t *testing.T) {
+	db := NewMemoryStore()
+	require.Nil(t, db.ReadDerivationBatches())
+
+	batches := []*DerivationBatch{
+		{L1BlockNumber: 10, BatchIndex: 1, FirstBlockNumber: 1, LastBlockNumber: 50},
+		{L1BlockNumber: 20, BatchIndex: 2, FirstBlockNumber: 51, LastBlockNumber: 100},
+	}
+	db.WriteDerivationProgress(25, batches)
+	require.EqualValues(t, 25, *db.ReadLatestDerivationL1Height())
+	require.Equal(t, batches, db.ReadDerivationBatches())
+
+	// The records are replaced, not appended, and an empty list round-trips.
+	db.WriteDerivationProgress(9, nil)
+	require.EqualValues(t, 9, *db.ReadLatestDerivationL1Height())
+	require.Empty(t, db.ReadDerivationBatches())
+
+	// Moving the cursor alone leaves the records in place.
+	db.WriteDerivationProgress(25, batches[:1])
+	db.WriteLatestDerivationL1Height(30)
+	require.Equal(t, batches[:1], db.ReadDerivationBatches())
+}

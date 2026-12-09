@@ -28,6 +28,7 @@ const selectorCursorTestL1Height = uint64(42)
 type selectorCursorTestDB struct {
 	latestDerivation *uint64
 	derivationBlocks map[uint64]*nodedb.DerivationL1Block
+	batches          []*nodedb.DerivationBatch
 }
 
 func newSelectorCursorTestDB() *selectorCursorTestDB {
@@ -72,6 +73,15 @@ func (db *selectorCursorTestDB) DeleteDerivationL1BlocksFrom(height uint64) {
 			delete(db.derivationBlocks, number)
 		}
 	}
+}
+
+func (db *selectorCursorTestDB) ReadDerivationBatches() []*nodedb.DerivationBatch {
+	return append([]*nodedb.DerivationBatch(nil), db.batches...)
+}
+
+func (db *selectorCursorTestDB) WriteDerivationProgress(l1Height uint64, batches []*nodedb.DerivationBatch) {
+	db.batches = append([]*nodedb.DerivationBatch(nil), batches...)
+	db.WriteLatestDerivationL1Height(l1Height)
 }
 
 func (*selectorCursorTestDB) ReadLatestSyncedL1Height() *uint64 { return nil }
