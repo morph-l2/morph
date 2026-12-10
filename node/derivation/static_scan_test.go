@@ -33,7 +33,7 @@ func walkNodeRepoSourceFiles(t *testing.T) (string, []string) {
 			// Skip vendored / test-fixtures dirs if any; nothing matches today
 			// but cheap to keep the door closed.
 			name := d.Name()
-			if name == "node_modules" || name == "vendor" || name == "ops-morph" {
+			if name == "node_modules" || name == "vendor" {
 				return filepath.SkipDir
 			}
 			return nil
