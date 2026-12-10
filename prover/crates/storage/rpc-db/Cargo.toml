@@ -2,11 +2,8 @@
 name = "prover-storage-rpc"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
-authors.workspace = true
 license.workspace = true
-homepage.workspace = true
-repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
@@ -18,16 +15,18 @@ alloy-primitives = { workspace = true, features = [
     "map-foldhash",
 ] }
 prover-primitives = { workspace = true }
-prover-mpt = { workspace = true }
+prover-state = { workspace = true }
+morph-primitives = { workspace = true }
 alloy-rpc-types = { workspace = true }
 alloy-rpc-types-debug = { workspace = true }
 alloy-transport = { workspace = true }
 alloy-provider = { workspace = true }
 alloy-consensus = { workspace = true }
+alloy-rlp = { workspace = true }
 reth-storage-errors = { workspace = true }
 async-trait = { workspace = true }
-reth-trie = { workspace = true }
-reth-primitives-traits = { workspace = true }
+alloy-trie = { workspace = true }
+prover-storage-witness = { workspace = true }
 revm = { workspace = true, features = ["serde", "bn"] }
 log = { workspace = true }
 

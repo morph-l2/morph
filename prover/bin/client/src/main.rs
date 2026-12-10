@@ -4,9 +4,8 @@ sp1_zkvm::entrypoint!(main);
 use prover_executor_client::{types::input::ExecutorInput, verify};
 
 pub fn main() {
-    // Read the input.
-    let x = sp1_zkvm::io::read::<String>();
-    let input: ExecutorInput = serde_json::from_str(&x).unwrap();
+    // Read the input (bincode encoded by `SP1Stdin::write`).
+    let input = sp1_zkvm::io::read::<ExecutorInput>();
 
     // Execute the block.
     let pi_hash = verify(input).unwrap();

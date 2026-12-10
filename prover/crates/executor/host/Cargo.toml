@@ -1,8 +1,9 @@
 [package]
 name = "prover-executor-host"
-homepage = "https://github.com/morph-l2/morph/tree/main/prover"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 morph-da-encoder-core = { workspace = true }
@@ -12,17 +13,18 @@ prover-primitives = { workspace = true }
 prover-executor-client = { workspace = true }
 prover-storage-rpc = { workspace = true }
 prover-executor-core.workspace = true
-prover-mpt = { workspace = true }
+prover-state = { workspace = true, features = ["revm"] }
 revm = { workspace = true }
 alloy-provider = { workspace = true }
 alloy-network = { workspace = true }
 alloy-rpc-types = { workspace = true }
 alloy-rpc-types-debug = { workspace = true }
 alloy-primitives = { workspace = true }
-reth-trie.workspace = true
+alloy-consensus.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 log = { workspace = true }
-
-[dev-dependencies]
+morph-rpc = { workspace = true }
+morph-primitives.workspace = true
+futures = { workspace = true }
 tokio = { workspace = true }
