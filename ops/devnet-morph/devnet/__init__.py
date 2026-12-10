@@ -23,21 +23,6 @@ parser.add_argument('--polyrepo-dir', help='Directory of the polyrepo', default=
 parser.add_argument('--only-l1', help='Only bootstrap l1 geth', action="store_true")
 parser.add_argument('--execution-client', choices=('geth', 'reth'), default='geth',
                     help='L2 execution client implementation to run')
-parser.add_argument('--sequencer-private-key',
-                    default=os.environ.get(
-                        'SEQUENCER_PRIVATE_KEY',
-                        '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
-                    ),
-                    help='Private key used by the single devnet sequencer')
-parser.add_argument('--sequencer-address',
-                    default=os.environ.get(
-                        'HA_SEQUENCER_ADDR',
-                        '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
-                    ),
-                    help='L1Sequencer address expected to match --sequencer-private-key')
-parser.add_argument('--sequencer-upgrade-offset-seconds', type=int,
-                    default=int(os.environ.get('SEQUENCER_UPGRADE_OFFSET_SECONDS', '0')),
-                    help='Seconds from now before single-sequencer mode activates')
 parser.add_argument('--deployer-private-key',
                     default=os.environ.get(
                         'DEPLOYER_PRIVATE_KEY',
@@ -49,10 +34,7 @@ parser.add_argument('--batch-submitter-private-key',
                         'BATCH_SUBMITTER_PRIVATE_KEY',
                         '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d',
                     ),
-                    help='Private key for the devnet batch submitter; kept separate from the block sequencer')
-parser.add_argument('--cluster', action="store_true",
-                    default=os.environ.get('DEVNET_CLUSTER', '').lower() in ('1', 'true', 'yes'),
-                    help='Start an HA sequencer cluster instead of making node-0 the sequencer')
+                    help='Private key for the devnet batch submitter')
 # parser.add_argument('--deploy', help='Whether the contracts should be predeployed or deployed', action="store_true")
 parser.add_argument('--debugccc', help='Whether set the debug log level for ccc', action="store_true")
 
@@ -63,23 +45,11 @@ ETH = GWEI * GWEI
 LEGACY_GENESIS_L1_STAKING_PROXY = '0x000000000000000000000000000000000000dEaD'
 
 
-def compose_file_args(execution_client, cluster=False):
+def compose_file_args(execution_client):
     """Return docker-compose -f flags for the chosen L2 execution client."""
     args = ['-f', 'docker-compose-devnet.yml']
-    # The cluster topology comes before the execution-client override so that
-    # the reth files get the last word on the ha-el-* image, entrypoint and
-    # command. Later -f files win, so reversing these two leaves the cluster
-    # nodes on geth even when reth was requested.
-    if cluster:
-        args.extend(['-f', 'docker-compose-cluster.yml'])
     if execution_client == 'reth':
         args.extend(['-f', 'docker-compose-reth.yml'])
-        # The ha-el-* reth overrides sit in their own file: compose starts any
-        # service a later -f file introduces, so parking them in
-        # docker-compose-reth.yml started them in the non-cluster devnet too,
-        # without the mounts that only the cluster file supplies.
-        if cluster:
-            args.extend(['-f', 'docker-compose-cluster-reth.yml'])
     return args
 
 
@@ -290,14 +260,6 @@ def devnet_deploy(paths, args):
         addresses[d['name']] = d['address']
     log.info('Passing L1 contracts address:', addresses)
 
-    configure_l1_sequencer(paths, args, addresses, deploy_config)
-    sequencer_upgrade_time = int((time.time() + args.sequencer_upgrade_offset_seconds) * 1000)
-    active_sequencer_private_key = '' if args.cluster else args.sequencer_private_key
-    log.info(
-        f'Single sequencer mode enabled: sequencer={args.sequencer_address}, cluster={args.cluster}, '
-        f'upgrade_time_ms={sequencer_upgrade_time}, '
-        f'upgrade_offset_seconds={args.sequencer_upgrade_offset_seconds}')
-
     rust_log_level = 'info'
     if args.debugccc:
         rust_log_level = 'debug'
@@ -321,11 +283,10 @@ def devnet_deploy(paths, args):
         env_data['RUST_LOG'] = rust_log_level
         env_data.pop('Proxy__L1Staking', None)
         env_data.pop('MORPH_L1STAKING', None)
-        env_data['L1_SEQUENCER_CONTRACT'] = addresses.get('Proxy__L1Sequencer', '')
-        env_data['SEQUENCER_PRIVATE_KEY'] = args.sequencer_private_key
-        env_data['ACTIVE_SEQUENCER_PRIVATE_KEY'] = active_sequencer_private_key
-        env_data['HA_SEQUENCER_ADDR'] = args.sequencer_address
-        env_data['SEQUENCER_UPGRADE_TIME'] = str(sequencer_upgrade_time)
+        # Left behind by the single-sequencer devnet; the validators need none of them.
+        for stale in ('L1_SEQUENCER_CONTRACT', 'SEQUENCER_PRIVATE_KEY', 'ACTIVE_SEQUENCER_PRIVATE_KEY',
+                      'HA_SEQUENCER_ADDR', 'SEQUENCER_UPGRADE_TIME'):
+            env_data.pop(stale, None)
         envfile.seek(0)
         for key, value in env_data.items():
             envfile.write(f'{key}={value}\n')
@@ -336,7 +297,7 @@ def devnet_deploy(paths, args):
 
 
 
-    run_command(['docker', 'compose', *compose_file_args(args.execution_client, args.cluster), 'up', '-d'], cwd=paths.ops_dir,
+    run_command(['docker', 'compose', *compose_file_args(args.execution_client), 'up', '-d'], cwd=paths.ops_dir,
                 env={
                     'MORPH_PORTAL': addresses['Proxy__L1MessageQueueWithGasPriceOracle'],
                     'MORPH_ROLLUP': addresses['Proxy__Rollup'],
@@ -350,10 +311,6 @@ def devnet_deploy(paths, args):
                     'GENESIS_FILE_PATH': '/genesis.json',
                     'L1_ETH_RPC': 'http://layer1-el:8545',
                     'L1_BEACON_CHAIN_RPC': 'http://layer1-cl:4000',
-                    'L1_SEQUENCER_CONTRACT': addresses.get('Proxy__L1Sequencer', ''),
-                    'SEQUENCER_PRIVATE_KEY': args.sequencer_private_key,
-                    'ACTIVE_SEQUENCER_PRIVATE_KEY': active_sequencer_private_key,
-                    'SEQUENCER_UPGRADE_TIME': str(sequencer_upgrade_time),
                 })
     wait_up(8545)
     wait_for_rpc_server('127.0.0.1:8545')
@@ -379,48 +336,6 @@ def fund_challenger(paths, args):
         ], env={}, cwd=paths.contracts_dir)
 
 
-def configure_l1_sequencer(paths, args, addresses, deploy_config):
-    """Register the devnet's single sequencer in L1Sequencer before starting L2."""
-    l1_sequencer_addr = addresses.get('Proxy__L1Sequencer', '')
-    if not l1_sequencer_addr:
-        raise RuntimeError('Proxy__L1Sequencer missing from deployment output')
-
-    expected_addr = args.sequencer_address.lower()
-    derived = run_command_capture_output([
-        'cast', 'wallet', 'address',
-        '--private-key', args.sequencer_private_key,
-    ], cwd=paths.contracts_dir)
-    actual_addr = derived.stdout.strip().lower()
-    if actual_addr != expected_addr:
-        raise RuntimeError(
-            f'sequencer private key derives {derived.stdout.strip()}, expected {args.sequencer_address}')
-
-    owner = run_command_capture_output([
-        'cast', 'call', l1_sequencer_addr,
-        'owner()(address)',
-        '--rpc-url', 'http://127.0.0.1:9545',
-    ], cwd=paths.contracts_dir).stdout.strip().lower()
-    deployer = run_command_capture_output([
-        'cast', 'wallet', 'address',
-        '--private-key', args.deployer_private_key,
-    ], cwd=paths.contracts_dir).stdout.strip().lower()
-    if deployer != owner:
-        raise RuntimeError(
-            f'deployer private key derives {deployer}, but L1Sequencer owner is {owner}')
-
-    log.info(f'Setting first L1Sequencer: sequencer={args.sequencer_address} (active from block 0)')
-    run_command([
-        'cast', 'send', l1_sequencer_addr,
-        'setFirstSequencer(address)',
-        args.sequencer_address,
-        '--rpc-url', 'http://127.0.0.1:9545',
-        '--private-key', args.deployer_private_key,
-    ], cwd=paths.contracts_dir)
-
-    latest_l1_block = eth_blockNumber('127.0.0.1:9545') or 1
-    wait_for_l1_finalized(latest_l1_block)
-
-
 def wait_for_rpc_server(url):
     """Block until the JSON-RPC server at url answers an eth_chainId call successfully."""
     log.info(f'Waiting for RPC server at {url}')
@@ -440,19 +355,6 @@ def wait_for_rpc_server(url):
         except Exception as e:
             log.info(f'Waiting for RPC server at {url}')
             time.sleep(1)
-
-
-def wait_for_l1_finalized(min_block, retries=120, wait_secs=3):
-    """Wait until the local L1 finalized tag reaches min_block."""
-    for _ in range(retries):
-        finalized = eth_block_by_number('127.0.0.1:9545', 'finalized')
-        if finalized is not None and finalized >= min_block:
-            log.info(f'L1 finalized block {finalized} reached target {min_block}')
-            return
-        log.info(f'Waiting for L1 finalized block >= {min_block} (current: {finalized})')
-        time.sleep(wait_secs)
-
-    raise RuntimeError(f'Timeout waiting for L1 finalized block >= {min_block}')
 
 
 def run_command(args, check=True, shell=False, cwd=None, env=None, output=None):

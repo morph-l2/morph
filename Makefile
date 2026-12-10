@@ -133,14 +133,9 @@ go-ubuntu-builder:
 	fi
 .PHONY: go-ubuntu-builder
 
-################## devnet 2 nodes ####################
+################## devnet 4 validators ####################
 
 EXECUTION_CLIENT ?= geth
-DEVNET_CLUSTER ?= false
-DEVNET_CLUSTER_ENABLED := $(filter true 1 yes,$(DEVNET_CLUSTER))
-DEVNET_SEQUENCER_PRIVATE_KEY ?= 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
-DEVNET_SEQUENCER_ADDRESS ?= 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-DEVNET_SEQUENCER_UPGRADE_OFFSET_SECONDS ?= 0
 MORPH_RETH_BUILD_FROM_SOURCE ?= false
 ifeq ($(MORPH_RETH_BUILD_FROM_SOURCE),true)
 MORPH_RETH_IMAGE ?= morph-reth:latest
@@ -160,25 +155,12 @@ export MORPH_RETH_RUSTFLAGS
 export MORPH_RETH_DOCKER_TARGET
 export MORPH_RETH_ENTRYPOINT
 DEVNET_COMPOSE_FILES := -f docker-compose-devnet.yml
-DEVNET_CLEAN_COMPOSE_FILES := -f docker-compose-devnet.yml -f docker-compose-cluster.yml -f docker-compose-reth.yml -f docker-compose-cluster-reth.yml
-
-# The cluster topology is layered before the execution-client override, so that
-# the reth files have the last word on the ha-el-* image, entrypoint and
-# command. Swapping these two leaves the cluster nodes running geth even when
-# reth was asked for, because later -f files win.
-ifneq ($(DEVNET_CLUSTER_ENABLED),)
-DEVNET_COMPOSE_FILES += -f docker-compose-cluster.yml
-endif
+DEVNET_CLEAN_COMPOSE_FILES := -f docker-compose-devnet.yml -f docker-compose-reth.yml
 
 ifeq ($(EXECUTION_CLIENT),geth)
 DEVNET_EXECUTION_DEPS := submodules
 else ifeq ($(EXECUTION_CLIENT),reth)
 DEVNET_COMPOSE_FILES += -f docker-compose-reth.yml
-# The ha-el-* reth overrides are kept out of docker-compose-reth.yml because
-# compose starts any service a later -f file introduces, cluster or not.
-ifneq ($(DEVNET_CLUSTER_ENABLED),)
-DEVNET_COMPOSE_FILES += -f docker-compose-cluster-reth.yml
-endif
 ifeq ($(MORPH_RETH_BUILD_FROM_SOURCE),true)
 DEVNET_EXECUTION_DEPS := reth
 else
@@ -189,31 +171,15 @@ $(error unsupported EXECUTION_CLIENT "$(EXECUTION_CLIENT)", expected "geth" or "
 endif
 
 devnet-up: $(DEVNET_EXECUTION_DEPS) go-ubuntu-builder
-	python3 ops/devnet-morph/main.py --polyrepo-dir=. --execution-client=$(EXECUTION_CLIENT) \
-		$(if $(DEVNET_CLUSTER_ENABLED),--cluster,) \
-		--sequencer-private-key=$(DEVNET_SEQUENCER_PRIVATE_KEY) \
-		--sequencer-address=$(DEVNET_SEQUENCER_ADDRESS) \
-		--sequencer-upgrade-offset-seconds=$(DEVNET_SEQUENCER_UPGRADE_OFFSET_SECONDS)
+	python3 ops/devnet-morph/main.py --polyrepo-dir=. --execution-client=$(EXECUTION_CLIENT)
 .PHONY: devnet-up
-
-devnet-up-cluster:
-	$(MAKE) devnet-up DEVNET_CLUSTER=true
-.PHONY: devnet-up-cluster
 
 devnet-up-reth:
 	$(MAKE) devnet-up EXECUTION_CLIENT=reth
 .PHONY: devnet-up-reth
 
-devnet-up-cluster-reth:
-	$(MAKE) devnet-up EXECUTION_CLIENT=reth DEVNET_CLUSTER=true
-.PHONY: devnet-up-cluster-reth
-
 devnet-up-debugccc: $(DEVNET_EXECUTION_DEPS) go-ubuntu-builder
-	python3 ops/devnet-morph/main.py --polyrepo-dir=. --execution-client=$(EXECUTION_CLIENT) --debugccc \
-		$(if $(DEVNET_CLUSTER_ENABLED),--cluster,) \
-		--sequencer-private-key=$(DEVNET_SEQUENCER_PRIVATE_KEY) \
-		--sequencer-address=$(DEVNET_SEQUENCER_ADDRESS) \
-		--sequencer-upgrade-offset-seconds=$(DEVNET_SEQUENCER_UPGRADE_OFFSET_SECONDS)
+	python3 ops/devnet-morph/main.py --polyrepo-dir=. --execution-client=$(EXECUTION_CLIENT) --debugccc
 .PHONY: devnet-up-debugccc
 
 devnet-down:

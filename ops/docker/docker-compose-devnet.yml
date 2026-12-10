@@ -104,6 +104,9 @@ services:
     restart: unless-stopped
 
   # ========== L2 Execution Clients ==========
+  # One execution client per validator. They peer with each other
+  # (static-nodes.json) so that a transaction sent to any of them reaches the
+  # pool of whichever validator leads next.
   morph-el-0:
     container_name: morph-el-0
     depends_on:
@@ -125,6 +128,7 @@ services:
       - "${PWD}/jwt-secret.txt:/jwt-secret.txt"
       - "${PWD}/../l2-genesis/.devnet/genesis-l2.json:/genesis.json"
       - "${PWD}/nodekey0:/db/geth/nodekey"
+      - "${PWD}/static-nodes.json:/db/geth/static-nodes.json"
     environment:
       - RUST_LOG=${RUST_LOG}
     entrypoint:
@@ -155,7 +159,59 @@ services:
       - "/bin/bash"
       - "/entrypoint.sh"
 
+  morph-el-2:
+    container_name: morph-el-2
+    depends_on:
+      - morph-el-0
+    image: morph-geth:latest
+    restart: unless-stopped
+    ports:
+      - "8745:8545"
+      - "8746:8546"
+      - "8551"
+      - "6060"
+      - "30303"
+    volumes:
+      - ".devnet/el2:/db"
+      - "${PWD}/jwt-secret.txt:/jwt-secret.txt"
+      - "${PWD}/../l2-genesis/.devnet/genesis-l2.json:/genesis.json"
+      - "${PWD}/nodekey2:/db/geth/nodekey"
+      - "${PWD}/static-nodes.json:/db/geth/static-nodes.json"
+    environment:
+      - RUST_LOG=${RUST_LOG}
+    entrypoint:
+      - "/bin/bash"
+      - "/entrypoint.sh"
+
+  morph-el-3:
+    container_name: morph-el-3
+    depends_on:
+      - morph-el-0
+    image: morph-geth:latest
+    restart: unless-stopped
+    ports:
+      - "8845:8545"
+      - "8846:8546"
+      - "8551"
+      - "6060"
+      - "30303"
+    volumes:
+      - ".devnet/el3:/db"
+      - "${PWD}/jwt-secret.txt:/jwt-secret.txt"
+      - "${PWD}/../l2-genesis/.devnet/genesis-l2.json:/genesis.json"
+      - "${PWD}/nodekey3:/db/geth/nodekey"
+      - "${PWD}/static-nodes.json:/db/geth/static-nodes.json"
+    environment:
+      - RUST_LOG=${RUST_LOG}
+    entrypoint:
+      - "/bin/bash"
+      - "/entrypoint.sh"
+
   # ========== L2 Nodes ==========
+  # Four Alpenglow validators with equal stake. Each finds its validator key
+  # (validator_key.json) and the shared validator set (validators.json) in its
+  # home directory, where ops/devnet-morph/devnet/setup_nodes.py installs them.
+  # Three of the four are enough to keep finalizing blocks.
   node-0:
     container_name: node-0
     depends_on:
@@ -168,8 +224,6 @@ services:
     restart: unless-stopped
     ports:
       - "26656"
-      - "26657:26657"
-      - "26658"
       - "26660"
     environment:
       - MORPH_NODE_L2_ETH_RPC=http://morph-el-0:8545
@@ -181,10 +235,6 @@ services:
       - MORPH_NODE_L1_CONFIRMATIONS=0
       - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
       - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
-      - MORPH_NODE_UPGRADE_BATCH_TIME=${BATCH_UPGRADE_TIME}
-      - MORPH_NODE_L1_SEQUENCER_CONTRACT=${L1_SEQUENCER_CONTRACT}
-      - MORPH_NODE_SEQUENCER_PRIVATE_KEY=${ACTIVE_SEQUENCER_PRIVATE_KEY}
-      - MORPH_NODE_SEQUENCER_UPGRADE_TIME=${SEQUENCER_UPGRADE_TIME:-0}
     volumes:
       - ".devnet/node0:${NODE_DATA_DIR}"
       - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
@@ -203,11 +253,8 @@ services:
     restart: unless-stopped
     ports:
       - "26656"
-      - "26657"
-      - "26658"
       - "26660"
     environment:
-      - EMPTY_BLOCK_DELAY=true
       - MORPH_NODE_L2_ETH_RPC=http://morph-el-1:8545
       - MORPH_NODE_L2_ENGINE_RPC=http://morph-el-1:8551
       - MORPH_NODE_L2_ENGINE_AUTH=${JWT_SECRET_PATH}
@@ -217,12 +264,66 @@ services:
       - MORPH_NODE_L1_CONFIRMATIONS=0
       - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
       - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
-      - MORPH_NODE_UPGRADE_BATCH_TIME=${BATCH_UPGRADE_TIME}
-      - MORPH_NODE_L1_SEQUENCER_CONTRACT=${L1_SEQUENCER_CONTRACT}
-      - MORPH_NODE_SEQUENCER_UPGRADE_TIME=${SEQUENCER_UPGRADE_TIME:-0}
-      - MORPH_NODE_DERIVATION_VERIFY_MODE=layer1
     volumes:
       - ".devnet/node1:${NODE_DATA_DIR}"
+      - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
+    command: >
+      morphnode
+      --home $NODE_DATA_DIR
+
+  node-2:
+    container_name: node-2
+    depends_on:
+      morph-el-2:
+        condition: service_started
+      node-0:
+        condition: service_started
+    image: morph-node:latest
+    restart: unless-stopped
+    ports:
+      - "26656"
+      - "26660"
+    environment:
+      - MORPH_NODE_L2_ETH_RPC=http://morph-el-2:8545
+      - MORPH_NODE_L2_ENGINE_RPC=http://morph-el-2:8551
+      - MORPH_NODE_L2_ENGINE_AUTH=${JWT_SECRET_PATH}
+      - MORPH_NODE_L1_ETH_RPC=${L1_ETH_RPC}
+      - MORPH_NODE_L1_ETH_BEACON_RPC=${L1_BEACON_CHAIN_RPC}
+      - MORPH_NODE_SYNC_DEPOSIT_CONTRACT_ADDRESS=${MORPH_PORTAL:-0x6900000000000000000000000000000000000001}
+      - MORPH_NODE_L1_CONFIRMATIONS=0
+      - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
+      - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
+    volumes:
+      - ".devnet/node2:${NODE_DATA_DIR}"
+      - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
+    command: >
+      morphnode
+      --home $NODE_DATA_DIR
+
+  node-3:
+    container_name: node-3
+    depends_on:
+      morph-el-3:
+        condition: service_started
+      node-0:
+        condition: service_started
+    image: morph-node:latest
+    restart: unless-stopped
+    ports:
+      - "26656"
+      - "26660"
+    environment:
+      - MORPH_NODE_L2_ETH_RPC=http://morph-el-3:8545
+      - MORPH_NODE_L2_ENGINE_RPC=http://morph-el-3:8551
+      - MORPH_NODE_L2_ENGINE_AUTH=${JWT_SECRET_PATH}
+      - MORPH_NODE_L1_ETH_RPC=${L1_ETH_RPC}
+      - MORPH_NODE_L1_ETH_BEACON_RPC=${L1_BEACON_CHAIN_RPC}
+      - MORPH_NODE_SYNC_DEPOSIT_CONTRACT_ADDRESS=${MORPH_PORTAL:-0x6900000000000000000000000000000000000001}
+      - MORPH_NODE_L1_CONFIRMATIONS=0
+      - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
+      - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
+    volumes:
+      - ".devnet/node3:${NODE_DATA_DIR}"
       - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
     command: >
       morphnode

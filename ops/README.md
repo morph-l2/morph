@@ -3,144 +3,102 @@
 All commands run from the repo root. Everything is driven by the `Makefile`; the
 compose files live in `ops/docker/`.
 
-## Launch modes
+## Launch
 
-| Command | L2 nodes | Who produces blocks |
-| --- | --- | --- |
-| `make devnet-up` | `node-0`, `node-1` | `node-0` alone, as single sequencer |
-| `make devnet-up-cluster` | above **+** `ha-node-0/1/2` | the raft leader among `ha-node-0/1/2` |
+| Command | L2 execution client |
+| --- | --- |
+| `make devnet-up` | geth |
+| `make devnet-up-reth` | reth |
 
-Reth instead of geth: `make devnet-up-reth` / `make devnet-up-cluster-reth`.
 L1 only: `make devnet-l1`.
 
 Both bring up L1 (`layer1-el` / `layer1-cl` / `layer1-vc`), deploy the L1
-contracts, generate the L2 genesis, and start `tx-submitter-0` plus
-`gas-price-oracle`. First run builds images and takes a while; later runs reuse
-them.
+contracts, generate the L2 genesis, and start four L2 validators plus
+`tx-submitter-0` and `gas-price-oracle`. First run builds images and takes a
+while; later runs reuse them.
 
-Both also start the same way: PBFT runs for a block or two, then the chain
-upgrades to single-sequencer mode. The switch is driven by a timestamp —
-`DEVNET_SEQUENCER_UPGRADE_OFFSET_SECONDS` (default `0`) sets it to "now" at setup
-time, and setup takes minutes, so by the time block 1 is produced the boundary is
-already in the past and the upgrade happens immediately.
+## Consensus
 
-> Do not raise `DEVNET_SEQUENCER_UPGRADE_OFFSET_SECONDS`. If the upgrade has not
-> happened by block 3, `updateSequencerSet` replaces the single-validator set with
-> the L1-designated sequencer address, `node-0` loses its vote, and the chain
-> deadlocks at `RoundStepPropose` permanently. `0` is the only value that is
-> reliably safe.
+The L2 runs Alpenglow from its genesis block. `node-0` to `node-3` are four
+validators with equal stake, each paired with its own execution client
+(`morph-el-0` to `morph-el-3`). There is no single sequencer: the leader changes
+every four slots, following a schedule every node derives from the genesis hash.
 
-After the upgrade:
+- With all four up, a block is finalized after one round of votes (80% of the
+  stake).
+- With one down, blocks are finalized after two rounds (60%), and the slots the
+  missing validator should have led are skipped after a timeout.
+- With two down nothing is finalized until one comes back.
 
-- `make devnet-up` — `node-0` produces every block. `node-1` follows by replaying
-  L1 batches (`MORPH_NODE_DERIVATION_VERIFY_MODE=layer1`, so it does not run
-  tendermint).
-- `make devnet-up-cluster` — the three `ha-node`s form a hashicorp/raft cluster
-  and its leader produces. `node-0` has no sequencer key in this mode
-  (`ACTIVE_SEQUENCER_PRIVATE_KEY` is emptied), so it becomes a follower.
+Four equal validators tolerate one that is down, not one that lies: Alpenglow
+is safe below 20% Byzantine stake, and one of four is 25%.
 
-## Skipping PBFT — QA environments only
+Every node home (`ops/docker/.devnet/node<N>/config/`) holds:
 
-`--startInSequencerMode` / `MORPH_NODE_START_IN_SEQUENCER_MODE` makes a node boot
-straight into sequencer mode with no PBFT phase at all, by pre-setting the
-consensus upgrade block height to 0. It exists so a QA environment can stand up
-the post-upgrade shape without waiting for, or configuring, a PBFT phase.
+| File | What it is |
+| --- | --- |
+| `config.toml` | only `[p2p]`, `moniker` and `[instrumentation]` are read |
+| `node_key.json` | the node's p2p identity |
+| `validator_key.json` | the node's Alpenglow (BLS) key; without it the node only follows the chain |
+| `validators.json` | the validator set, identical on all four |
 
-It is **test-only and off by default**. The devnet does not use it — both modes
-above go through PBFT — and the node refuses to start if it is set on a
-production network.
+The keys and the validator set are fixed test fixtures in `ops/docker/node<N>/`
+and `ops/docker/validators.json`. Never use them outside a devnet. A fresh set
+is made with `morphnode alpenglow-keygen`, which prints the `validators.json`
+entry for the key it writes.
 
-Enabling it is not sufficient on its own. Four things must hold, and the first
-one's default points the wrong way:
-
-1. **`block_sync = true` in `config.toml`.** Tendermint defaults it to `false`
-   and morph never overrides it (this devnet only works because
-   `setup_nodes.py` rewrites it). With block sync off, the hand-over that starts
-   the sequencer routines never runs.
-2. **The sequencer must not be the only genesis validator.** Either don't give it
-   the genesis `priv_validator_key.json` — tendermint generates a non-genesis key
-   when the file is absent — or put two or more validators in genesis. A node
-   holding the sole genesis validator key gets block sync disabled and never
-   starts producing.
-3. **At least one other node running tendermint**, i.e. **two nodes minimum**. The
-   hand-over waits for the block pool to report caught up, and a pool with no
-   peers never does. A node with `MORPH_NODE_DERIVATION_VERIFY_MODE=layer1` does
-   not start tendermint and does not count.
-4. **Only one node may hold the sequencer signing key, unless HA is enabled.**
-   Block production is gated on the L1 sequencer contract plus, in HA mode, raft
-   leadership — not on tendermint consensus. Two nodes with the same
-   `MORPH_NODE_SEQUENCER_PRIVATE_KEY` and no HA will both produce and fork the
-   chain. This is easy to hit when satisfying #3 by copying a node's config.
-
-None of the four is detected at startup, and #1 to #3 fail silently in the same
-way: the process stays up, RPC answers, nothing is logged, and the block height
-stays at 0. If a node in this mode produces nothing, work down this list before
-looking anywhere else.
+Block time is the node default of 400 ms and every slot produces a block, so an
+idle devnet still grows by about 2.5 blocks per second. Set
+`MORPH_NODE_ALPENGLOW_BLOCK_TIME` on the four nodes to slow it down.
 
 ## Endpoints
 
-| | RPC | WS | Tendermint RPC |
-| --- | --- | --- | --- |
-| L1 | `9545` | `9546` | beacon `4000` |
-| `morph-el-0` | `8545` | `8546` | `node-0` → `26657` |
-| `morph-el-1` | `8645` | `8646` | — |
-| `ha-el-0/1/2` | `9145` / `9245` / `9345` | `9146` / `9246` / `9346` | `27657` / `27757` / `27857` |
+| | RPC | WS |
+| --- | --- | --- |
+| L1 | `9545` | `9546` (beacon `4000`) |
+| `morph-el-0` | `8545` | `8546` |
+| `morph-el-1` | `8645` | `8646` |
+| `morph-el-2` | `8745` | `8746` |
+| `morph-el-3` | `8845` | `8846` |
 
-`ha-node` admin API: `9501` / `9601` / `9701`.
+The nodes serve no RPC of their own. Their Prometheus metrics are on `26660`
+inside each container.
 
 The execution-layer services are named `el` rather than `geth` because either
-client can back them: `docker-compose-cluster.yml` defines `ha-el-*` as geth,
-and `docker-compose-cluster-reth.yml` overrides them to reth. That override only
-works because the cluster file is layered *before* the reth files — later `-f`
-files win, so the reverse order silently leaves the cluster on geth.
-
-The `ha-el-*` reth overrides need their own file rather than a section of
-`docker-compose-reth.yml`: compose starts every service a later `-f` file
-introduces, whether or not an earlier file declared it, so overrides living in
-the shared reth file also came up in the non-cluster devnet — without the
-`/genesis.json` and `/jwt-secret.txt` mounts that only the cluster file
-provides, which made them exit with `Invalid value '/genesis.json' for --chain`.
+client can back them: `docker-compose-devnet.yml` defines them as geth and
+`docker-compose-reth.yml` overrides them to reth.
 
 ## Execution-layer peering
 
 Discovery is off everywhere (`--nodiscover` / `--disable-discovery`), so peers
-are configured explicitly and the topology is fixed:
+are configured explicitly and the topology is fixed: every execution client
+knows the three others.
 
-- geth reads `static-nodes.json` (mounted into `morph-el-1`) and, for the
-  cluster, `static-nodes-cluster.json` (mounted into all three `ha-el-*`).
-- reth ignores those files and takes `--trusted-peers` on the command line.
+- geth reads `static-nodes.json`, mounted into all four.
+- reth ignores that file and takes `--trusted-peers` on the command line.
 
-Both clients derive their identity from the same `nodekey*` / `ha-nodekey*`
-files, so a node's enode is the same whichever client is running. reth needs
+The mesh is what lets a transaction sent to any one client reach the pool of
+whichever validator leads next. A client cut off from the others still executes
+blocks, but its validator proposes blocks without the transactions sent
+elsewhere.
+
+Both clients derive their identity from the same `nodekey<N>` files, so a
+node's enode is the same whichever client is running. reth needs
 `--p2p-secret-key` for this; without it, it invents a random identity per
 datadir and no peer list can be written in advance. The key files must not have
 a trailing newline — reth rejects those with `malformed or out-of-range secret
 key`, while geth tolerates them either way.
 
-`morph-el-0` and `morph-el-1` only know each other. The `ha-el-*` nodes dial
-both of those plus each other, which keeps `ha-el-*` names out of the
-non-cluster setup, where they would not resolve.
-
 ## Consensus-layer peering
 
-`setup_nodes.py` writes `persistent_peers` for every tendermint home, deriving
-each node ID from the `node_key.json` that ends up installed — which is why the
-key files are copied before the peer list is built. Overwriting a
-`node_key.json` changes the node's identity, so a hardcoded ID silently goes
-stale.
+`setup_nodes.py` writes `persistent_peers` for every node home, deriving each
+node ID from the `node_key.json` that ends up installed — which is why the key
+files are copied before the peer list is built. Overwriting a `node_key.json`
+changes the node's identity, so a hardcoded ID silently goes stale.
 
-The list contains only the nodes that actually run tendermint: `node-0` and the
-three `ha-node-*`. `node-1` runs with
-`MORPH_NODE_DERIVATION_VERIFY_MODE=layer1` and never starts tendermint, and
-`node-2` has no compose service at all; listing either just produces endless
-reconnect and DNS failures.
-
-The `ha-node-*` reaching each other matters: the sequencer hand-over waits for
-the block pool to report caught up, and a pool whose only peers are unreachable
-never does. That is the silent-stall-at-height-0 failure described above.
-
-RPC is served on `0.0.0.0:26657` inside each container so the published ports in
-the table above are actually reachable from the host.
+Every validator lists the three others. Votes are sent directly from each
+validator to its peers and are not relayed, so the validators must form a full
+mesh; certificates and blocks are relayed.
 
 Each geth serves metrics on `6060` inside its container, with
 `--metrics.expensive` on. Without that flag every counter behind
@@ -178,8 +136,11 @@ A few things worth knowing before you debug a failed clean:
   already depends on `devnet-l1-clean`; if you clean by hand, do both.
 - **Start Docker first.** Cleaning with the daemon down silently does nothing.
 - **`make devnet-up` does not rebuild images.** After changing `go-ethereum` or
-  `tendermint` sources, rebuild explicitly or you will keep running the old
-  binary.
+  `node` sources, rebuild explicitly or you will keep running the old binary.
+- **An old `.devnet` is regenerated.** `setup_nodes.py` deletes a
+  `ops/docker/.devnet` left by the single-sequencer devnet, L2 chain data
+  included. L1 and the generated L2 genesis are left alone, so run
+  `make devnet-clean-build` first for a clean start.
 - **Stale `geth.ipc`.** If an execution client logs
   `IPC opening failed ... operation not supported` and then serves no RPC, delete
   `ops/docker/.devnet/el<N>/geth.ipc` and restart it. The socket cannot be
