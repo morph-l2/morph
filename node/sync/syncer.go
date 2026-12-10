@@ -33,9 +33,9 @@ type Syncer struct {
 
 // NewSyncer wires the L1 message bridge to the provided shared l1Client.
 // The client is owned by the caller (typically main.go) so that all
-// L1-touching components (syncer, derivation, l1sequencer.Tracker/Verifier,
-// rollup binding) share a single connection pool, retry policy, and metrics
-// surface. Do NOT dial a fresh client here.
+// L1-touching components (syncer, derivation, rollup binding) share a single
+// connection pool, retry policy, and metrics surface. Do NOT dial a fresh
+// client here.
 func NewSyncer(ctx context.Context, db Database, config *Config, logger tmlog.Logger, l1Client *ethclient.Client) (*Syncer, error) {
 	if l1Client == nil {
 		return nil, errors.New("l1Client cannot be nil")
@@ -84,8 +84,8 @@ func NewSyncer(ctx context.Context, db Database, config *Config, logger tmlog.Lo
 
 // Start begins the L1 message sync loop. Safe to call multiple times: the
 // shared *Syncer is wired through main.go to both Derivation.Start (which
-// always invokes it) and Executor.updateSequencerSet (which invokes it on
-// sequencer-role transitions). Without the once-guard the second caller
+// always invokes it) and the validator start-up path. Without the once-guard
+// the second caller
 // would spawn a duplicate poller racing on s.latestSynced and double-close
 // s.stop on shutdown.
 func (s *Syncer) Start() {

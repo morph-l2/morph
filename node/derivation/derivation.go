@@ -19,8 +19,6 @@ import (
 	"github.com/morph-l2/go-ethereum/ethclient/authclient"
 	"github.com/morph-l2/go-ethereum/rpc"
 	tmlog "github.com/tendermint/tendermint/libs/log"
-	tmnode "github.com/tendermint/tendermint/node"
-	"github.com/tendermint/tendermint/upgrade"
 
 	"morph-l2/bindings/bindings"
 	"morph-l2/bindings/predeploys"
@@ -34,9 +32,17 @@ var (
 	RollupEventTopicHash = crypto.Keccak256Hash([]byte(RollupEventTopic))
 )
 
+// BlockApplier is the consensus engine as derivation sees it: the other
+// writer of blocks to the execution layer. Derivation pauses it while it
+// replaces local blocks with the ones posted to L1.
+type BlockApplier interface {
+	PauseApply()
+	ResumeApply()
+}
+
 type Derivation struct {
 	ctx                   context.Context
-	node                  *tmnode.Node
+	node                  BlockApplier // nil when no consensus engine runs alongside
 	syncer                *sync.Syncer
 	l1Client              *ethclient.Client
 	RollupContractAddress common.Address
@@ -87,7 +93,7 @@ type DeployContractBackend interface {
 // NewDerivationClient takes a shared l1Client owned by main.go. See
 // sync.NewSyncer for rationale — every L1-touching component in this
 // process shares one connection pool / retry / metrics surface.
-func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, db Database, rollup *bindings.Rollup, l1Client *ethclient.Client, node *tmnode.Node, logger tmlog.Logger) (*Derivation, error) {
+func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, db Database, rollup *bindings.Rollup, l1Client *ethclient.Client, node BlockApplier, logger tmlog.Logger) (*Derivation, error) {
 	if l1Client == nil {
 		return nil, errors.New("l1Client cannot be nil")
 	}
@@ -338,23 +344,6 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 				return
 			}
 			if lastHdr == nil {
-				// Pre-upgrade (pbft-era) blocks are held by geth but not tracked
-				// at the node layer, so reconstructing them via L1 fill-gap derive
-				// would diverge geth's height from the node's on restart. When such
-				// a block is missing locally we wait for P2P/blocksync to backfill
-				// instead of deriving. The upgrade boundary is timestamp-driven and
-				// persisted in the upgrade package: while it is not yet known
-				// (UpgradeBlockHeight < 0) IsUpgraded() returns false for every
-				// height, so every missing block is treated as pre-upgrade and we
-				// wait -- the safe default before the boundary is known.
-				if !upgrade.IsUpgraded(int64(batchInfo.firstBlockNumber)) {
-					d.logger.Info("local verify: batch firstBlockNumber is pre-upgrade; "+
-						"waiting for P2P backfill instead of L1 derivation",
-						"batchIndex", batchInfo.batchIndex,
-						"firstBlockNumber", batchInfo.firstBlockNumber,
-						"upgradeBlockHeight", upgrade.UpgradeBlockHeight())
-					return
-				}
 				if l2Grew {
 					// Abort the whole pull (don't advance the L1 cursor) so
 					// the next poll re-fetches this batch's log and re-tries
@@ -387,12 +376,9 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 					return
 				}
 
-				// Quiesce blocksync + broadcast reactors via withReactorsQuiesced
-				// so the deferred Start runs whether deriveForce succeeds
-				// or fails — without it, a deriveForce error would leave
-				// reactors stopped indefinitely (Stop is idempotent on
-				// retry, but Start is never reached).
-				err = d.withReactorsQuiesced(batchInfo.batchIndex, func() error {
+				// Pause the consensus engine while deriveForce rewrites
+				// local blocks; it resumes whether deriveForce succeeds or fails.
+				err = d.withConsensusPaused(func() error {
 					var derErr error
 					lastHeader, derErr = d.deriveForce(batchInfoFull)
 					return derErr
@@ -432,11 +418,9 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 						return
 					}
 
-					// Quiesce blocksync + broadcast reactors via withReactorsQuiesced
-					// so the deferred Start runs whether deriveForce succeeds
-					// or fails — without it, a deriveForce error would leave
-					// reactors stopped indefinitely.
-					err = d.withReactorsQuiesced(batchInfo.batchIndex, func() error {
+					// Pause the consensus engine while deriveForce rewrites
+					// local blocks; it resumes whether deriveForce succeeds or fails.
+					err = d.withConsensusPaused(func() error {
 						var derErr error
 						lastHeader, derErr = d.deriveForce(batchInfoFull)
 						return derErr
@@ -793,54 +777,15 @@ func (d *Derivation) derive(rollupData *BatchInfo) (*eth.Header, error) {
 	return lastHeader, nil
 }
 
-// withReactorsQuiesced runs body while consensus reactors (blocksync /
-// broadcast) are paused, guaranteeing StartReactorsAfterReorg runs even if
-// body returns an error. The restart height comes from the L2 EL latest
-// (truth source for what was actually applied — body may have written
-// only N of M blocks before failing); on EL read failure we fall back to
-// the pre-write height we captured before stopping reactors, never to
-// zero (which would tell blocksync to re-fetch from genesis). HA
-// sequencers and mock-mode skip (d.node == nil): sequencers don't
-// auto-reorg, mock has no reactors.
-func (d *Derivation) withReactorsQuiesced(batchIndex uint64, body func() error) error {
+// withConsensusPaused runs body while the consensus engine is kept from
+// executing blocks, so that the two never write to the execution layer at
+// the same time. Nodes that run no consensus engine (d.node == nil) skip it.
+func (d *Derivation) withConsensusPaused(body func() error) error {
 	if d.node == nil {
 		return body()
 	}
-	// Capture pre-write height first: it's the safe lower bound for
-	// reactor restart if the post-write BlockNumber read fails. If we
-	// can't read it now we shouldn't pause reactors at all — better to
-	// fail this batch than risk leaving them stopped with no way to
-	// pick a sensible resume height.
-	preWrite, err := d.l2Client.BlockNumber(context.Background())
-	if err != nil {
-		d.logger.Error("pre-write BlockNumber read failed; skipping reorg, will retry next poll",
-			"batchIndex", batchIndex, "err", err)
-		return err
-	}
-	if err := d.node.StopReactorsBeforeReorg(); err != nil {
-		d.logger.Error("StopReactorsBeforeReorg failed; skipping reorg, will retry next poll",
-			"batchIndex", batchIndex, "err", err)
-		return err
-	}
-	defer func() {
-		// Use background context so a canceled parent ctx doesn't
-		// prevent reactor restart.
-		height := preWrite
-		if cur, readErr := d.l2Client.BlockNumber(context.Background()); readErr == nil {
-			height = cur
-		} else {
-			d.logger.Error("post-write BlockNumber read failed; falling back to pre-write height",
-				"batchIndex", batchIndex,
-				"fallbackHeight", height,
-				"err", readErr)
-		}
-		if startErr := d.node.StartReactorsAfterReorg(int64(height)); startErr != nil {
-			d.logger.Error("StartReactorsAfterReorg failed; chain partial-derived, reactors degraded",
-				"batchIndex", batchIndex,
-				"postWriteHeight", height,
-				"err", startErr)
-		}
-	}()
+	d.node.PauseApply()
+	defer d.node.ResumeApply()
 	return body()
 }
 

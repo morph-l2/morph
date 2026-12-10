@@ -224,6 +224,21 @@ func (s *Store) DeleteDerivationL1BlocksFrom(height uint64) {
 	}
 }
 
+// ReadAlpenglow returns a value of the consensus engine's persistent state,
+// or nil if it was never written.
+func (s *Store) ReadAlpenglow(key string) []byte {
+	data, err := s.db.Get(AlpenglowKey(key))
+	if err != nil && !isNotFoundErr(err) {
+		panic(fmt.Sprintf("failed to read alpenglow state %q from database, err: %v", key, err))
+	}
+	return data
+}
+
+// WriteAlpenglow stores a value of the consensus engine's persistent state.
+func (s *Store) WriteAlpenglow(key string, value []byte) error {
+	return s.db.Put(AlpenglowKey(key), value)
+}
+
 func isNotFoundErr(err error) bool {
 	return err.Error() == leveldb.ErrNotFound.Error() || err.Error() == types.ErrMemoryDBNotFound.Error()
 }

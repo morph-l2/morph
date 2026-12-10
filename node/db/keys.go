@@ -9,6 +9,8 @@ var (
 
 	derivationL1HeightKey   = []byte("LastDerivationL1Height")
 	derivationL1BlockPrefix = []byte("derivL1Block")
+
+	alpenglowPrefix = []byte("alpenglow/")
 )
 
 // encodeBlockNumber encodes an L1 enqueue index as big endian uint64
@@ -34,4 +36,10 @@ func BatchBlockNumberKey(batchIndex uint64) []byte {
 // detect a divergence and rewind the cursor.
 func DerivationL1BlockKey(l1Height uint64) []byte {
 	return append(derivationL1BlockPrefix, encodeEnqueueIndex(l1Height)...)
+}
+
+// AlpenglowKey = alpenglowPrefix + name. The consensus engine keeps its
+// restart state (the finalized block and the highest slot it acted in) here.
+func AlpenglowKey(name string) []byte {
+	return append(append([]byte{}, alpenglowPrefix...), name...)
 }

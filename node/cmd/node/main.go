@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,27 +14,20 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/morph-l2/go-ethereum/common"
 	"github.com/morph-l2/go-ethereum/ethclient"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	tmcrypto "github.com/tendermint/tendermint/crypto"
+	"github.com/spf13/viper"
+	tmconfig "github.com/tendermint/tendermint/config"
 	tmlog "github.com/tendermint/tendermint/libs/log"
-	tmnode "github.com/tendermint/tendermint/node"
-	"github.com/tendermint/tendermint/privval"
-	tmsequencer "github.com/tendermint/tendermint/sequencer"
-	"github.com/tendermint/tendermint/upgrade"
+	"github.com/tendermint/tendermint/p2p"
 	"github.com/urfave/cli"
 
 	"morph-l2/bindings/bindings"
+	"morph-l2/node/alpenglow"
 	node "morph-l2/node/core"
 	"morph-l2/node/db"
 	"morph-l2/node/derivation"
-	"morph-l2/node/devtool"
 	"morph-l2/node/flags"
-	"morph-l2/node/hakeeper"
-	"morph-l2/node/l1sequencer"
-	"morph-l2/node/sequencer"
-	"morph-l2/node/sequencer/mock"
 	"morph-l2/node/sync"
 	"morph-l2/node/types"
 	"morph-l2/node/version"
@@ -45,6 +40,7 @@ func main() {
 	app.Action = L2NodeMain
 	app.Commands = []cli.Command{
 		versionCmd,
+		keygenCmd,
 	}
 	err := app.Run(os.Args)
 	if err != nil {
@@ -53,57 +49,35 @@ func main() {
 	}
 }
 
-// L2NodeMain initializes and runs the Morph node for the selected verification
-// and sequencer mode.
+// L2NodeMain initializes and runs the Morph node.
+//
+// A node takes one of three roles:
+//   - validator: it has a key in the validator set, votes and produces blocks;
+//   - observer: it follows the consensus over p2p without voting, applies
+//     blocks once they are finalized, and checks them against the batches on L1;
+//   - layer1 verifier (--derivation.verify-mode=layer1): it takes no part in
+//     the consensus network and derives every block from L1.
 func L2NodeMain(ctx *cli.Context) error {
 	var (
-		err       error
-		executor  *node.Executor
-		syncer    *sync.Syncer
-		ms        *mock.Sequencer
-		tmNode    *tmnode.Node
-		dvNode    *derivation.Derivation
-		tracker   *l1sequencer.L1Tracker
-		verifier  *l1sequencer.SequencerVerifier
-		signer    l1sequencer.Signer
-		haService *hakeeper.HAService
+		dvNode  *derivation.Derivation
+		engine  *alpenglow.Engine
+		p2pNode *alpenglow.P2P
 
 		nodeConfig = node.DefaultConfig()
 	)
-	isMockSequencer := ctx.GlobalBool(flags.MockEnabled.Name)
 
 	if ctx.GlobalBool(flags.MainnetFlag.Name) && ctx.GlobalBool(flags.HoodiFlag.Name) {
 		return fmt.Errorf("--%s and --%s are mutually exclusive", flags.MainnetFlag.Name, flags.HoodiFlag.Name)
 	}
 
-	if err = nodeConfig.SetCliContext(ctx); err != nil {
+	if err := nodeConfig.SetCliContext(ctx); err != nil {
 		return err
 	}
+	logger := nodeConfig.Logger
 
 	// Publish build/version metadata as morphnode_info{...} 1 (mirrors morph-reth's
-	// reth_info{} gauge). Registers on the default Prometheus registry, so it's
-	// exposed regardless of which branch below brings up /metrics (own listener in
-	// layer1-verify mode, or Tendermint's instrumentation in every other mode).
+	// reth_info{} gauge) on the default Prometheus registry.
 	version.PrometheusMetrics("morphnode", Version, GitCommit, BuildTime).Register()
-
-	// Wire the centralized-sequencer upgrade time into the consensus upgrade package before any
-	// consensus / blocksync routine runs. A user-provided --sequencerUpgradeTime wins. If it is
-	// absent, --mainnet / --hoodi selects the corresponding network default. With no network and no
-	// flag, leave the upgrade package's existing default untouched.
-	if upgradeTime, ok := selectSequencerUpgradeTime(ctx); ok {
-		upgrade.SetUpgradeBlockTime(upgradeTime)
-	}
-	nodeConfig.Logger.Info("centralized sequencer upgrade time set",
-		"network", sequencerUpgradeNetwork(ctx),
-		"upgradeTimeMs", upgrade.UpgradeBlockTime())
-
-	// TEST-ONLY (devnet/testnet): optionally start directly in sequencer mode
-	// (pre-set the upgrade block height, skip the PBFT phase). No-op unless
-	// --startInSequencerMode / MORPH_NODE_START_IN_SEQUENCER_MODE is set. Must run
-	// before the upgrade store is wired (SetupNode below). See node/devtool.
-	if err := devtool.ApplyStartInSequencerMode(ctx, nodeConfig.Logger); err != nil {
-		return err
-	}
 
 	home, err := homeDir(ctx)
 	if err != nil {
@@ -112,9 +86,8 @@ func L2NodeMain(ctx *cli.Context) error {
 
 	// ========== Shared L1 client ==========
 	// One ethclient.Dial per process — all L1-touching components (syncer,
-	// derivation, l1sequencer Tracker/Verifier/Signer, rollup binding) share
-	// the same connection pool, retry policy, and metrics surface. Adding a
-	// new consumer means injecting this client, not opening a new one.
+	// derivation, rollup binding) share the same connection pool, retry
+	// policy, and metrics surface.
 	l1RPC := ctx.GlobalString(flags.L1NodeAddr.Name)
 	if l1RPC == "" {
 		return fmt.Errorf("%s is required", flags.L1NodeAddr.Name)
@@ -135,157 +108,81 @@ func L2NodeMain(ctx *cli.Context) error {
 	if err = syncConfig.SetCliContext(ctx); err != nil {
 		return err
 	}
-	syncer, err = sync.NewSyncer(context.Background(), store, syncConfig, nodeConfig.Logger, l1Client)
+	syncer, err := sync.NewSyncer(context.Background(), store, syncConfig, logger, l1Client)
 	if err != nil {
 		return fmt.Errorf("failed to create syncer, error: %v", err)
 	}
 
-	tracker, verifier, signer, err = initL1SequencerComponents(ctx, l1Client, nodeConfig.Logger)
-	if err != nil {
-		return fmt.Errorf("failed to init L1 sequencer components: %w", err)
-	}
-
-	// Nodes that can produce blocks must fail fast on a stuck geth. Set before the
-	// executor and derivation clients are built, since both read this at construction.
-	if signer != nil {
-		types.GethRetryMaxElapsedTime = types.GethRetryMaxElapsedTimeSequencer
-	}
-	nodeConfig.Logger.Info("geth retry window configured",
-		"maxElapsed", types.GethRetryMaxElapsedTime, "isSequencer", signer != nil)
-
-	// ========== Executor + sequencer / mock ==========
-	tmCfg, err := sequencer.LoadTmConfig(ctx, home)
+	tmCfg, err := loadTmConfig(ctx, home)
 	if err != nil {
 		return err
 	}
-
-	// Load derivation config here (not just before the switch below): its
-	// VerifyMode decides whether this node runs the Tendermint consensus node,
-	// which in turn decides whether we need a priv-validator file.
 	derivationCfg := derivation.DefaultConfig()
 	if err := derivationCfg.SetCliContext(ctx); err != nil {
 		return fmt.Errorf("derivation set cli context error: %v", err)
 	}
-
-	// Only nodes that start the Tendermint consensus node need a priv-validator
-	// key/state file. Layer1-verify validators never start Tendermint (see the
-	// switch below); LoadOrGenFilePV would generate and Save a FilePV, forcing a
-	// <home>/data/ directory that from-scratch validators never had and panicking
-	// when it is absent. Skip it and hand the executor a nil pubkey -- NewExecutor
-	// and the sequencer-set check both tolerate nil (a layer1 validator is never
-	// in the sequencer set, so its "am I a sequencer" check is correctly false).
-	var (
-		tmVal  *privval.FilePV
-		pubKey tmcrypto.PubKey
-	)
-	if derivationCfg.VerifyMode != derivation.VerifyModeLayer1 {
-		tmVal = privval.LoadOrGenFilePV(tmCfg.PrivValidatorKeyFile(), tmCfg.PrivValidatorStateFile())
-		pubKey, _ = tmVal.GetPubKey()
-	}
-
-	// Reuse the shared syncer instance -- DevSequencer mode is the only path
-	// that pulls a syncer out of NewExecutor, so we hand back the same one
-	// rather than letting NewExecutor open a second store + syncer.
-	newSyncerFunc := func() (*sync.Syncer, error) { return syncer, nil }
-	executor, err = node.NewExecutor(newSyncerFunc, nodeConfig, pubKey)
-	if err != nil {
+	if err := startMetricsServer(ctx, tmCfg, logger); err != nil {
 		return err
 	}
 
-	// Eagerly start the L1 message syncer for post-upgrade sequencer nodes that
-	// are NOT in the PBFT validator set (separated-deployment / HA cluster).
-	// In the combined-deployment case, updateSequencerSet already started the
-	// syncer inside NewExecutor, so SetSyncer is a no-op there.
-	if signer != nil && executor.Syncer() == nil {
-		executor.SetSyncer(syncer)
-		syncer.Start()
-		nodeConfig.Logger.Info("L1 syncer start", "reason", "post-upgrade always start")
-	}
-
-	haService, err = initHAService(ctx, home, nodeConfig.Logger)
-	if err != nil {
-		return err
-	}
-	// Report this node's signer addresses in HAKeeper NodeInfo.
-	if haService != nil && signer != nil {
-		haService.SetSignerAddrs(signer.Addresses)
-	}
-
-	switch {
-	case isMockSequencer:
-		ms, err = mock.NewSequencer(executor)
+	// ========== Consensus ==========
+	isValidator := false
+	if derivationCfg.VerifyMode == derivation.VerifyModeLayer1 {
+		logger.Info("layer1 verify mode: consensus not started")
+	} else {
+		key, err := loadValidatorKey(ctx, home)
+		if err != nil {
+			return fmt.Errorf("load validator key: %w", err)
+		}
+		// A validator must fail fast on a stuck geth rather than stall the
+		// consensus. Set before the executor builds its client.
+		if key != nil {
+			types.GethRetryMaxElapsedTime = types.GethRetryMaxElapsedTimeValidator
+		}
+		executor, err := node.NewExecutor(nodeConfig, syncer)
 		if err != nil {
 			return err
 		}
-		go ms.Start()
-	case derivationCfg.VerifyMode == derivation.VerifyModeLayer1:
-		nodeConfig.Logger.Info("layer1 verify mode: tendermint not started")
-		// Other modes inherit /metrics from tendermint; layer1 has to bring its
-		// own listener up. Default to the Tendermint [instrumentation] address
-		// from config.toml, but let --metrics-port / METRICS_PORT replace only
-		// its port while preserving the configured hostname.
-		if ctx.GlobalIsSet(flags.MetricsServerEnable.Name) {
-			tmCfg.Instrumentation.Prometheus = ctx.GlobalBool(flags.MetricsServerEnable.Name)
-		}
-		if tmCfg.Instrumentation.Prometheus {
-			if ctx.GlobalIsSet(flags.MetricsPort.Name) {
-				host, _, err := net.SplitHostPort(tmCfg.Instrumentation.PrometheusListenAddr)
-				if err != nil && tmCfg.Instrumentation.PrometheusListenAddr != "" {
-					return fmt.Errorf("invalid instrumentation.prometheus_listen_addr: %w", err)
-				}
-				tmCfg.Instrumentation.PrometheusListenAddr = net.JoinHostPort(
-					host,
-					strconv.FormatUint(derivationCfg.MetricsPort, 10),
-				)
-			}
-			startMetricsServer(tmCfg.Instrumentation.PrometheusListenAddr, nodeConfig.Logger)
-		}
-	default:
-		// Convert typed nil (*HAService)(nil) to untyped nil interface to avoid
-		// Go's nil interface gotcha: a typed nil satisfies (ha != nil) checks.
-		var ha tmsequencer.SequencerHA
-		if haService != nil {
-			ha = haService
-		}
-		// Sequencer block-production intervals come from flags, which own the
-		// defaults (GlobalDuration returns the flag default when unset). Applied
-		// before the node starts producing; fails fast if fast >= empty-block.
-		blockInterval := ctx.GlobalDuration(flags.SequencerBlockInterval.Name)
-		fastBlockInterval := ctx.GlobalDuration(flags.SequencerFastBlockInterval.Name)
-		if err = tmsequencer.SetBlockIntervals(blockInterval, fastBlockInterval); err != nil {
-			return fmt.Errorf("invalid sequencer block intervals: %w", err)
-		}
-		nodeConfig.Logger.Info("sequencer block intervals configured",
-			"blockInterval", blockInterval,
-			"fastBlockInterval", fastBlockInterval)
-		tmNode, err = sequencer.SetupNode(tmCfg, tmVal, executor, nodeConfig.Logger, verifier, tracker, signer, ha)
+		engine, p2pNode, err = setupConsensus(ctx, home, tmCfg, key, executor, store, logger)
 		if err != nil {
-			return fmt.Errorf("failed to setup consensus node: %v", err)
+			return fmt.Errorf("failed to setup consensus: %w", err)
 		}
-		if err = tmNode.Start(); err != nil {
-			return fmt.Errorf("failed to start consensus node, error: %v", err)
+		if isValidator = engine.IsValidator(); isValidator {
+			// A validator fills its blocks with L1 messages and checks those
+			// of other leaders against its own view of L1.
+			syncer.Start()
+			logger.Info("L1 syncer started", "reason", "validator")
+		}
+		if err = engine.Start(); err != nil {
+			return fmt.Errorf("failed to start consensus: %w", err)
+		}
+		if err = p2pNode.Start(); err != nil {
+			return fmt.Errorf("failed to start p2p: %w", err)
 		}
 	}
 
 	// ========== Derivation ==========
-	// Only fullnodes (no signer) derive blocks from L1. Sequencer nodes
-	// (HA leader/follower or single-sequencer) produce blocks locally and
-	// replicate via Raft / broadcast — running derivation on a sequencer
-	// is both redundant (it would re-fetch L1 batches it produced) and
-	// unsafe (deriveForce would risk a self-reorg on transient divergence).
-	if signer == nil {
+	// Only nodes that do not vote check the chain against L1. A validator
+	// executes every block before voting for it; letting derivation rewrite
+	// its chain underneath the consensus would be redundant and unsafe.
+	if !isValidator {
 		rollup, err := bindings.NewRollup(derivationCfg.RollupContractAddress, l1Client)
 		if err != nil {
 			return fmt.Errorf("NewRollup error: %v", err)
 		}
-		dvNode, err = derivation.NewDerivationClient(context.Background(), derivationCfg, syncer, store, rollup, l1Client, tmNode, nodeConfig.Logger)
+		// A nil *Engine in the interface would not compare equal to nil.
+		var applier derivation.BlockApplier
+		if engine != nil {
+			applier = engine
+		}
+		dvNode, err = derivation.NewDerivationClient(context.Background(), derivationCfg, syncer, store, rollup, l1Client, applier, logger)
 		if err != nil {
 			return fmt.Errorf("new derivation client error: %v", err)
 		}
 		dvNode.Start()
-		nodeConfig.Logger.Info("derivation started")
+		logger.Info("derivation started")
 	} else {
-		nodeConfig.Logger.Info("derivation skipped: sequencer mode")
+		logger.Info("derivation skipped: validator")
 	}
 
 	interruptChannel := make(chan os.Signal, 1)
@@ -297,208 +194,172 @@ func L2NodeMain(ctx *cli.Context) error {
 	}...)
 	<-interruptChannel
 
-	if ms != nil {
-		ms.Stop()
-	}
-	if tmNode != nil {
-		if stopErr := tmNode.Stop(); stopErr != nil {
-			nodeConfig.Logger.Error("failed to stop tendermint node", "err", stopErr)
-			return stopErr
+	if p2pNode != nil {
+		if stopErr := p2pNode.Stop(); stopErr != nil {
+			logger.Error("failed to stop p2p", "err", stopErr)
 		}
 	}
-	if syncer != nil {
-		syncer.Stop()
+	if engine != nil {
+		engine.Stop()
 	}
+	syncer.Stop()
 	if dvNode != nil {
 		dvNode.Stop()
-	}
-	if tracker != nil {
-		tracker.Stop()
-	}
-	if verifier != nil {
-		verifier.Stop()
 	}
 
 	return nil
 }
 
-// initHAService builds the HA config and creates the HAService.
-// Loading order: defaults → config file → flag overrides → auto-resolve → validate.
-// Returns nil (no error) if HA is not enabled.
-func initHAService(ctx *cli.Context, home string, logger tmlog.Logger) (*hakeeper.HAService, error) {
-	cfg := hakeeper.DefaultConfig()
-
-	if cfgPath := ctx.GlobalString(flags.SequencerHAConfig.Name); cfgPath != "" {
-		if err := cfg.LoadFile(cfgPath); err != nil {
-			return nil, fmt.Errorf("HA config: %w", err)
-		}
+// setupConsensus builds the Alpenglow engine and the p2p service that
+// connects it to the other nodes.
+func setupConsensus(
+	ctx *cli.Context,
+	home string,
+	tmCfg *tmconfig.Config,
+	key *alpenglow.SecretKey,
+	executor *node.Executor,
+	store *db.Store,
+	logger tmlog.Logger,
+) (*alpenglow.Engine, *alpenglow.P2P, error) {
+	validatorsPath := ctx.GlobalString(flags.AlpenglowValidators.Name)
+	if validatorsPath == "" {
+		validatorsPath = filepath.Join(home, "config", "validators.json")
+	}
+	validators, err := alpenglow.LoadValidators(validatorsPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load validator set: %w", err)
 	}
 
-	if ctx.GlobalBool(flags.SequencerHAEnabled.Name) {
-		cfg.Enabled = true
-	}
-	if ctx.GlobalBool(flags.SequencerHABootstrap.Name) {
-		cfg.Bootstrap = true
-	}
-	if addrs := ctx.GlobalStringSlice(flags.SequencerHAJoin.Name); len(addrs) > 0 {
-		cfg.JoinAddrs = addrs
-	}
-	if id := ctx.GlobalString(flags.SequencerHAServerID.Name); id != "" {
-		cfg.ServerID = id
-	}
-	if addr := ctx.GlobalString(flags.SequencerHAAdvertisedAddr.Name); addr != "" {
-		cfg.Consensus.AdvertisedAddr = addr
-	}
-	if token := ctx.GlobalString(flags.SequencerHARPCToken.Name); token != "" {
-		cfg.RPC.Token = token
+	cfg := alpenglow.DefaultConfig()
+	cfg.BlockTime = ctx.GlobalDuration(flags.AlpenglowBlockTime.Name)
+	cfg.Timeout = ctx.GlobalDuration(flags.AlpenglowTimeout.Name)
+	if cfg.BlockTime <= 0 || cfg.Timeout <= 0 {
+		return nil, nil, fmt.Errorf("--%s and --%s must be positive", flags.AlpenglowBlockTime.Name, flags.AlpenglowTimeout.Name)
 	}
 
-	if !cfg.Enabled {
+	engine, err := alpenglow.NewEngine(cfg, validators, key, executor, store, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	genesis, err := executor.GenesisHash()
+	if err != nil {
+		return nil, nil, err
+	}
+	nodeKey, err := p2p.LoadOrGenNodeKey(tmCfg.NodeKeyFile())
+	if err != nil {
+		return nil, nil, err
+	}
+	reactor := alpenglow.NewReactor(engine)
+	// Nodes only peer within one chain: the network name carries its genesis hash.
+	p2pNode, err := alpenglow.NewP2P(tmCfg, nodeKey, fmt.Sprintf("morph-%x", genesis[:8]), reactor, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	engine.SetNetwork(reactor)
+	return engine, p2pNode, nil
+}
+
+// loadValidatorKey reads the node's validator key. Without --alpenglow.key
+// the key is looked up in the home directory, and a missing file means the
+// node is an observer; a key file named explicitly must exist.
+func loadValidatorKey(ctx *cli.Context, home string) (*alpenglow.SecretKey, error) {
+	path := ctx.GlobalString(flags.AlpenglowKey.Name)
+	explicit := path != ""
+	if !explicit {
+		path = filepath.Join(home, "config", "validator_key.json")
+	}
+	key, err := alpenglow.LoadKeyFile(path)
+	if errors.Is(err, os.ErrNotExist) && !explicit {
 		return nil, nil
 	}
-
-	// Propagate node log level to Raft internal logger
-	if logLevel := ctx.GlobalString(flags.LogLevel.Name); logLevel == "debug" {
-		cfg.Debug = true
-	}
-
-	if err := cfg.Resolve(home); err != nil {
-		return nil, fmt.Errorf("HA config resolve: %w", err)
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("HA config: %w", err)
-	}
-
-	cfg.LogEffectiveConfig(logger)
-	return hakeeper.New(cfg, logger.With("module", "hakeeper"))
+	return key, err
 }
 
-func selectSequencerUpgradeTime(ctx *cli.Context) (int64, bool) {
-	if ctx.GlobalIsSet(flags.SequencerUpgradeTime.Name) {
-		return ctx.GlobalInt64(flags.SequencerUpgradeTime.Name), true
-	}
-	if ctx.GlobalBool(flags.MainnetFlag.Name) {
-		return types.MainnetCentralizedSequencerUpgradeTime, true
-	}
-	if ctx.GlobalBool(flags.HoodiFlag.Name) {
-		return types.HoodiCentralizedSequencerUpgradeTime, true
-	}
-	return 0, false
+var keygenCmd = cli.Command{
+	Name:  "alpenglow-keygen",
+	Usage: "generate a validator key file and print its entry for the validator set file",
+	Flags: []cli.Flag{
+		cli.StringFlag{
+			Name:  "output",
+			Usage: "where to write the key file; an existing file is never overwritten",
+			Value: "validator_key.json",
+		},
+		cli.Uint64Flag{
+			Name:  "stake",
+			Usage: "the stake to print in the validator set entry",
+			Value: 1,
+		},
+	},
+	Action: func(ctx *cli.Context) error {
+		key, err := alpenglow.GenerateKey()
+		if err != nil {
+			return err
+		}
+		if err := alpenglow.WriteKeyFile(ctx.String("output"), key); err != nil {
+			return err
+		}
+		entry, err := json.MarshalIndent(alpenglow.ValidatorEntry{
+			PubKey: key.PublicKey().Bytes(),
+			Stake:  ctx.Uint64("stake"),
+			PoP:    key.ProvePossession(),
+		}, "", "  ")
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(entry))
+		return nil
+	},
 }
 
-func sequencerUpgradeNetwork(ctx *cli.Context) string {
-	if ctx.GlobalBool(flags.MainnetFlag.Name) {
-		return "mainnet"
+// loadTmConfig reads config.toml. The node uses its [p2p] section, its
+// moniker and its [instrumentation] section; the rest is ignored.
+func loadTmConfig(ctx *cli.Context, home string) (*tmconfig.Config, error) {
+	configPath := ctx.GlobalString(flags.TendermintConfigPath.Name)
+	if configPath == "" {
+		configPath = filepath.Join(home, "config")
 	}
-	if ctx.GlobalBool(flags.HoodiFlag.Name) {
-		return "hoodi"
+	viper.AddConfigPath(configPath)
+	viper.SetConfigName("config")
+	if err := viper.ReadInConfig(); err != nil {
+		return nil, err
 	}
-	return "dev"
+	tmCfg := tmconfig.DefaultConfig()
+	if err := viper.Unmarshal(tmCfg); err != nil {
+		return nil, err
+	}
+	tmCfg.SetRoot(home)
+	if err := tmCfg.ValidateBasic(); err != nil {
+		return nil, fmt.Errorf("error in config file: %w", err)
+	}
+	return tmCfg, nil
 }
 
-// initL1SequencerComponents initializes all L1 sequencer related components:
-// - L1Tracker: monitors L1 sync status
-// - SequencerCache: caches L1 sequencer address (nil if contract not configured)
-// - Signer: signs blocks (nil if private key not configured)
-func initL1SequencerComponents(
-	ctx *cli.Context,
-	l1Client *ethclient.Client,
-	logger tmlog.Logger,
-) (*l1sequencer.L1Tracker, *l1sequencer.SequencerVerifier, l1sequencer.Signer, error) {
-	if l1Client == nil {
-		return nil, nil, nil, fmt.Errorf("L1 client is required, check l1.rpc configuration")
+// startMetricsServer serves /metrics on the [instrumentation] address of
+// config.toml. --metrics-server-enable overrides whether it runs and
+// --metrics-port replaces the port while keeping the configured host.
+func startMetricsServer(ctx *cli.Context, tmCfg *tmconfig.Config, logger tmlog.Logger) error {
+	enabled := tmCfg.Instrumentation.Prometheus
+	if ctx.GlobalIsSet(flags.MetricsServerEnable.Name) {
+		enabled = ctx.GlobalBool(flags.MetricsServerEnable.Name)
 	}
-
-	// Get config from flags
-	lagThreshold := ctx.GlobalDuration(flags.L1SyncLagThreshold.Name)
-	if lagThreshold == 0 {
-		lagThreshold = 5 * time.Minute // default
+	if !enabled {
+		return nil
 	}
-	var contractAddr common.Address
-	if ctx.GlobalIsSet(flags.L1SequencerContractAddr.Name) {
-		contractAddr = common.HexToAddress(ctx.GlobalString(flags.L1SequencerContractAddr.Name))
-	} else if ctx.GlobalBool(flags.MainnetFlag.Name) {
-		contractAddr = types.MainnetL1SequencerContractAddress
-	} else if ctx.GlobalBool(flags.HoodiFlag.Name) {
-		contractAddr = types.HoodiL1SequencerContractAddress
-	}
-	seqPrivKeyHex := ctx.GlobalString(flags.SequencerPrivateKey.Name)
-	enclaveSignerAddr := ctx.GlobalString(flags.SequencerEnclaveSignerAddr.Name)
-
-	// Initialize Sequencer Verifier (built before the tracker, which refreshes it on L1 recovery).
-	var verifier *l1sequencer.SequencerVerifier
-	if contractAddr != (common.Address{}) {
-		caller, err := bindings.NewL1SequencerCaller(contractAddr, l1Client)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create L1Sequencer caller: %w", err)
+	addr := tmCfg.Instrumentation.PrometheusListenAddr
+	if ctx.GlobalIsSet(flags.MetricsPort.Name) {
+		port := ctx.GlobalUint64(flags.MetricsPort.Name)
+		if port == 0 || port > 65535 {
+			return fmt.Errorf("--%s must be in 1..65535, got %d", flags.MetricsPort.Name, port)
 		}
-		verifier, err = l1sequencer.NewSequencerVerifier(caller, logger)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to initialize sequencer verifier: %w", err)
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil && addr != "" {
+			return fmt.Errorf("invalid instrumentation.prometheus_listen_addr: %w", err)
 		}
-		logger.Info("Sequencer verifier initialized", "contract", contractAddr.Hex())
-	} else {
-		return nil, nil, nil, fmt.Errorf("L1 Sequencer contract address is required, check l1.sequencerContract configuration")
+		addr = net.JoinHostPort(host, strconv.FormatUint(port, 10))
 	}
-
-	// Initialize L1 Tracker (health gate: halts production/sync when L1 is stale).
-	tracker := l1sequencer.NewL1Tracker(context.Background(), l1Client, verifier, lagThreshold, logger)
-	if err := tracker.Start(); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to start L1 tracker: %w", err)
-	}
-	logger.Info("L1 Tracker started", "warnLag", lagThreshold)
-
-	// Initialize Signer (optional). Three mutually exclusive modes:
-	//   1) sequencer.privateKey set        → LocalSigner (plaintext key in node memory)
-	//   2) sequencer.enclaveSignerAddr     → EnclaveSigner (vsock to Nitro Enclave; key never in node)
-	//   3) neither                         → no signer, sequencer can't produce blocks
-	// Both at once is rejected so config mistakes surface at boot, not at first block.
-	var signer l1sequencer.Signer
-	switch {
-	case seqPrivKeyHex != "" && enclaveSignerAddr != "":
-		return nil, nil, nil, fmt.Errorf(
-			"sequencer.privateKey and sequencer.enclaveSignerAddr are mutually exclusive; pick one")
-	case seqPrivKeyHex != "":
-		// Comma-separated list: several keys let the node switch to a new
-		// sequencer key at its L1 activation height (devnet / testing).
-		privKeys, err := l1sequencer.ParsePrivateKeys(seqPrivKeyHex)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("invalid sequencer private key: %w", err)
-		}
-		signer, err = l1sequencer.NewLocalSigner(logger, privKeys...)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		logger.Info("Sequencer signer initialized (local)", "addresses", l1sequencer.AddrHexes(signer.Addresses()))
-	case enclaveSignerAddr != "":
-		// Which keys the enclave loads (KMS key id + SM secret id each)
-		// comes from MORPH_NODE_SEQUENCER_ENCLAVE_{KMS_KEY_ID,SECRET_ID}_<n>.
-		keys, err := l1sequencer.ParseEnclaveKeys(os.Environ())
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("enclave key config: %w", err)
-		}
-		signer, err = l1sequencer.NewEnclaveSigner(enclaveSignerAddr, keys, logger)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("init enclave signer: %w", err)
-		}
-		logger.Info("Sequencer signer initialized (enclave)",
-			"addr", enclaveSignerAddr, "addresses", l1sequencer.AddrHexes(signer.Addresses()))
-	default:
-		logger.Info("Sequencer signer not configured (no privateKey, no enclaveSignerAddr)")
-	}
-	if signer != nil {
-		l1sequencer.ExposeSignerAddresses("morphnode", signer.Addresses())
-	}
-
-	return tracker, verifier, signer, nil
-}
-
-// startMetricsServer starts the metrics HTTP server asynchronously when addr
-// is non-empty.
-func startMetricsServer(addr string, logger tmlog.Logger) {
 	if addr == "" {
 		logger.Info("metrics server disabled (instrumentation.prometheus_listen_addr is empty)")
-		return
+		return nil
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
@@ -509,6 +370,7 @@ func startMetricsServer(addr string, logger tmlog.Logger) {
 		}
 	}()
 	logger.Info("metrics server started", "addr", addr)
+	return nil
 }
 
 func homeDir(ctx *cli.Context) (string, error) {

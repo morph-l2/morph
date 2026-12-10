@@ -138,6 +138,7 @@ type Engine struct {
 	// knows which slots it must not act in again.
 	highWater uint64
 	producing uint64 // first slot of the window this node is producing
+	paused    bool   // see PauseApply
 
 	queue []Event
 	inbox chan func()
@@ -219,6 +220,9 @@ func (e *Engine) Stop() {
 	<-e.done
 }
 
+// IsValidator reports whether this node votes, i.e. holds a key of the validator set.
+func (e *Engine) IsValidator() bool { return e.self >= 0 }
+
 // Finalized returns the latest finalized block. It is safe to call from any goroutine.
 func (e *Engine) Finalized() Root { return *e.rootSnapshot.Load() }
 
@@ -230,6 +234,30 @@ func (e *Engine) Deliver(peer string, msg Message) {
 // PeerAdded tells the engine about a new peer, which is then brought up to date.
 func (e *Engine) PeerAdded(peer string) {
 	e.post(func() { e.resync(peer) })
+}
+
+// PauseApply keeps the engine from executing blocks until ResumeApply. The
+// node's L1 derivation calls it while it rewrites the execution layer's
+// chain, so that the two do not write to it at the same time. It returns
+// once the engine has stopped.
+func (e *Engine) PauseApply() {
+	paused := make(chan struct{})
+	e.post(func() {
+		e.paused = true
+		close(paused)
+	})
+	select {
+	case <-paused:
+	case <-e.quit:
+	}
+}
+
+func (e *Engine) ResumeApply() {
+	e.post(func() {
+		e.paused = false
+		e.applied = make(map[common.Hash]bool) // the execution layer's chain may have changed
+		e.retryBlocked()
+	})
 }
 
 func (e *Engine) post(fn func()) {
@@ -428,7 +456,7 @@ func (e *Engine) isApplied(hash common.Hash) bool {
 // block is missing (it is then requested from peers), invalid, or could not
 // be executed.
 func (e *Engine) ensureApplied(hash common.Hash, validate bool) bool {
-	if validate && e.invalid[hash] {
+	if e.paused || (validate && e.invalid[hash]) {
 		return false
 	}
 	var chain []*block

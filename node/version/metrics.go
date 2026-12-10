@@ -44,7 +44,7 @@ func PrometheusMetrics(namespace, version, gitCommit, buildTime string) *Info {
 
 // NopMetrics returns an Info that discards its observation (no registration).
 // Mirrors the NopMetrics helpers used by the other metrics packages (e.g.
-// hakeeper.NopMetrics) for tests that don't need a live Prometheus registry.
+// derivation.NopMetrics) for tests that don't need a live Prometheus registry.
 func NopMetrics() *Info {
 	return &Info{gauge: discard.NewGauge()}
 }

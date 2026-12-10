@@ -52,12 +52,6 @@ var (
 		EnvVar: prefixEnvVar("L2_CDM_CONTRACT_ADDRESS"),
 	}
 
-	L2SequencerAddr = cli.StringFlag{
-		Name:   "l2SequencerContractAddr",
-		Usage:  "l2sequencer contract address",
-		EnvVar: prefixEnvVar("L2_SEQUENCER_CONTRACT_ADDRESS"),
-	}
-
 	L1NodeAddr = cli.StringFlag{
 		Name:   "l1.rpc",
 		Usage:  "Address of L1 User JSON-RPC endpoint to use (eth namespace required)",
@@ -144,18 +138,6 @@ var (
 		EnvVar: prefixEnvVar("TDM_CONFIG"),
 	}
 
-	DevSequencer = &cli.BoolFlag{
-		Name:   "dev-sequencer",
-		Usage:  "explicitly specify that running as a sequencer. If it enables, the tendermint validator/batch params won't be changed no matter what happens to staking/gov contacts. Only use in dev/test mode",
-		EnvVar: prefixEnvVar("DEV_SEQUENCER"),
-	}
-
-	MockEnabled = &cli.BoolFlag{
-		Name:   "mock",
-		Usage:  "Enable mock; If enabled, we start a simulated sequencer to manage the block production, just for dev/test use",
-		EnvVar: prefixEnvVar("MOCK_SEQUENCER"),
-	}
-
 	LegacyValidatorMode = cli.BoolFlag{
 		Name:   "validator",
 		Usage:  "Deprecated compatibility alias for --derivation.verify-mode=layer1",
@@ -199,104 +181,28 @@ var (
 		EnvVar: prefixEnvVar("DERIVATION_FETCH_BLOCK_RANGE"),
 	}
 
-	// L1 Sequencer options
-	L1SequencerContractAddr = cli.StringFlag{
-		Name:   "l1.sequencerContract",
-		Usage:  "L1 Sequencer contract address for signature verification",
-		EnvVar: prefixEnvVar("L1_SEQUENCER_CONTRACT"),
+	// Alpenglow consensus
+	AlpenglowValidators = cli.StringFlag{
+		Name:   "alpenglow.validators",
+		Usage:  "Path to the validator set file, identical on every node of the network (default: <home>/config/validators.json)",
+		EnvVar: prefixEnvVar("ALPENGLOW_VALIDATORS"),
 	}
-
-	// SequencerUpgradeTime overrides the PBFT->single-sequencer upgrade timestamp.
-	// Unit: Unix milliseconds (matches block.Time.UnixMilli()). If unset, --mainnet / --hoodi
-	// selects the corresponding built-in network default; without a network flag, the upgrade
-	// package's existing default is left unchanged.
-	SequencerUpgradeTime = cli.Int64Flag{
-		Name:   "sequencerUpgradeTime",
-		Usage:  "Unix timestamp (milliseconds) at which consensus switches to sequencer mode",
-		EnvVar: prefixEnvVar("SEQUENCER_UPGRADE_TIME"),
+	AlpenglowKey = cli.StringFlag{
+		Name:   "alpenglow.key",
+		Usage:  "Path to this node's validator key file (default: <home>/config/validator_key.json). A node without a key file follows the chain without voting",
+		EnvVar: prefixEnvVar("ALPENGLOW_KEY"),
 	}
-	// These flags own the block-production interval defaults (single source of
-	// truth). The tendermint sequencer package carries no default, so Value must
-	// stay set here.
-	SequencerBlockInterval = cli.DurationFlag{
-		Name:   "sequencerBlockInterval",
-		Usage:  "Empty-block fallback interval: max time between blocks when the txpool is empty. Must be greater than --sequencerFastBlockInterval.",
-		EnvVar: prefixEnvVar("SEQUENCER_BLOCK_INTERVAL"),
-		Value:  2 * time.Second,
+	AlpenglowBlockTime = cli.DurationFlag{
+		Name:   "alpenglow.blockTime",
+		Usage:  "Interval between the blocks of a leader window. Every slot produces a block, empty or not",
+		EnvVar: prefixEnvVar("ALPENGLOW_BLOCK_TIME"),
+		Value:  400 * time.Millisecond,
 	}
-	SequencerFastBlockInterval = cli.DurationFlag{
-		Name:   "sequencerFastBlockInterval",
-		Usage:  "Txpool polling interval: a block is produced immediately when pending txs are found. Must be less than --sequencerBlockInterval.",
-		EnvVar: prefixEnvVar("SEQUENCER_FAST_BLOCK_INTERVAL"),
-		Value:  300 * time.Millisecond,
-	}
-
-	L1SyncLagThreshold = cli.DurationFlag{
-		Name:   "l1.syncLagThreshold",
-		Usage:  "L1 sync lag threshold for warning logs",
-		EnvVar: prefixEnvVar("L1_SYNC_LAG_THRESHOLD"),
-		Value:  5 * time.Minute,
-	}
-
-	// Sequencer private key(s) for block signing (hex encoded, optional 0x
-	// prefix). Comma-separated for several keys: before each block the node
-	// signs with whichever key the L1 contract designates for that height.
-	SequencerPrivateKey = cli.StringFlag{
-		Name:   "sequencer.privateKey",
-		Usage:  "Sequencer private key(s) for block signing (hex encoded; comma-separated for multiple keys)",
-		EnvVar: prefixEnvVar("SEQUENCER_PRIVATE_KEY"),
-	}
-
-	// Vsock address of the Nitro Enclave signer. Accepts both
-	// `CID:port` (legacy) and `vsock:CID:port` (matches ops-cli's
-	// --addr convention so the same string works in either tool).
-	// Mutually exclusive with sequencer.privateKey — with this set,
-	// the node never sees the plaintext key, signing happens via the
-	// enclave. Which keys the enclave loads is configured with env pairs
-	// MORPH_NODE_SEQUENCER_ENCLAVE_KMS_KEY_ID_<n> /
-	// MORPH_NODE_SEQUENCER_ENCLAVE_SECRET_ID_<n> (one pair per key, any
-	// number of keys); see l1sequencer.ParseEnclaveKeys.
-	SequencerEnclaveSignerAddr = cli.StringFlag{
-		Name:   "sequencer.enclaveSignerAddr",
-		Usage:  "Vsock address of the enclave signer: `CID:port` or `vsock:CID:port`. Mutually exclusive with sequencer.privateKey.",
-		EnvVar: prefixEnvVar("SEQUENCER_ENCLAVE_SIGNER_ADDR"),
-	}
-
-	// Sequencer HA flags (all prefixed with ha.)
-	SequencerHAEnabled = cli.BoolFlag{
-		Name:   "ha.enabled",
-		Usage:  "Enable sequencer HA mode (overrides config file).",
-		EnvVar: prefixEnvVar("HA_ENABLED"),
-	}
-	SequencerHAConfig = cli.StringFlag{
-		Name:   "ha.config",
-		Usage:  "Path to sequencer HA config file (TOML). If not set, HA is disabled.",
-		EnvVar: prefixEnvVar("HA_CONFIG"),
-	}
-	SequencerHABootstrap = cli.BoolFlag{
-		Name:   "ha.bootstrap",
-		Usage:  "Bootstrap a new Raft cluster as leader (overrides config file).",
-		EnvVar: prefixEnvVar("HA_BOOTSTRAP"),
-	}
-	SequencerHAJoin = cli.StringSliceFlag{
-		Name:   "ha.join",
-		Usage:  "Management RPC addresses of existing cluster nodes to join (comma-separated, overrides config file).",
-		EnvVar: prefixEnvVar("HA_JOIN"),
-	}
-	SequencerHAServerID = cli.StringFlag{
-		Name:   "ha.server-id",
-		Usage:  "Unique server ID for this node (overrides config file; defaults to hostname).",
-		EnvVar: prefixEnvVar("HA_SERVER_ID"),
-	}
-	SequencerHAAdvertisedAddr = cli.StringFlag{
-		Name:   "ha.advertised-addr",
-		Usage:  "Raft advertised address (host:port). Supports hostname (e.g. node-0:9400) or IP. Auto-detected if not set.",
-		EnvVar: prefixEnvVar("HA_ADVERTISED_ADDR"),
-	}
-	SequencerHARPCToken = cli.StringFlag{
-		Name:   "ha.rpc-token",
-		Usage:  "Auth token for HAKeeper RPC write APIs. If empty, auth is disabled.",
-		EnvVar: prefixEnvVar("HA_RPC_TOKEN"),
+	AlpenglowTimeout = cli.DurationFlag{
+		Name:   "alpenglow.timeout",
+		Usage:  "How long to wait for a leader's block, on top of the block time, before voting to skip its slot. Should cover three network delays plus block execution",
+		EnvVar: prefixEnvVar("ALPENGLOW_TIMEOUT"),
+		Value:  1200 * time.Millisecond,
 	}
 
 	MainnetFlag = cli.BoolFlag{
@@ -367,14 +273,14 @@ var (
 	// metrics
 	MetricsServerEnable = cli.BoolFlag{
 		Name:   "metrics-server-enable",
-		Usage:  "Whether the layer1 validator serves Prometheus metrics. Overrides [instrumentation] prometheus from config.toml when explicitly set.",
+		Usage:  "Whether the node serves Prometheus metrics. Overrides [instrumentation] prometheus from config.toml when explicitly set.",
 		EnvVar: prefixEnvVar("METRICS_SERVER_ENABLE"),
 	}
-	// MetricsPort optionally overrides the layer1 validator metrics port. When
-	// unset, the complete Tendermint instrumentation address is preserved.
+	// MetricsPort optionally overrides the metrics port. When unset, the
+	// complete [instrumentation] address from config.toml is preserved.
 	MetricsPort = cli.Uint64Flag{
 		Name:   "metrics-port",
-		Usage:  "Port the validator metrics server binds to. Overrides [instrumentation] prometheus_listen_addr from config.toml when set (layer1 verify mode only).",
+		Usage:  "Port the metrics server binds to. Overrides the port of [instrumentation] prometheus_listen_addr from config.toml when set.",
 		Value:  26660,
 		EnvVar: prefixEnvVar("METRICS_PORT"),
 	}
@@ -389,7 +295,6 @@ var Flags = []cli.Flag{
 	L2EngineJWTSecret,
 	MaxL1MessageNumPerBlock,
 	L2CrossDomainMessengerContractAddr,
-	L2SequencerAddr,
 
 	// sync optioins
 	SyncDepositContractAddr,
@@ -405,9 +310,7 @@ var Flags = []cli.Flag{
 	DBCache,
 	DBFreezer,
 
-	DevSequencer,
 	TendermintConfigPath,
-	MockEnabled,
 	LegacyValidatorMode,
 
 	// derivation
@@ -422,21 +325,11 @@ var Flags = []cli.Flag{
 	DerivationReorgCheckDepth,
 	L1BeaconAddr,
 
-	// L1 Sequencer options
-	L1SequencerContractAddr,
-	L1SyncLagThreshold,
-	SequencerUpgradeTime,
-	SequencerBlockInterval,
-	SequencerFastBlockInterval,
-	SequencerPrivateKey,
-	SequencerEnclaveSignerAddr,
-	SequencerHAEnabled,
-	SequencerHAConfig,
-	SequencerHABootstrap,
-	SequencerHAJoin,
-	SequencerHAServerID,
-	SequencerHAAdvertisedAddr,
-	SequencerHARPCToken,
+	// alpenglow consensus
+	AlpenglowValidators,
+	AlpenglowKey,
+	AlpenglowBlockTime,
+	AlpenglowTimeout,
 
 	MainnetFlag,
 	HoodiFlag,
