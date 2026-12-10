@@ -113,17 +113,24 @@ func NewLocalAccount(name string, privKey *ecdsa.PrivateKey, signer ethtypes.Sig
 	return &Account{name: name, privKey: privKey, signer: signer, journal: journal}
 }
 
+// extSignTimeout bounds one external sign HTTP request.
+const extSignTimeout = 60 * time.Second
+
 // NewExternalAccount creates an account that signs through the external sign
 // service on behalf of addr, reusing the shared app credentials.
 // The address is sent to the sign machine in lowercase: the sign machine's
 // whitelist is keyed by the lowercase address (the historical convention),
 // and a checksummed address fails its signature verification.
 func NewExternalAccount(name string, addr common.Address, cfg ExternalSignConfig, signer ethtypes.Signer, journal *localpool.Journal) *Account {
+	extSigner := externalsign.NewExternalSign(cfg.Appid, cfg.RsaPriv, strings.ToLower(addr.Hex()), cfg.Chain, signer)
+	// resty has no timeout by default; a hung sign service would otherwise
+	// block the caller forever while it holds processtxMu / sharedAcctMu.
+	extSigner.Client.SetTimeout(extSignTimeout)
 	return &Account{
 		name:       name,
 		extAddress: addr,
 		useExtSign: true,
-		extSigner:  externalsign.NewExternalSign(cfg.Appid, cfg.RsaPriv, strings.ToLower(addr.Hex()), cfg.Chain, signer),
+		extSigner:  extSigner,
 		extURL:     cfg.Url,
 		signer:     signer,
 		journal:    journal,

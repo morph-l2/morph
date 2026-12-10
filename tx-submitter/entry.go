@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -26,9 +27,24 @@ import (
 	"github.com/morph-l2/go-ethereum/crypto"
 	"github.com/morph-l2/go-ethereum/ethclient"
 	"github.com/morph-l2/go-ethereum/log"
+	"github.com/morph-l2/go-ethereum/rpc"
 	"github.com/urfave/cli"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
+
+// rpcHTTPTimeout bounds every L1/L2 HTTP RPC request, so a node that accepts
+// the connection but never answers fails the call (letting L1Clients fail
+// over) instead of blocking the caller forever.
+const rpcHTTPTimeout = 60 * time.Second
+
+// dialRPC dials an RPC endpoint; HTTP endpoints get a bounded http.Client.
+func dialRPC(ctx context.Context, url string) (*ethclient.Client, error) {
+	c, err := rpc.DialOptions(ctx, url, rpc.WithHTTPClient(&http.Client{Timeout: rpcHTTPTimeout}))
+	if err != nil {
+		return nil, err
+	}
+	return ethclient.NewClient(c), nil
+}
 
 // Main is the entrypoint into the batch submitter service. This method returns
 // a closure that executes the service and blocks until the service exits. The
@@ -115,7 +131,7 @@ func Main() func(ctx *cli.Context) error {
 		var l1List []iface.L1Client
 		var chainID *big.Int
 		for _, url := range cfg.L1EthRpcs {
-			c, err := ethclient.DialContext(ctx, url)
+			c, err := dialRPC(ctx, url)
 			if err != nil {
 				log.Warn("failed to connect to L1 provider", "url", url, "err", err)
 				continue
@@ -142,11 +158,11 @@ func Main() func(ctx *cli.Context) error {
 
 		// l2 rpcs
 		var l2Clients []iface.L2Client
-		for _, rpc := range cfg.L2EthRpcs {
+		for _, url := range cfg.L2EthRpcs {
 
-			l2Client, err := ethclient.DialContext(ctx, rpc)
+			l2Client, err := dialRPC(ctx, url)
 			if err != nil {
-				log.Warn("failed to connect to L2 provider", "url", rpc)
+				log.Warn("failed to connect to L2 provider", "url", url)
 				continue
 			}
 			l2Clients = append(l2Clients, l2Client)
