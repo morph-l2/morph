@@ -13,6 +13,12 @@ import (
 	tmlog "github.com/tendermint/tendermint/libs/log"
 )
 
+// ErrNotReady is wrapped by Executor.ValidateBlock and Executor.ApplyBlock
+// when a block cannot be judged or executed yet — the node has not synced the
+// L1 data it refers to, or the execution layer cannot be reached. The engine
+// tries again later. Any other error means the block is invalid.
+var ErrNotReady = errors.New("not ready")
+
 // Executor is the execution layer as the consensus sees it. Blocks are opaque
 // payloads identified by their hash; only the executor looks inside.
 type Executor interface {
@@ -21,15 +27,16 @@ type Executor interface {
 	HasBlock(hash common.Hash) bool
 	// BuildBlock assembles a new block on top of an executed parent.
 	BuildBlock(parent common.Hash) (payload []byte, err error)
-	// DecodeBlock returns a block's identity. It recomputes the hash from the
-	// content, so a payload cannot claim a hash it does not have.
+	// DecodeBlock returns a block's identity. It must only accept a payload
+	// that is the one canonical encoding of the block with that hash, so
+	// that a hash never stands for two different payloads.
 	DecodeBlock(payload []byte) (hash, parent common.Hash, number uint64, err error)
 	// ValidateBlock runs the checks that execution alone does not cover and
 	// that a validator must make before voting for a block. The parent must
 	// have been executed.
 	ValidateBlock(payload []byte) error
 	// ApplyBlock executes a block and makes it the head. The parent must
-	// have been executed. Applying a known block is not an error.
+	// have been executed.
 	ApplyBlock(payload []byte) error
 	// GetBlock returns the payload of an executed block.
 	GetBlock(hash common.Hash) (payload []byte, err error)
@@ -42,12 +49,15 @@ type Network interface {
 	Broadcast(msg Message, except string)
 	Send(peer string, msg Message)
 	Peers() []string
+	// Disconnect drops a peer that sent something provably wrong.
+	Disconnect(peer string, reason error)
 }
 
 // StateStore persists the little state the engine needs across restarts.
 type StateStore interface {
 	ReadAlpenglow(key string) []byte
 	WriteAlpenglow(key string, value []byte) error
+	DeleteAlpenglow(key string) error
 }
 
 type Config struct {
@@ -73,12 +83,23 @@ const (
 	tickInterval    = 250 * time.Millisecond
 	repairRetry     = time.Second
 	repairGiveUp    = time.Minute
+	applyBackoff    = time.Second
 	maxRepairBlocks = 64
 	maxRepairBytes  = 8 << 20
+	// maxRepairPerTick bounds the repair requests served to one peer per
+	// tick: each one costs execution-layer reads on the consensus goroutine.
+	maxRepairPerTick = 4
+	// proposalLookahead is how far past the frontier a proposal may be. A
+	// leader only proposes in the window right after the frontier; the
+	// second window absorbs certificates that are still on their way here.
+	proposalLookahead = 2 * WindowSize
 
-	storeKeyRoot      = "root"
-	storeKeyHighWater = "highwater"
+	storeKeyRoot     = "root"
+	storeKeyVoted    = "highwater"
+	storeKeyProposed = "proposed"
 )
+
+func voteKey(slot uint64) string { return fmt.Sprintf("votes/%d", slot) }
 
 // Root is the latest finalized block together with the certificates that
 // prove its finalization (none for the genesis block).
@@ -93,13 +114,20 @@ type block struct {
 	hash    common.Hash
 	parent  common.Hash
 	number  uint64
+	slot    uint64 // the slot it was proposed in; 0 if it was fetched by hash
 	payload []byte
 	seen    time.Time
+	applied bool // known to be executed
 }
 
 type wantedBlock struct {
 	since time.Time
 	asked time.Time
+}
+
+type produceJob struct {
+	slot   uint64
+	parent common.Hash
 }
 
 // Engine runs Alpenglow for one node. A node with a validator key votes and
@@ -123,9 +151,10 @@ type Engine struct {
 	votor *Votor // nil for an observer
 
 	blocks    map[common.Hash]*block
-	slotBlock map[uint64]common.Hash // the first block proposed in each slot
-	applied   map[common.Hash]bool   // blocks known to be executed
-	invalid   map[common.Hash]bool   // blocks the execution layer rejected
+	slotBlock map[uint64]common.Hash    // the first block proposed in each slot
+	known     map[common.Hash]bool      // blocks not stored here that the execution layer has
+	invalid   map[common.Hash]bool      // blocks this node will not vote for
+	failed    map[common.Hash]time.Time // when a block last failed to execute
 	wanted    map[common.Hash]*wantedBlock
 
 	root         Root
@@ -133,12 +162,15 @@ type Engine struct {
 	pendingFinal *Event // the highest finalized block not applied yet
 	lastProgress time.Time
 
-	// highWater is the highest slot this node proposed or voted in. It is
-	// persisted before anything is sent, so that after a restart the node
-	// knows which slots it must not act in again.
-	highWater uint64
-	producing uint64 // first slot of the window this node is producing
-	paused    bool   // see PauseApply
+	// What the node must remember across restarts so that it never
+	// contradicts itself. Each is stored before anything is sent.
+	votedUpTo    uint64 // highest slot holding a stored vote of this node
+	proposedUpTo uint64 // highest slot this node proposed a block in
+
+	producing    uint64      // first slot of the window this node is producing
+	retryProduce *produceJob // a block that could not be built yet
+	paused       bool        // see PauseApply
+	repairServed map[string]int
 
 	queue []Event
 	inbox chan func()
@@ -154,34 +186,41 @@ func NewEngine(cfg Config, vs *ValidatorSet, key *SecretKey, exec Executor, stor
 		return nil, fmt.Errorf("read genesis block: %w", err)
 	}
 	e := &Engine{
-		cfg:       cfg,
-		vs:        vs,
-		chain:     genesis,
-		self:      -1,
-		exec:      exec,
-		store:     store,
-		logger:    logger.With("module", "alpenglow"),
-		blocks:    make(map[common.Hash]*block),
-		slotBlock: make(map[uint64]common.Hash),
-		applied:   make(map[common.Hash]bool),
-		invalid:   make(map[common.Hash]bool),
-		wanted:    make(map[common.Hash]*wantedBlock),
-		root:      Root{Hash: genesis},
-		inbox:     make(chan func(), 4096),
-		quit:      make(chan struct{}),
-		done:      make(chan struct{}),
+		cfg:          cfg,
+		vs:           vs,
+		chain:        genesis,
+		self:         -1,
+		exec:         exec,
+		store:        store,
+		logger:       logger.With("module", "alpenglow"),
+		blocks:       make(map[common.Hash]*block),
+		slotBlock:    make(map[uint64]common.Hash),
+		known:        make(map[common.Hash]bool),
+		invalid:      make(map[common.Hash]bool),
+		failed:       make(map[common.Hash]time.Time),
+		wanted:       make(map[common.Hash]*wantedBlock),
+		repairServed: make(map[string]int),
+		root:         Root{Hash: genesis},
+		inbox:        make(chan func(), 4096),
+		quit:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	if raw := store.ReadAlpenglow(storeKeyRoot); len(raw) > 0 {
 		if err := rlp.DecodeBytes(raw, &e.root); err != nil {
 			return nil, fmt.Errorf("decode stored finalized block: %w", err)
 		}
 	}
-	if !exec.HasBlock(e.root.Hash) {
-		return nil, fmt.Errorf("execution layer does not have the finalized block %s of slot %d", e.root.Hash, e.root.Slot)
+	if exec.HasBlock(e.root.Hash) {
+		e.known[e.root.Hash] = true
+	} else {
+		// The execution layer lost blocks it had (it crashed before
+		// persisting them, or its data was replaced). They are fetched from
+		// peers again as soon as something needs them.
+		e.logger.Error("execution layer does not have the finalized block, it will be fetched from peers",
+			"slot", e.root.Slot, "hash", e.root.Hash)
 	}
-	if raw := store.ReadAlpenglow(storeKeyHighWater); len(raw) == 8 {
-		e.highWater = binary.BigEndian.Uint64(raw)
-	}
+	e.votedUpTo = readSlot(store, storeKeyVoted)
+	e.proposedUpTo = readSlot(store, storeKeyProposed)
 	if key != nil {
 		if e.self = vs.IndexOf(key.PublicKey()); e.self >= 0 {
 			e.key = key
@@ -193,9 +232,55 @@ func NewEngine(cfg Config, vs *ValidatorSet, key *SecretKey, exec Executor, stor
 	e.rootSnapshot.Store(&root)
 	e.pool = NewPool(vs, e.chain, e.self, e.root.Slot, e.root.Hash, e.parentOf)
 	if e.self >= 0 {
-		e.votor = NewVotor(e, e.root.Slot, e.highWater)
+		e.votor = NewVotor(e, e.root.Slot)
+		if err := e.restoreVotes(); err != nil {
+			return nil, err
+		}
 	}
 	return e, nil
+}
+
+func readSlot(store StateStore, key string) uint64 {
+	if raw := store.ReadAlpenglow(key); len(raw) == 8 {
+		return binary.BigEndian.Uint64(raw)
+	}
+	return 0
+}
+
+// restoreVotes replays the votes this node cast above the finalized slot
+// before it stopped. Without them the node could vote differently in a slot
+// it already voted in; and if every validator forgot its votes at once, the
+// slots they were voting in could never be certified again.
+func (e *Engine) restoreVotes() error {
+	restored := 0
+	for slot := e.root.Slot + 1; slot <= e.votedUpTo; slot++ {
+		raw := e.store.ReadAlpenglow(voteKey(slot))
+		if len(raw) == 0 {
+			continue
+		}
+		var votes []*Vote
+		if err := rlp.DecodeBytes(raw, &votes); err != nil {
+			return fmt.Errorf("decode stored votes of slot %d: %w", slot, err)
+		}
+		for _, vote := range votes {
+			if int(vote.Validator) != e.self || vote.Slot != slot {
+				continue // stored under another validator key
+			}
+			added, _, events, err := e.pool.AddVote(vote, false)
+			if err != nil {
+				return fmt.Errorf("restore stored vote of slot %d: %w", slot, err)
+			}
+			if added {
+				e.votor.Restore(vote)
+				e.queue = append(e.queue, events...)
+				restored++
+			}
+		}
+	}
+	if restored > 0 {
+		e.logger.Info("restored own votes above the finalized slot", "votes", restored, "upToSlot", e.votedUpTo)
+	}
+	return nil
 }
 
 // SetNetwork must be called before Start.
@@ -207,11 +292,14 @@ func (e *Engine) Start() error {
 	}
 	e.logger.Info("alpenglow started",
 		"validators", e.vs.Len(), "validatorIndex", e.self,
-		"finalizedSlot", e.root.Slot, "finalizedBlock", e.root.Number, "sealedSlot", e.highWater,
+		"finalizedSlot", e.root.Slot, "finalizedBlock", e.root.Number,
 		"blockTime", e.cfg.BlockTime, "timeout", e.cfg.Timeout)
 	e.lastProgress = time.Now()
 	go e.loop()
-	e.post(func() { e.queue = append(e.queue, e.pool.Start()...) })
+	e.post(func() {
+		e.queue = append(e.queue, e.pool.Start()...)
+		e.ensureWindowTimeouts()
+	})
 	return nil
 }
 
@@ -255,7 +343,11 @@ func (e *Engine) PauseApply() {
 func (e *Engine) ResumeApply() {
 	e.post(func() {
 		e.paused = false
-		e.applied = make(map[common.Hash]bool) // the execution layer's chain may have changed
+		// The execution layer's chain may have changed underneath.
+		e.known = make(map[common.Hash]bool)
+		for _, b := range e.blocks {
+			b.applied = false
+		}
 		e.retryBlocked()
 	})
 }
@@ -325,6 +417,7 @@ func (e *Engine) drain() {
 
 func (e *Engine) onTick() {
 	now := time.Now()
+	e.repairServed = make(map[string]int)
 	for hash, w := range e.wanted {
 		switch {
 		case e.blocks[hash] != nil || now.Sub(w.since) > repairGiveUp:
@@ -333,6 +426,10 @@ func (e *Engine) onTick() {
 		case now.Sub(w.asked) >= repairRetry:
 			e.askRepair(hash)
 		}
+	}
+	if job := e.retryProduce; job != nil {
+		e.retryProduce = nil
+		e.produce(job.slot, job.parent)
 	}
 	e.retryBlocked()
 	if now.Sub(e.lastProgress) >= e.cfg.Standstill {
@@ -361,13 +458,13 @@ func (e *Engine) handle(peer string, msg Message) {
 	case *Vote:
 		added, certs, events, err := e.pool.AddVote(m, true)
 		if err != nil {
-			e.logger.Debug("rejected vote", "peer", peer, "err", err)
+			// Votes are not relayed: a bad vote is the sender's own.
+			e.net.Disconnect(peer, err)
 		}
 		if added {
 			e.logger.Debug("received vote", "type", m.Type, "slot", m.Slot, "validator", m.Validator)
 		}
-		// Votes are sent by their author to everyone and are not relayed;
-		// certificates are (Definition 13).
+		// Certificates, unlike votes, are passed on (Definition 13).
 		for _, c := range certs {
 			e.net.Broadcast(c, "")
 		}
@@ -375,7 +472,8 @@ func (e *Engine) handle(peer string, msg Message) {
 	case *Certificate:
 		added, events, err := e.pool.AddCert(m)
 		if err != nil {
-			e.logger.Debug("rejected certificate", "peer", peer, "err", err)
+			// Nodes verify a certificate before passing it on.
+			e.net.Disconnect(peer, err)
 			return
 		}
 		if added {
@@ -390,7 +488,7 @@ func (e *Engine) handle(peer string, msg Message) {
 }
 
 func (e *Engine) handleProposal(peer string, p *Proposal) {
-	if p.Slot <= e.root.Slot || p.Slot > e.root.Slot+MaxSlotLookahead {
+	if p.Slot <= e.root.Slot || p.Slot > e.pool.Frontier()+proposalLookahead {
 		return
 	}
 	// Only the first block of a slot is voted on. Another block of the same
@@ -400,19 +498,19 @@ func (e *Engine) handleProposal(peer string, p *Proposal) {
 	}
 	hash, parent, number, err := e.exec.DecodeBlock(p.Payload)
 	if err != nil {
-		e.logger.Debug("rejected proposal", "peer", peer, "slot", p.Slot, "err", err)
+		e.net.Disconnect(peer, fmt.Errorf("proposal for slot %d: %w", p.Slot, err))
 		return
 	}
 	leader := e.vs.Leader(e.chain, p.Slot)
 	if !e.vs.Key(leader).Verify(signBytes(e.chain, kindProposal, p.Slot, hash), p.Signature) {
-		e.logger.Debug("rejected proposal: not signed by the slot leader", "peer", peer, "slot", p.Slot)
+		e.net.Disconnect(peer, fmt.Errorf("proposal for slot %d is not signed by its leader", p.Slot))
 		return
 	}
 	e.acceptProposal(peer, p, hash, parent, number)
 }
 
 func (e *Engine) acceptProposal(from string, p *Proposal, hash, parent common.Hash, number uint64) {
-	e.storeBlock(hash, parent, number, p.Payload)
+	e.storeBlock(hash, parent, number, p.Slot, p.Payload)
 	e.slotBlock[p.Slot] = hash
 	e.net.Broadcast(p, from)
 	e.logger.Debug("block proposed", "slot", p.Slot, "number", number, "hash", hash)
@@ -422,9 +520,11 @@ func (e *Engine) acceptProposal(from string, p *Proposal, hash, parent common.Ha
 	e.retryBlocked()
 }
 
-func (e *Engine) storeBlock(hash, parent common.Hash, number uint64, payload []byte) {
-	if e.blocks[hash] == nil {
-		e.blocks[hash] = &block{hash: hash, parent: parent, number: number, payload: payload, seen: time.Now()}
+func (e *Engine) storeBlock(hash, parent common.Hash, number, slot uint64, payload []byte) {
+	if b := e.blocks[hash]; b == nil {
+		e.blocks[hash] = &block{hash: hash, parent: parent, number: number, slot: slot, payload: payload, seen: time.Now()}
+	} else if b.slot == 0 {
+		b.slot = slot
 	}
 	delete(e.wanted, hash)
 }
@@ -438,15 +538,19 @@ func (e *Engine) parentOf(hash common.Hash) (common.Hash, bool) {
 
 // ---- execution ----
 
-func (e *Engine) isApplied(hash common.Hash) bool {
-	if hash == e.root.Hash || e.applied[hash] {
-		return true
+// hasBlock asks the execution layer whether it has a block and remembers a
+// positive answer.
+func (e *Engine) hasBlock(hash common.Hash) bool {
+	if b := e.blocks[hash]; b != nil {
+		if !b.applied && e.exec.HasBlock(hash) {
+			b.applied = true
+		}
+		return b.applied
 	}
-	if e.exec.HasBlock(hash) {
-		e.applied[hash] = true
-		return true
+	if !e.known[hash] && e.exec.HasBlock(hash) {
+		e.known[hash] = true
 	}
-	return false
+	return e.known[hash]
 }
 
 // ensureApplied executes the block and every ancestor the execution layer is
@@ -459,26 +563,42 @@ func (e *Engine) ensureApplied(hash common.Hash, validate bool) bool {
 	if e.paused || (validate && e.invalid[hash]) {
 		return false
 	}
+	// Collect the blocks to execute by walking the stored chain, without
+	// asking the execution layer about every block on the way: a node that
+	// is catching up holds a long chain here and walks it often.
 	var chain []*block
-	for h := hash; !e.isApplied(h); {
+	for h := hash; ; {
 		b := e.blocks[h]
 		if b == nil {
+			if e.hasBlock(h) {
+				break
+			}
 			e.want(h)
 			return false
+		}
+		if b.applied {
+			break
 		}
 		chain = append(chain, b)
 		h = b.parent
 	}
-	apply := func(b *block) bool {
-		if err := e.exec.ApplyBlock(b.payload); err != nil {
-			e.logger.Error("failed to execute block", "number", b.number, "hash", b.hash, "err", err)
-			return false
+	apply := func(b *block) error {
+		if e.hasBlock(b.hash) {
+			return nil
 		}
-		e.applied[b.hash] = true
-		return true
+		if at, ok := e.failed[b.hash]; ok && time.Since(at) < applyBackoff {
+			return fmt.Errorf("%w: failed moments ago", ErrNotReady)
+		}
+		if err := e.exec.ApplyBlock(b.payload); err != nil {
+			e.failed[b.hash] = time.Now()
+			e.logger.Error("failed to execute block", "number", b.number, "hash", b.hash, "err", err)
+			return err
+		}
+		b.applied = true
+		return nil
 	}
 	for i := len(chain) - 1; i >= 1; i-- {
-		if !apply(chain[i]) {
+		if apply(chain[i]) != nil {
 			return false
 		}
 	}
@@ -488,16 +608,22 @@ func (e *Engine) ensureApplied(hash common.Hash, validate bool) bool {
 			return false
 		}
 		if err := e.exec.ValidateBlock(b.payload); err != nil {
-			e.logger.Error("proposed block failed validation, not voting for it", "number", b.number, "hash", hash, "err", err)
-			e.invalid[hash] = true
+			if errors.Is(err, ErrNotReady) {
+				e.logger.Debug("cannot validate proposed block yet", "number", b.number, "hash", hash, "err", err)
+			} else {
+				e.logger.Error("proposed block failed validation, not voting for it", "number", b.number, "hash", hash, "err", err)
+				e.invalid[hash] = true
+			}
 			return false
 		}
 	}
-	if len(chain) > 0 && !apply(chain[0]) {
-		if validate {
-			e.invalid[hash] = true
+	if len(chain) > 0 {
+		if err := apply(chain[0]); err != nil {
+			if validate && !errors.Is(err, ErrNotReady) {
+				e.invalid[hash] = true
+			}
+			return false
 		}
-		return false
 	}
 	return true
 }
@@ -521,6 +647,7 @@ func (e *Engine) advanceFinal() {
 	}
 	e.pendingFinal = nil
 
+	old := e.root
 	root := Root{Slot: pf.Slot, Hash: pf.Hash, Number: e.blockNumber(pf.Hash), Proof: e.pool.FinalityProof(pf.Slot)}
 	if raw, err := rlp.EncodeToBytes(&root); err != nil {
 		e.logger.Error("failed to encode finalized block", "err", err)
@@ -532,8 +659,10 @@ func (e *Engine) advanceFinal() {
 	e.rootSnapshot.Store(&root)
 	e.lastProgress = time.Now()
 
+	// Everything at or below the finalized block is either part of the
+	// finalized chain, which the execution layer now has, or dead.
 	for hash, b := range e.blocks {
-		if b.number <= root.Number {
+		if b.number <= root.Number || (b.slot != 0 && b.slot <= root.Slot) {
 			delete(e.blocks, hash)
 		}
 	}
@@ -542,15 +671,36 @@ func (e *Engine) advanceFinal() {
 			delete(e.slotBlock, slot)
 		}
 	}
-	e.applied = make(map[common.Hash]bool)
+	for slot := old.Slot + 1; slot <= root.Slot && slot <= e.votedUpTo; slot++ {
+		if err := e.store.DeleteAlpenglow(voteKey(slot)); err != nil {
+			e.logger.Error("failed to delete stored votes", "slot", slot, "err", err)
+		}
+	}
+	e.known = map[common.Hash]bool{root.Hash: true}
 	e.invalid = make(map[common.Hash]bool)
+	e.failed = make(map[common.Hash]time.Time)
 	if e.votor != nil {
 		e.votor.Prune(root.Slot)
 	}
 	e.queue = append(e.queue, e.pool.SetRoot(root.Slot, root.Hash)...)
+	e.ensureWindowTimeouts()
 
 	fast := len(root.Proof) == 1
 	e.logger.Info("finalized block", "slot", root.Slot, "number", root.Number, "hash", root.Hash, "fast", fast)
+}
+
+// ensureWindowTimeouts makes sure the leader window the node is in the middle
+// of has its timeouts. A window gets them when its first slot's parent
+// becomes ready, which this node never sees if it starts, or catches up to, a
+// finalized slot inside the window. Without them the node would neither vote
+// for the rest of that window nor skip it.
+func (e *Engine) ensureWindowTimeouts() {
+	if e.votor == nil {
+		return
+	}
+	if next := e.root.Slot + 1; !isWindowStart(next) {
+		e.votor.EnsureTimeouts(windowStart(next))
+	}
 }
 
 func (e *Engine) blockNumber(hash common.Hash) uint64 {
@@ -570,17 +720,27 @@ func (e *Engine) blockNumber(hash common.Hash) uint64 {
 
 // ---- voting ----
 
-// raiseHighWater records, durably, that the node is about to act in a slot.
-func (e *Engine) raiseHighWater(slot uint64) error {
-	if slot <= e.highWater {
-		return nil
-	}
+func (e *Engine) writeSlot(key string, slot uint64) error {
 	var raw [8]byte
 	binary.BigEndian.PutUint64(raw[:], slot)
-	if err := e.store.WriteAlpenglow(storeKeyHighWater, raw[:]); err != nil {
+	return e.store.WriteAlpenglow(key, raw[:])
+}
+
+// persistVote stores a vote next to the others this node cast in its slot.
+func (e *Engine) persistVote(vote *Vote, earlier []*Vote) error {
+	raw, err := rlp.EncodeToBytes(append(earlier, vote))
+	if err != nil {
 		return err
 	}
-	e.highWater = slot
+	if err := e.store.WriteAlpenglow(voteKey(vote.Slot), raw); err != nil {
+		return err
+	}
+	if vote.Slot > e.votedUpTo {
+		if err := e.writeSlot(storeKeyVoted, vote.Slot); err != nil {
+			return err
+		}
+		e.votedUpTo = vote.Slot
+	}
 	return nil
 }
 
@@ -589,14 +749,21 @@ func (e *Engine) CastVote(typ VoteType, slot uint64, hash common.Hash) {
 	if slot <= e.root.Slot {
 		return
 	}
-	if err := e.raiseHighWater(slot); err != nil {
-		// Voting without the record could make the node contradict itself after a restart.
-		e.logger.Error("failed to persist voting state, not voting", "slot", slot, "err", err)
-		return
+	earlier := e.pool.OwnVotesAt(slot)
+	for _, v := range earlier {
+		if v.Type == typ && v.BlockHash == hash {
+			return // already cast, before a restart
+		}
 	}
 	vote := &Vote{
 		Type: typ, Slot: slot, BlockHash: hash, Validator: uint16(e.self),
 		Signature: e.key.Sign(signBytes(e.chain, byte(typ), slot, hash)),
+	}
+	// The vote is stored before it is sent: a node that forgot a vote it
+	// sent could contradict it after a restart.
+	if err := e.persistVote(vote, earlier); err != nil {
+		e.logger.Error("failed to persist vote, not voting", "type", typ, "slot", slot, "err", err)
+		return
 	}
 	added, certs, events, err := e.pool.AddVote(vote, false)
 	if err != nil {
@@ -634,7 +801,7 @@ func (e *Engine) ScheduleTimeouts(first uint64) {
 // maybeProduce starts this node's leader window once a parent for its first
 // slot is ready.
 func (e *Engine) maybeProduce(slot uint64, parent common.Hash) {
-	if e.vs.Leader(e.chain, slot) != e.self || slot <= e.highWater || e.producing == slot {
+	if e.vs.Leader(e.chain, slot) != e.self || slot <= e.proposedUpTo || e.producing == slot {
 		return
 	}
 	e.producing = slot
@@ -649,29 +816,38 @@ func (e *Engine) maybeProduce(slot uint64, parent common.Hash) {
 }
 
 // produce builds, signs and broadcasts the block of a slot, then schedules
-// the next slot of the window on top of it.
+// the next slot of the window on top of it. If the block cannot be built
+// right now it is tried again on the next tick, for as long as the slot is
+// still open.
 func (e *Engine) produce(slot uint64, parent common.Hash) {
-	if slot <= e.root.Slot || slot <= e.highWater || e.votor.HasVoted(slot) {
-		return // the window was skipped or finalized past this slot, or belongs to a previous run
+	if slot <= e.root.Slot || slot <= e.proposedUpTo || e.votor.HasVoted(slot) {
+		return // the slot was skipped or finalized past, or was proposed in before a restart
+	}
+	retry := func(reason string, err error) {
+		e.logger.Error("cannot produce block yet", "slot", slot, "parent", parent, "reason", reason, "err", err)
+		e.retryProduce = &produceJob{slot: slot, parent: parent}
 	}
 	if !e.ensureApplied(parent, false) {
-		e.logger.Error("cannot produce block: parent is not executed", "slot", slot, "parent", parent)
+		retry("parent is not executed", nil)
 		return
 	}
 	payload, err := e.exec.BuildBlock(parent)
 	if err != nil {
-		e.logger.Error("failed to build block", "slot", slot, "parent", parent, "err", err)
+		retry("execution layer failed to build", err)
 		return
 	}
 	hash, builtOn, number, err := e.exec.DecodeBlock(payload)
 	if err != nil || builtOn != parent {
-		e.logger.Error("execution layer built an unusable block", "slot", slot, "err", err)
+		retry("execution layer built an unusable block", err)
 		return
 	}
-	if err := e.raiseHighWater(slot); err != nil {
+	// The slot is recorded before the proposal is sent: a leader that forgot
+	// it could propose a second, different block there after a restart.
+	if err := e.writeSlot(storeKeyProposed, slot); err != nil {
 		e.logger.Error("failed to persist proposing state, not proposing", "slot", slot, "err", err)
 		return
 	}
+	e.proposedUpTo = slot
 	proposal := &Proposal{Slot: slot, Payload: payload, Signature: e.key.Sign(signBytes(e.chain, kindProposal, slot, hash))}
 	e.acceptProposal("", proposal, hash, parent, number)
 	if slot < windowEnd(slot) {
@@ -698,6 +874,9 @@ func (e *Engine) askRepair(hash common.Hash) {
 }
 
 func (e *Engine) handleRepairRequest(peer string, req *RepairRequest) {
+	if e.repairServed[peer]++; e.repairServed[peer] > maxRepairPerTick {
+		return
+	}
 	var (
 		payloads [][]byte
 		size     int
@@ -728,21 +907,23 @@ func (e *Engine) handleRepairRequest(peer string, req *RepairRequest) {
 }
 
 // handleRepairResponse stores a chain of blocks. The first one must have been
-// asked for; each following one must be the parent of the one before it. The
-// hashes are recomputed, so a peer cannot slip in a block that was not wanted.
+// asked for; each following one must be the parent of the one before it. A
+// payload is only accepted as the canonical encoding of the block its hash
+// names, so a peer can neither slip in a block that was not wanted nor a
+// corrupted copy of one that was.
 func (e *Engine) handleRepairResponse(peer string, resp *RepairResponse) {
 	var expect common.Hash
 	for i, payload := range resp.Payloads {
 		hash, parent, number, err := e.exec.DecodeBlock(payload)
 		if err != nil {
-			e.logger.Debug("rejected repaired block", "peer", peer, "err", err)
+			e.net.Disconnect(peer, fmt.Errorf("repaired block: %w", err))
 			break
 		}
 		if (i == 0 && e.wanted[hash] == nil) || (i > 0 && hash != expect) {
 			break
 		}
-		e.storeBlock(hash, parent, number, payload)
-		if e.isApplied(parent) {
+		e.storeBlock(hash, parent, number, 0, payload)
+		if e.hasBlock(parent) {
 			break
 		}
 		expect = parent

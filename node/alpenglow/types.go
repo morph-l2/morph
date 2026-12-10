@@ -11,9 +11,10 @@ const (
 	// WindowSize is the number of consecutive slots one leader is in charge of.
 	WindowSize = 4
 
-	// MaxSlotLookahead bounds how far past the finalized slot a vote or a
-	// proposal may be before it is ignored, so that a faulty validator cannot
-	// make the node hold state for arbitrary future slots.
+	// MaxSlotLookahead bounds how far past the frontier (the highest slot
+	// holding a certificate) a vote may be before it is ignored, so that a
+	// faulty validator cannot make the node hold state for arbitrary future
+	// slots. Honest votes are within one leader window of the frontier.
 	MaxSlotLookahead = 4096
 )
 

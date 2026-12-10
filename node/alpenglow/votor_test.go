@@ -34,13 +34,13 @@ func (e *fakeEnv) take() []string {
 	return votes
 }
 
-func newTestVotor(sealed uint64) (*Votor, *fakeEnv) {
+func newTestVotor() (*Votor, *fakeEnv) {
 	env := &fakeEnv{reject: map[common.Hash]bool{}}
-	return NewVotor(env, 0, sealed), env
+	return NewVotor(env, 0), env
 }
 
 func TestVotorNotarizesAndFinalizes(t *testing.T) {
-	v, env := newTestVotor(0)
+	v, env := newTestVotor()
 
 	v.OnParentReady(1, rootHash)
 	require.Equal(t, []uint64{1}, env.timeouts)
@@ -69,7 +69,7 @@ func TestVotorNotarizesAndFinalizes(t *testing.T) {
 }
 
 func TestVotorWaitsForTheParent(t *testing.T) {
-	v, env := newTestVotor(0)
+	v, env := newTestVotor()
 
 	// Blocks arrive out of order and before the window's parent is ready.
 	v.OnBlock(BlockInfo{2, blockB, blockA})
@@ -86,7 +86,7 @@ func TestVotorWaitsForTheParent(t *testing.T) {
 }
 
 func TestVotorWaitsForExecution(t *testing.T) {
-	v, env := newTestVotor(0)
+	v, env := newTestVotor()
 	env.reject[blockA] = true
 
 	v.OnParentReady(1, rootHash)
@@ -99,7 +99,7 @@ func TestVotorWaitsForExecution(t *testing.T) {
 }
 
 func TestVotorSkipsOnTimeout(t *testing.T) {
-	v, env := newTestVotor(0)
+	v, env := newTestVotor()
 	v.OnParentReady(1, rootHash)
 	v.OnBlock(BlockInfo{1, blockA, rootHash})
 	require.Equal(t, []string{"notar 1 a1"}, env.take())
@@ -118,7 +118,7 @@ func TestVotorSkipsOnTimeout(t *testing.T) {
 
 func TestVotorFallbackVotes(t *testing.T) {
 	t.Run("notar-fallback rules out the finalization vote", func(t *testing.T) {
-		v, env := newTestVotor(0)
+		v, env := newTestVotor()
 		v.OnParentReady(1, rootHash)
 		v.OnBlock(BlockInfo{1, blockA, rootHash})
 		env.take()
@@ -130,7 +130,7 @@ func TestVotorFallbackVotes(t *testing.T) {
 	})
 
 	t.Run("skip-fallback rules out the finalization vote", func(t *testing.T) {
-		v, env := newTestVotor(0)
+		v, env := newTestVotor()
 		v.OnParentReady(1, rootHash)
 		v.OnBlock(BlockInfo{1, blockA, rootHash})
 		env.take()
@@ -142,7 +142,7 @@ func TestVotorFallbackVotes(t *testing.T) {
 	})
 
 	t.Run("no fallback vote after the finalization vote", func(t *testing.T) {
-		v, env := newTestVotor(0)
+		v, env := newTestVotor()
 		v.OnParentReady(1, rootHash)
 		v.OnBlock(BlockInfo{1, blockA, rootHash})
 		v.OnBlockNotarized(1, blockA)
@@ -154,14 +154,74 @@ func TestVotorFallbackVotes(t *testing.T) {
 	})
 }
 
-func TestVotorAbstainsInSealedSlots(t *testing.T) {
-	// The node restarted having possibly voted in slots 1 and 2.
-	v, env := newTestVotor(2)
-	v.OnParentReady(1, rootHash)
-	v.OnBlock(BlockInfo{1, blockA, rootHash})
-	v.OnBlockNotarized(1, blockA)
-	v.OnSafeToNotar(2, blockB)
-	v.OnSafeToSkip(1)
-	require.Equal(t, []string{"skip 3", "skip 4"}, env.take(), "only the unsealed slots of the window are voted in")
-	require.True(t, v.HasVoted(2))
+func TestVotorResumesFromRestoredVotes(t *testing.T) {
+	restore := func(v *Votor, typ VoteType, slot uint64, hash common.Hash) {
+		v.Restore(&Vote{Type: typ, Slot: slot, BlockHash: hash})
+	}
+
+	t.Run("a notarization vote is not repeated and can still be finalized", func(t *testing.T) {
+		v, env := newTestVotor()
+		restore(v, VoteNotar, 1, blockA)
+
+		v.OnParentReady(1, rootHash)
+		v.OnBlock(BlockInfo{1, blockB, rootHash})
+		require.Empty(t, env.take(), "already voted in slot 1 before the restart")
+
+		v.OnBlockNotarized(1, blockA)
+		require.Equal(t, []string{"final 1"}, env.take())
+		// The next slot still builds on the block notarized before the restart.
+		v.OnBlock(BlockInfo{2, blockB, blockA})
+		require.Equal(t, []string{"notar 2 b2"}, env.take())
+	})
+
+	t.Run("a finalization vote is not repeated and rules out fallback votes", func(t *testing.T) {
+		v, env := newTestVotor()
+		restore(v, VoteNotar, 1, blockA)
+		restore(v, VoteFinal, 1, common.Hash{})
+
+		v.OnBlockNotarized(1, blockA)
+		v.OnSafeToNotar(1, blockB)
+		v.OnSafeToSkip(1)
+		require.Equal(t, []string{"skip 2", "skip 3", "skip 4"}, env.take())
+	})
+
+	t.Run("a skip or fallback vote still rules out the finalization vote", func(t *testing.T) {
+		for _, typ := range []VoteType{VoteSkipFallback, VoteNotarFallback} {
+			v, env := newTestVotor()
+			restore(v, VoteNotar, 1, blockA)
+			restore(v, typ, 1, blockB)
+			v.OnBlockNotarized(1, blockA)
+			require.Empty(t, env.take(), typ.String())
+		}
+
+		v, env := newTestVotor()
+		restore(v, VoteSkip, 1, common.Hash{})
+		v.OnParentReady(1, rootHash)
+		v.OnBlock(BlockInfo{1, blockA, rootHash})
+		v.OnBlockNotarized(1, blockA)
+		require.Empty(t, env.take())
+	})
+}
+
+func TestVotorTimeoutsForAWindowJoinedMidway(t *testing.T) {
+	// The node starts with slot 5 finalized: it never saw the parent of
+	// that window become ready, so nothing has set the window's timeouts.
+	env := &fakeEnv{reject: map[common.Hash]bool{}}
+	v := NewVotor(env, 5)
+
+	v.EnsureTimeouts(5)
+	v.EnsureTimeouts(5)
+	require.Equal(t, []uint64{5}, env.timeouts, "scheduled once")
+
+	// When they fire, the rest of the window is skipped; the finalized slot is left alone.
+	v.OnTimeout(5)
+	v.OnTimeout(6)
+	require.Equal(t, []string{"skip 6", "skip 7", "skip 8"}, env.take())
+
+	// A block left waiting in a slot is dropped once that slot is finalized.
+	v.OnBlock(BlockInfo{9, blockA, blockB})
+	v.Prune(9)
+	v.OnParentReady(9, blockB)
+	v.CheckPendingBlocks()
+	require.Empty(t, env.take())
 }

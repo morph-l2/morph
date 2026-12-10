@@ -45,25 +45,53 @@ type Votor struct {
 
 	// Slots below root are finalized and forgotten.
 	root uint64
-	// The node may have voted in slots up to sealed before a restart and no
-	// longer knows how, so it casts no vote of any kind there.
-	sealed uint64
+	// Leader windows, by first slot, whose timeouts have been scheduled.
+	scheduled map[uint64]bool
 }
 
-func NewVotor(env VotorEnv, root, sealed uint64) *Votor {
-	return &Votor{env: env, state: make(map[uint64]*slotState), root: root, sealed: sealed}
+func NewVotor(env VotorEnv, root uint64) *Votor {
+	return &Votor{env: env, state: make(map[uint64]*slotState), root: root, scheduled: make(map[uint64]bool)}
 }
 
 func (v *Votor) slot(s uint64) *slotState {
 	st := v.state[s]
 	if st == nil {
 		st = &slotState{notarized: make(map[common.Hash]bool)}
-		if s <= v.sealed {
-			st.voted, st.itsOver, st.badWindow = true, true, true
-		}
 		v.state[s] = st
 	}
 	return st
+}
+
+// Restore replays a vote this node cast before a restart, so that the node
+// goes on voting in that slot exactly as if it had never stopped.
+func (v *Votor) Restore(vote *Vote) {
+	if vote.Slot <= v.root {
+		return
+	}
+	st := v.slot(vote.Slot)
+	switch vote.Type {
+	case VoteNotar:
+		hash := vote.BlockHash
+		st.voted, st.votedNotar = true, &hash
+	case VoteSkip:
+		st.voted, st.badWindow = true, true
+	case VoteNotarFallback, VoteSkipFallback:
+		st.badWindow = true
+	case VoteFinal:
+		st.itsOver = true
+	}
+}
+
+// EnsureTimeouts schedules the timeouts of the leader window starting at
+// first, once. A window normally gets them when its parent becomes ready
+// (Definition 17); the engine also asks for them when the node finds itself
+// in the middle of a window it never saw the start of, after a restart or
+// after catching up, so that the rest of that window can still be skipped.
+func (v *Votor) EnsureTimeouts(first uint64) {
+	if !v.scheduled[first] {
+		v.scheduled[first] = true
+		v.env.ScheduleTimeouts(first)
+	}
 }
 
 // HasVoted reports whether the node has cast its notarization or skip vote in the slot.
@@ -83,6 +111,15 @@ func (v *Votor) Prune(root uint64) {
 	for s := range v.state {
 		if s < root {
 			delete(v.state, s)
+		}
+	}
+	// A block still waiting in the finalized slot must not be voted on anymore.
+	if st := v.state[root]; st != nil {
+		st.pending = nil
+	}
+	for first := range v.scheduled {
+		if windowEnd(first) < root {
+			delete(v.scheduled, first)
 		}
 	}
 }
@@ -124,12 +161,9 @@ func (v *Votor) OnParentReady(s uint64, hash common.Hash) {
 		return
 	}
 	st := v.slot(s)
-	first := len(st.parentReady) == 0
 	st.parentReady = append(st.parentReady, hash)
 	v.CheckPendingBlocks()
-	if first {
-		v.env.ScheduleTimeouts(s)
-	}
+	v.EnsureTimeouts(s) // start the timers for all slots in this window
 }
 
 // OnSafeToNotar handles SafeToNotar(s, hash).
@@ -160,6 +194,9 @@ func (v *Votor) OnSafeToSkip(s uint64) {
 // in the first slot of a window the parent must be ParentReady, in the other
 // slots it must be the block this node notarized in the previous slot.
 func (v *Votor) tryNotar(b BlockInfo) bool {
+	if b.Slot <= v.root {
+		return false
+	}
 	st := v.slot(b.Slot)
 	if st.voted {
 		return false

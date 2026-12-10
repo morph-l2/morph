@@ -189,7 +189,8 @@ func TestPoolSafeToNotar(t *testing.T) {
 		// The block is not stored yet: it has to be repaired first.
 		_, events = f.vote(2, VoteNotar, 1, blockA)
 		require.Equal(t, []Event{{EvNeedBlock, 1, blockA}}, events)
-		require.Empty(t, f.pool.Recheck())
+		// It is asked for again for as long as it is missing: a request can fail.
+		require.Equal(t, []Event{{EvNeedBlock, 1, blockA}}, f.pool.Recheck())
 
 		f.parents[blockA] = rootHash
 		require.Equal(t, []Event{{EvSafeToNotar, 1, blockA}}, f.pool.Recheck())
@@ -283,4 +284,31 @@ func TestPoolCertificateExchange(t *testing.T) {
 	require.ErrorContains(t, tamper(func(c *Certificate) { c.Signers = newBitmap(5); c.Fallback = newBitmap(5) }), "below its stake threshold")
 	require.ErrorContains(t, tamper(func(c *Certificate) { bitmap(c.Fallback).set(1) }), "inconsistent", "a validator in both bitmaps")
 	require.ErrorContains(t, tamper(func(c *Certificate) { c.BlockHash = blockA }), "malformed")
+}
+
+func TestPoolAcceptsVotesRelativeToTheFrontier(t *testing.T) {
+	f := newPoolFixture(t, 0)
+	add := func(validator int, slot uint64, verify bool) bool {
+		added, _, _, err := f.pool.AddVote(signedVote(f.keys, validator, VoteSkip, slot, common.Hash{}), verify)
+		require.NoError(t, err)
+		return added
+	}
+
+	require.True(t, add(4, MaxSlotLookahead, true))
+	require.False(t, add(4, MaxSlotLookahead+1, true), "too far past anything certified")
+
+	// Slots advance on skip certificates without anything being finalized.
+	// The horizon follows them, or the node would one day stop accepting votes.
+	const frontier = MaxSlotLookahead
+	for v := 1; v <= 3; v++ {
+		f.vote(v, VoteSkip, frontier, common.Hash{})
+	}
+	require.Equal(t, uint64(frontier), f.pool.Frontier())
+	require.True(t, add(1, frontier+MaxSlotLookahead, true))
+	require.False(t, add(1, frontier+MaxSlotLookahead+1, true))
+
+	// The node's own votes are kept wherever they are: forgetting one could
+	// let the node contradict it.
+	require.True(t, add(0, frontier+MaxSlotLookahead+1, false))
+	require.Len(t, f.pool.OwnVotesAt(frontier+MaxSlotLookahead+1), 1)
 }

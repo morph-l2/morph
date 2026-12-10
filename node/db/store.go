@@ -239,6 +239,11 @@ func (s *Store) WriteAlpenglow(key string, value []byte) error {
 	return s.db.Put(AlpenglowKey(key), value)
 }
 
+// DeleteAlpenglow removes a value of the consensus engine's persistent state.
+func (s *Store) DeleteAlpenglow(key string) error {
+	return s.db.Delete(AlpenglowKey(key))
+}
+
 func isNotFoundErr(err error) bool {
 	return err.Error() == leveldb.ErrNotFound.Error() || err.Error() == types.ErrMemoryDBNotFound.Error()
 }

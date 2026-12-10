@@ -79,10 +79,10 @@ func NewValidatorSet(entries []ValidatorEntry) (*ValidatorSet, error) {
 		vs.index[string(e.PubKey)] = i
 		vs.keys = append(vs.keys, pk)
 		vs.stakes = append(vs.stakes, e.Stake)
-		vs.total += e.Stake
-		if vs.total > maxTotalStake {
+		if e.Stake > maxTotalStake-vs.total {
 			return nil, fmt.Errorf("total stake exceeds %d", uint64(maxTotalStake))
 		}
+		vs.total += e.Stake
 	}
 	return vs, nil
 }

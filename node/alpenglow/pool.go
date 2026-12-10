@@ -83,7 +83,6 @@ type slotPool struct {
 	notarizedSent   map[common.Hash]bool
 	parentReadySent map[common.Hash]bool
 	safeNotarSent   map[common.Hash]bool
-	needBlockSent   map[common.Hash]bool
 	safeSkipSent    bool
 	finalizedSent   bool
 }
@@ -97,7 +96,6 @@ func newSlotPool() *slotPool {
 		notarizedSent:   make(map[common.Hash]bool),
 		parentReadySent: make(map[common.Hash]bool),
 		safeNotarSent:   make(map[common.Hash]bool),
-		needBlockSent:   make(map[common.Hash]bool),
 	}
 }
 
@@ -176,6 +174,16 @@ func (p *Pool) slot(s uint64) *slotPool {
 	return sp
 }
 
+// Frontier is the highest slot known to be settled: the finalized slot, or a
+// later one that holds a certificate. Honest validators only act in the
+// leader window right after it.
+func (p *Pool) Frontier() uint64 { return p.maxSlot }
+
+// Horizon is the highest slot a vote is accepted for. It moves with the
+// frontier rather than with the finalized slot, so that a long stretch
+// without finality cannot make the node stop accepting votes.
+func (p *Pool) Horizon() uint64 { return p.maxSlot + MaxSlotLookahead }
+
 // Start returns the events that hold before any message arrives: the root is
 // a valid parent for the leader window that follows it.
 func (p *Pool) Start() []Event { return p.parentReadyAfter(p.rootSlot) }
@@ -202,7 +210,9 @@ func (p *Pool) SetRoot(slot uint64, hash common.Hash) []Event {
 // vote was stored, the certificates it completed and the resulting events.
 // verify is false only for the node's own votes.
 func (p *Pool) AddVote(v *Vote, verify bool) (bool, []*Certificate, []Event, error) {
-	if v.Slot <= p.rootSlot || v.Slot > p.rootSlot+MaxSlotLookahead {
+	// The horizon only applies to other validators' votes: the node's own
+	// are always kept, or it could forget one and contradict it later.
+	if v.Slot <= p.rootSlot || (verify && v.Slot > p.Horizon()) {
 		return false, nil, nil, nil
 	}
 	if !p.vs.valid(int(v.Validator)) {
@@ -551,13 +561,11 @@ func (p *Pool) fallbackEvents(s uint64) []Event {
 		if !p.vs.atLeast(notar, 40) && !(p.vs.atLeast(sp.skip+notar, 60) && p.vs.atLeast(notar, 20)) {
 			continue
 		}
-		// The block has to be stored before the event is emitted.
+		// The block has to be stored before the event is emitted. Until it
+		// is, every evaluation asks for it again: the request may have failed.
 		parent, ok := p.parentOf(hash)
 		if !ok {
-			if !sp.needBlockSent[hash] {
-				sp.needBlockSent[hash] = true
-				events = append(events, Event{EvNeedBlock, s, hash})
-			}
+			events = append(events, Event{EvNeedBlock, s, hash})
 			continue
 		}
 		// Past the first slot of a window the parent sits in the previous
@@ -624,22 +632,30 @@ func (p *Pool) Certificates() []*Certificate {
 	return certs
 }
 
-// OwnVotes returns every vote this node has cast above the root, lowest slot first.
-func (p *Pool) OwnVotes() []*Vote {
-	if p.self < 0 {
+// OwnVotesAt returns the votes this node has cast in a slot.
+func (p *Pool) OwnVotesAt(slot uint64) []*Vote {
+	sp := p.slots[slot]
+	if sp == nil || p.self < 0 {
+		return nil
+	}
+	vv := sp.voters[uint16(p.self)]
+	if vv == nil {
 		return nil
 	}
 	var votes []*Vote
-	for _, sp := range p.slots {
-		vv := sp.voters[uint16(p.self)]
-		if vv == nil {
-			continue
+	for _, v := range append([]*Vote{vv.first, vv.skipFallback, vv.final}, vv.notarFallback...) {
+		if v != nil {
+			votes = append(votes, v)
 		}
-		for _, v := range append([]*Vote{vv.first, vv.skipFallback, vv.final}, vv.notarFallback...) {
-			if v != nil {
-				votes = append(votes, v)
-			}
-		}
+	}
+	return votes
+}
+
+// OwnVotes returns every vote this node has cast above the root, lowest slot first.
+func (p *Pool) OwnVotes() []*Vote {
+	var votes []*Vote
+	for slot := range p.slots {
+		votes = append(votes, p.OwnVotesAt(slot)...)
 	}
 	sort.Slice(votes, func(i, j int) bool {
 		if votes[i].Slot != votes[j].Slot {

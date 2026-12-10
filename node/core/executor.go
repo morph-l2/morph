@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/morph-l2/go-ethereum/ethclient"
 	"github.com/morph-l2/go-ethereum/ethclient/authclient"
 	"github.com/morph-l2/go-ethereum/rlp"
+	"github.com/morph-l2/go-ethereum/rpc"
 	"github.com/morph-l2/go-ethereum/trie"
 	tmlog "github.com/tendermint/tendermint/libs/log"
 
@@ -103,8 +105,8 @@ func (e *Executor) BuildBlock(parent common.Hash) ([]byte, error) {
 	return encodeBlock(block)
 }
 
-// DecodeBlock returns the block's hash, parent hash and number. The hash is
-// recomputed from the content: the declared one is only accepted if it matches.
+// DecodeBlock returns the block's hash, parent hash and number. It accepts
+// a payload only if it is the canonical encoding of the block with that hash.
 func (e *Executor) DecodeBlock(payload []byte) (common.Hash, common.Hash, uint64, error) {
 	block, err := decodeBlock(payload)
 	if err != nil {
@@ -116,6 +118,9 @@ func (e *Executor) DecodeBlock(payload []byte) (common.Hash, common.Hash, uint64
 // ValidateBlock checks the block's L1 messages against this node's own view
 // of L1. Execution cannot do that: to the execution layer an L1 message is
 // just a transaction, so a leader could mint funds with a made-up deposit.
+//
+// A block that refers to an L1 message this node has not synced yet is not
+// ready rather than invalid: the node may simply be behind the leader.
 func (e *Executor) ValidateBlock(payload []byte) error {
 	block, err := decodeBlock(payload)
 	if err != nil {
@@ -123,26 +128,63 @@ func (e *Executor) ValidateBlock(payload []byte) error {
 	}
 	parentHeader, err := e.l2Client.HeaderByHash(context.Background(), block.ParentHash)
 	if err != nil {
-		return fmt.Errorf("read parent %s: %w", block.ParentHash, err)
+		return fmt.Errorf("%w: read parent %s: %v", alpenglow.ErrNotReady, block.ParentHash, err)
 	}
 	return e.validateL1Messages(block, parentHeader.NextL1MsgIndex)
 }
 
 // ApplyBlock executes the block and makes it the head of the chain. The
 // execution layer reorganizes the chain if the block is on another branch.
+//
+// An error from the execution layer itself means it rejected the block; a
+// failure to reach it is reported as not ready.
 func (e *Executor) ApplyBlock(payload []byte) error {
 	block, err := decodeBlock(payload)
 	if err != nil {
 		return err
 	}
+	if block.NextL1MessageIndex, err = e.nextL1MessageIndex(block); err != nil {
+		return err
+	}
 	if _, err := e.l2Client.NewL2BlockV2(context.Background(), block); err != nil &&
 		!strings.Contains(err.Error(), types.BlockAlreadyKnownError) {
-		return err
+		var rejected rpc.Error
+		if errors.As(err, &rejected) {
+			return err
+		}
+		return fmt.Errorf("%w: %v", alpenglow.ErrNotReady, err)
 	}
 	e.metrics.Height.Set(float64(block.Number))
 	e.metrics.NextL1MessageQueueIndex.Set(float64(block.NextL1MessageIndex))
 	e.logger.Debug("applied block", "number", block.Number, "hash", block.Hash, "txs", len(block.Transactions))
 	return nil
+}
+
+// nextL1MessageIndex derives the header field of the same name. It is not
+// covered by the block hash, so it is not carried in the payload: it is the
+// queue index after the block's last L1 message, or the parent's value if
+// the block has none. The execution layer computes it the same way and
+// rejects a block whose header disagrees.
+func (e *Executor) nextL1MessageIndex(block *catalyst.ExecutableL2Data) (uint64, error) {
+	var last *eth.Transaction
+	for i, raw := range block.Transactions {
+		if !isL1MessageTxType(raw) {
+			break
+		}
+		tx := new(eth.Transaction)
+		if err := tx.UnmarshalBinary(raw); err != nil {
+			return 0, fmt.Errorf("transaction %d is not valid: %v", i, err)
+		}
+		last = tx
+	}
+	if last != nil {
+		return last.L1MessageQueueIndex() + 1, nil
+	}
+	parentHeader, err := e.l2Client.HeaderByHash(context.Background(), block.ParentHash)
+	if err != nil {
+		return 0, fmt.Errorf("%w: read parent %s: %v", alpenglow.ErrNotReady, block.ParentHash, err)
+	}
+	return parentHeader.NextL1MsgIndex, nil
 }
 
 // GetBlock returns the payload of a block the execution layer has stored.
@@ -161,55 +203,58 @@ func (e *Executor) GetBlock(hash common.Hash) ([]byte, error) {
 		txs = append(txs, bz)
 	}
 	return encodeBlock(&catalyst.ExecutableL2Data{
-		ParentHash:         header.ParentHash,
-		Miner:              header.Coinbase,
-		Number:             header.Number.Uint64(),
-		GasLimit:           header.GasLimit,
-		BaseFee:            header.BaseFee,
-		Timestamp:          header.Time,
-		Transactions:       txs,
-		StateRoot:          header.Root,
-		GasUsed:            header.GasUsed,
-		ReceiptRoot:        header.ReceiptHash,
-		LogsBloom:          header.Bloom.Bytes(),
-		NextL1MessageIndex: header.NextL1MsgIndex,
-		Hash:               block.Hash(),
+		ParentHash:   header.ParentHash,
+		Miner:        header.Coinbase,
+		Number:       header.Number.Uint64(),
+		GasLimit:     header.GasLimit,
+		BaseFee:      header.BaseFee,
+		Timestamp:    header.Time,
+		Transactions: txs,
+		StateRoot:    header.Root,
+		GasUsed:      header.GasUsed,
+		ReceiptRoot:  header.ReceiptHash,
+		LogsBloom:    header.Bloom.Bytes(),
+		Hash:         block.Hash(),
 	})
 }
 
-// blockPayload is the wire form of a block: the engine API's ExecutableL2Data.
+// blockPayload is the wire form of a block: the fields of the engine API's
+// ExecutableL2Data that the block hash covers, and the hash. Fields the hash
+// does not cover (NextL1MessageIndex, WithdrawTrieRoot) are left out and
+// every field has one encoding, so that a hash names exactly one payload.
+// Otherwise a peer could hand out a damaged copy of a valid block that still
+// carries its hash and its leader's signature.
 type blockPayload struct {
-	ParentHash         common.Hash
-	Miner              common.Address
-	Number             uint64
-	GasLimit           uint64
-	BaseFee            []byte // 32 bytes, or empty if the block has no base fee
-	Timestamp          uint64
-	Transactions       [][]byte
-	StateRoot          common.Hash
-	GasUsed            uint64
-	ReceiptRoot        common.Hash
-	LogsBloom          []byte
-	WithdrawTrieRoot   common.Hash
-	NextL1MessageIndex uint64
-	Hash               common.Hash
+	ParentHash   common.Hash
+	Miner        common.Address
+	Number       uint64
+	GasLimit     uint64
+	BaseFee      []byte // 32 bytes, or empty if the block has no base fee
+	Timestamp    uint64
+	Transactions [][]byte
+	StateRoot    common.Hash
+	GasUsed      uint64
+	ReceiptRoot  common.Hash
+	LogsBloom    []byte // exactly 256 bytes
+	Hash         common.Hash
 }
 
 func encodeBlock(block *catalyst.ExecutableL2Data) ([]byte, error) {
+	if len(block.LogsBloom) > eth.BloomByteLength {
+		return nil, fmt.Errorf("logs bloom has %d bytes", len(block.LogsBloom))
+	}
 	payload := blockPayload{
-		ParentHash:         block.ParentHash,
-		Miner:              block.Miner,
-		Number:             block.Number,
-		GasLimit:           block.GasLimit,
-		Timestamp:          block.Timestamp,
-		Transactions:       block.Transactions,
-		StateRoot:          block.StateRoot,
-		GasUsed:            block.GasUsed,
-		ReceiptRoot:        block.ReceiptRoot,
-		LogsBloom:          block.LogsBloom,
-		WithdrawTrieRoot:   block.WithdrawTrieRoot,
-		NextL1MessageIndex: block.NextL1MessageIndex,
-		Hash:               block.Hash,
+		ParentHash:   block.ParentHash,
+		Miner:        block.Miner,
+		Number:       block.Number,
+		GasLimit:     block.GasLimit,
+		Timestamp:    block.Timestamp,
+		Transactions: block.Transactions,
+		StateRoot:    block.StateRoot,
+		GasUsed:      block.GasUsed,
+		ReceiptRoot:  block.ReceiptRoot,
+		LogsBloom:    eth.BytesToBloom(block.LogsBloom).Bytes(),
+		Hash:         block.Hash,
 	}
 	if block.BaseFee != nil {
 		if block.BaseFee.Sign() < 0 || block.BaseFee.BitLen() > 256 {
@@ -220,30 +265,29 @@ func encodeBlock(block *catalyst.ExecutableL2Data) ([]byte, error) {
 	return rlp.EncodeToBytes(&payload)
 }
 
-// decodeBlock parses a payload and rejects it unless its declared hash is the
-// hash of its content.
+// decodeBlock parses a payload and rejects it unless it is the canonical
+// encoding of a block whose declared hash is the hash of its content.
+// NextL1MessageIndex is left zero: see Executor.nextL1MessageIndex.
 func decodeBlock(payload []byte) (*catalyst.ExecutableL2Data, error) {
 	var p blockPayload
 	if err := rlp.DecodeBytes(payload, &p); err != nil {
 		return nil, fmt.Errorf("decode block: %w", err)
 	}
-	if len(p.LogsBloom) > eth.BloomByteLength {
+	if len(p.LogsBloom) != eth.BloomByteLength {
 		return nil, fmt.Errorf("decode block: logs bloom has %d bytes", len(p.LogsBloom))
 	}
 	block := &catalyst.ExecutableL2Data{
-		ParentHash:         p.ParentHash,
-		Miner:              p.Miner,
-		Number:             p.Number,
-		GasLimit:           p.GasLimit,
-		Timestamp:          p.Timestamp,
-		Transactions:       p.Transactions,
-		StateRoot:          p.StateRoot,
-		GasUsed:            p.GasUsed,
-		ReceiptRoot:        p.ReceiptRoot,
-		LogsBloom:          p.LogsBloom,
-		WithdrawTrieRoot:   p.WithdrawTrieRoot,
-		NextL1MessageIndex: p.NextL1MessageIndex,
-		Hash:               p.Hash,
+		ParentHash:   p.ParentHash,
+		Miner:        p.Miner,
+		Number:       p.Number,
+		GasLimit:     p.GasLimit,
+		Timestamp:    p.Timestamp,
+		Transactions: p.Transactions,
+		StateRoot:    p.StateRoot,
+		GasUsed:      p.GasUsed,
+		ReceiptRoot:  p.ReceiptRoot,
+		LogsBloom:    p.LogsBloom,
+		Hash:         p.Hash,
 	}
 	if block.Transactions == nil {
 		block.Transactions = [][]byte{} // the engine API wants [] rather than null
@@ -262,22 +306,26 @@ func decodeBlock(payload []byte) (*catalyst.ExecutableL2Data, error) {
 	if hash != block.Hash {
 		return nil, fmt.Errorf("block hash mismatch: declared %s, computed %s", block.Hash, hash)
 	}
+	if canonical, err := encodeBlock(block); err != nil || !bytes.Equal(canonical, payload) {
+		return nil, errors.New("decode block: payload is not canonically encoded")
+	}
 	return block, nil
 }
 
 // computeBlockHash recomputes a block's hash from its content. It must stay
 // in step with geth's catalyst.executableDataToBlock: difficulty 0, nonce 0,
 // no uncles and no extra data are constants of the L2 consensus engine.
-//
-// NextL1MessageIndex and WithdrawTrieRoot are not part of the header hash.
-// The first is derived by the execution layer and checked there when the
-// block is applied; the second is not read on the apply path.
 func computeBlockHash(block *catalyst.ExecutableL2Data) (common.Hash, error) {
 	txs := make(eth.Transactions, len(block.Transactions))
 	for i, raw := range block.Transactions {
 		var tx eth.Transaction
 		if err := tx.UnmarshalBinary(raw); err != nil {
 			return common.Hash{}, fmt.Errorf("decode tx %d: %w", i, err)
+		}
+		// The transaction root is computed from the decoded transaction, so
+		// the bytes must be the ones it encodes to.
+		if canonical, err := tx.MarshalBinary(); err != nil || !bytes.Equal(canonical, raw) {
+			return common.Hash{}, fmt.Errorf("tx %d is not canonically encoded", i)
 		}
 		txs[i] = &tx
 	}

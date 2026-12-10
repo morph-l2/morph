@@ -90,6 +90,12 @@ func (r *Reactor) Send(peerID string, msg Message) {
 	}
 }
 
+func (r *Reactor) Disconnect(peerID string, reason error) {
+	if peer := r.Switch.Peers().Get(p2p.ID(peerID)); peer != nil {
+		r.Switch.StopPeerForError(peer, fmt.Errorf("alpenglow: %w", reason))
+	}
+}
+
 func (r *Reactor) Peers() []string {
 	peers := r.Switch.Peers().List()
 	ids := make([]string, len(peers))

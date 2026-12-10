@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	tmlog "github.com/tendermint/tendermint/libs/log"
 
+	"morph-l2/node/alpenglow"
 	"morph-l2/node/types"
 )
 
@@ -46,61 +47,72 @@ func TestValidateL1Messages(t *testing.T) {
 		l1Txs = append(l1Txs, bz)
 	}
 	executor := &Executor{l1MsgReader: reader, logger: tmlog.NewNopLogger()}
-	validate := func(next uint64, txs ...[]byte) error {
-		return executor.validateL1Messages(&catalyst.ExecutableL2Data{NextL1MessageIndex: next, Transactions: txs}, parentNext)
+	validate := func(txs ...[]byte) error {
+		return executor.validateL1Messages(&catalyst.ExecutableL2Data{Transactions: txs}, parentNext)
 	}
 
-	require.NoError(t, validate(parentNext+10, l1Txs...))
-	require.NoError(t, validate(parentNext+3, append(append([][]byte{}, l1Txs[:3]...), testL2Tx())...), "L1 messages followed by L2 transactions")
-	require.NoError(t, validate(parentNext, testL2Tx()), "no L1 message at all")
+	require.NoError(t, validate(l1Txs...))
+	require.NoError(t, validate(append(append([][]byte{}, l1Txs[:3]...), testL2Tx())...), "L1 messages followed by L2 transactions")
+	require.NoError(t, validate(testL2Tx()), "no L1 message at all")
 
-	t.Run("a message this node has not synced", func(t *testing.T) {
+	t.Run("a message this node has not synced yet is not ready, not invalid", func(t *testing.T) {
 		msg := testL1Message(parentNext + 10)
 		bz, _ := eth.NewTx(&msg.L1MessageTx).MarshalBinary()
-		require.ErrorIs(t, validate(parentNext+11, append(append([][]byte{}, l1Txs...), bz)...), types.ErrUnknownL1Message)
+		err := validate(append(append([][]byte{}, l1Txs...), bz)...)
+		require.ErrorIs(t, err, alpenglow.ErrNotReady)
+		require.ErrorIs(t, err, types.ErrUnknownL1Message)
+
+		// Once the node has synced it, the same block is valid.
+		reader.add(msg)
+		defer delete(reader.stored, msg.QueueIndex)
+		require.NoError(t, validate(append(append([][]byte{}, l1Txs...), bz)...))
 	})
 
 	t.Run("a message that differs from the one synced from L1", func(t *testing.T) {
 		forged := testL1Message(parentNext)
 		forged.Value = big.NewInt(1_000_000)
 		bz, _ := eth.NewTx(&forged.L1MessageTx).MarshalBinary()
-		require.ErrorIs(t, validate(parentNext+1, bz), types.ErrUnknownL1Message)
+		err := validate(bz)
+		require.ErrorIs(t, err, types.ErrUnknownL1Message)
+		require.NotErrorIs(t, err, alpenglow.ErrNotReady, "a forged deposit is invalid for good")
 	})
 
 	t.Run("messages out of order", func(t *testing.T) {
 		swapped := append([][]byte{}, l1Txs...)
 		swapped[3], swapped[4] = swapped[4], swapped[3]
-		require.ErrorIs(t, validate(parentNext+10, swapped...), types.ErrInvalidL1MessageOrder)
+		require.ErrorIs(t, validate(swapped...), types.ErrInvalidL1MessageOrder)
 	})
 
 	t.Run("a gap in the queue", func(t *testing.T) {
-		require.ErrorIs(t, validate(parentNext+2, l1Txs[1], l1Txs[2]), types.ErrInvalidL1MessageOrder, "does not start at the parent's index")
-		require.ErrorIs(t, validate(parentNext+3, l1Txs[0], l1Txs[2]), types.ErrInvalidL1MessageOrder)
+		require.ErrorIs(t, validate(l1Txs[1], l1Txs[2]), types.ErrInvalidL1MessageOrder, "does not start at the parent's index")
+		require.ErrorIs(t, validate(l1Txs[0], l1Txs[2]), types.ErrInvalidL1MessageOrder)
 	})
 
 	t.Run("an L1 message after an L2 transaction", func(t *testing.T) {
-		require.ErrorIs(t, validate(parentNext+2, l1Txs[0], testL2Tx(), l1Txs[1]), types.ErrInvalidL1MessageOrder)
+		require.ErrorIs(t, validate(l1Txs[0], testL2Tx(), l1Txs[1]), types.ErrInvalidL1MessageOrder)
 	})
 
-	t.Run("wrong NextL1MessageIndex", func(t *testing.T) {
-		require.ErrorIs(t, validate(parentNext+11, l1Txs...), types.ErrWrongNextL1MessageIndex)
-		require.ErrorIs(t, validate(parentNext+1, testL2Tx()), types.ErrWrongNextL1MessageIndex)
+	t.Run("the next L1 message index follows the last message included", func(t *testing.T) {
+		next, err := executor.nextL1MessageIndex(&catalyst.ExecutableL2Data{
+			Transactions: [][]byte{l1Txs[0], l1Txs[1], l1Txs[2], testL2Tx()},
+		})
+		require.NoError(t, err)
+		require.Equal(t, uint64(parentNext+3), next)
 	})
 }
 
 func TestBlockPayloadBindsHash(t *testing.T) {
 	block := &catalyst.ExecutableL2Data{
-		ParentHash:         common.HexToHash("0x01"),
-		Number:             7,
-		GasLimit:           30_000_000,
-		BaseFee:            big.NewInt(0), // zero is not the same as absent
-		Timestamp:          1_700_000_000,
-		Transactions:       [][]byte{testL2Tx()},
-		StateRoot:          common.HexToHash("0x02"),
-		GasUsed:            21000,
-		ReceiptRoot:        common.HexToHash("0x03"),
-		LogsBloom:          make([]byte, eth.BloomByteLength),
-		NextL1MessageIndex: 4,
+		ParentHash:   common.HexToHash("0x01"),
+		Number:       7,
+		GasLimit:     30_000_000,
+		BaseFee:      big.NewInt(0), // zero is not the same as absent
+		Timestamp:    1_700_000_000,
+		Transactions: [][]byte{testL2Tx()},
+		StateRoot:    common.HexToHash("0x02"),
+		GasUsed:      21000,
+		ReceiptRoot:  common.HexToHash("0x03"),
+		LogsBloom:    make([]byte, eth.BloomByteLength),
 	}
 	hash, err := computeBlockHash(block)
 	require.NoError(t, err)
@@ -121,6 +133,15 @@ func TestBlockPayloadBindsHash(t *testing.T) {
 	require.Equal(t, hash, gotHash)
 	require.Equal(t, block.ParentHash, gotParent)
 	require.Equal(t, uint64(7), gotNumber)
+
+	// Fields the hash does not cover are not part of the payload: two engine
+	// API blocks that differ only in them encode to the same bytes.
+	other := *block
+	other.NextL1MessageIndex = 99
+	other.WithdrawTrieRoot = common.HexToHash("0x04")
+	samePayload, err := encodeBlock(&other)
+	require.NoError(t, err)
+	require.Equal(t, payload, samePayload)
 
 	// A block without a base fee hashes differently from one with a zero base fee.
 	noBaseFee := *block
@@ -143,8 +164,14 @@ func TestBlockPayloadBindsHash(t *testing.T) {
 	require.ErrorContains(t, tamper(func(p *blockPayload) { p.StateRoot = common.HexToHash("0xbad") }), "hash mismatch")
 	require.ErrorContains(t, tamper(func(p *blockPayload) { p.Transactions = nil }), "hash mismatch")
 	require.ErrorContains(t, tamper(func(p *blockPayload) { p.BaseFee = nil }), "hash mismatch")
-	require.ErrorContains(t, tamper(func(p *blockPayload) { p.LogsBloom = make([]byte, eth.BloomByteLength+1) }), "logs bloom")
 	require.Error(t, tamper(func(p *blockPayload) { p.Transactions = [][]byte{{0x01, 0x02}} }))
+
+	// A change that leaves the hash alone is caught too: a hash names one payload.
+	// A shorter bloom is left-padded when hashed, so it hashes the same.
+	require.ErrorContains(t, tamper(func(p *blockPayload) { p.LogsBloom = p.LogsBloom[1:] }), "logs bloom")
+	require.ErrorContains(t, tamper(func(p *blockPayload) { p.LogsBloom = make([]byte, eth.BloomByteLength+1) }), "logs bloom")
+	_, err = decodeBlock(append(append([]byte{}, payload...), 0x00))
+	require.Error(t, err, "trailing bytes")
 }
 
 var _ types.L1MessageReader = (*testL1MsgReader)(nil)

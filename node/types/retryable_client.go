@@ -14,6 +14,7 @@ import (
 	"github.com/morph-l2/go-ethereum/eth/catalyst"
 	"github.com/morph-l2/go-ethereum/ethclient"
 	"github.com/morph-l2/go-ethereum/ethclient/authclient"
+	"github.com/morph-l2/go-ethereum/rpc"
 	tmlog "github.com/tendermint/tendermint/libs/log"
 )
 
@@ -80,7 +81,14 @@ func (rc *RetryableClient) NewL2BlockV2(ctx context.Context, executableL2Data *c
 			rc.logger.Error("NewL2BlockV2 failed",
 				"block_number", executableL2Data.Number,
 				"error", respErr)
-			if retryableError(respErr) {
+			// An error object returned by the execution layer is its verdict
+			// on the block (bad state root, future timestamp, ...): the same
+			// block fails the same way every time. Only a failure to reach
+			// the execution layer is worth retrying. Retrying a rejected
+			// block would stall the caller, the consensus loop, for the whole
+			// retry window on every invalid block a leader proposes.
+			var rejected rpc.Error
+			if !errors.As(respErr, &rejected) && retryableError(respErr) {
 				return respErr
 			}
 			err = respErr
