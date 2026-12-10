@@ -218,6 +218,90 @@ func TestHandleDiscardedTxSameHashKeepsRecord(t *testing.T) {
 	require.Greater(t, record.SendTime, uint64(1), "resent tx should have a fresh send time")
 }
 
+// TestHandleDiscardedTxSameHashSendFailureKeepsOriginal covers a same-hash
+// resend whose broadcast fails (and the transfer fallback fails too): the
+// rollback of the failed resend must restore the original record instead of
+// deleting the hash, otherwise the in-flight nonce is no longer tracked.
+func TestHandleDiscardedTxSameHashSendFailureKeepsOriginal(t *testing.T) {
+	r, l1Mock, _, _ := setupTestRollup(t)
+	acc := r.rollupAcc
+	journal := acc.pendingTxs.journal
+
+	tip := new(big.Int).Set(l1Mock.TipCap)
+	feeCap := new(big.Int).Add(tip, new(big.Int).Mul(l1Mock.Header.BaseFee, big.NewInt(2)))
+	tx, err := acc.Sign(ethtypes.NewTx(&ethtypes.DynamicFeeTx{
+		ChainID:   big.NewInt(1),
+		Nonce:     7,
+		GasTipCap: tip,
+		GasFeeCap: feeCap,
+		Gas:       21000,
+		To:        &common.Address{},
+	}))
+	require.NoError(t, err)
+	require.NoError(t, acc.pendingTxs.Add(tx))
+
+	txRecord := acc.pendingTxs.GetTxRecord(tx.Hash())
+	require.NotNil(t, txRecord)
+	txRecord.QueryTimes = 5
+	txRecord.SendTime = 1
+
+	l1Mock.SendTxErr = errors.New("connection refused")
+	require.Error(t, r.handleDiscardedTx(acc, txRecord, tx, "commitBatch"))
+
+	require.Equal(t, 1, acc.pendingTxs.Len(), "original tx must stay tracked")
+	record := acc.pendingTxs.GetTxRecord(tx.Hash())
+	require.Same(t, txRecord, record, "original record must be restored, not replaced")
+	require.Equal(t, uint64(5), record.QueryTimes, "discard retry state must be preserved")
+	require.Equal(t, uint64(1), record.SendTime)
+
+	journalTxs, err := journal.ParseAllTxs()
+	require.NoError(t, err)
+	require.Len(t, journalTxs, 1, "journal must hold the original tx exactly once")
+	require.Equal(t, tx.Hash(), journalTxs[0].Hash())
+
+	// Once L1 recovers, the next pass resends and the record is refreshed.
+	l1Mock.SendTxErr = nil
+	require.NoError(t, r.handleDiscardedTx(acc, record, tx, "commitBatch"))
+	require.Equal(t, 1, acc.pendingTxs.Len())
+	require.Equal(t, uint64(0), acc.pendingTxs.GetTxRecord(tx.Hash()).QueryTimes)
+}
+
+// TestSendTxFailureNewHashUntracks checks that a failed broadcast of a tx with
+// a new hash is removed from the pool and journal without touching other txs.
+func TestSendTxFailureNewHashUntracks(t *testing.T) {
+	r, l1Mock, _, _ := setupTestRollup(t)
+	acc := r.rollupAcc
+	journal := acc.pendingTxs.journal
+
+	sign := func(nonce uint64) *ethtypes.Transaction {
+		tx, err := acc.Sign(ethtypes.NewTx(&ethtypes.DynamicFeeTx{
+			ChainID:   big.NewInt(1),
+			Nonce:     nonce,
+			GasTipCap: big.NewInt(1e9),
+			GasFeeCap: big.NewInt(3e9),
+			Gas:       21000,
+			To:        &common.Address{},
+		}))
+		require.NoError(t, err)
+		return tx
+	}
+	existing := sign(1)
+	require.NoError(t, acc.pendingTxs.Add(existing))
+
+	l1Mock.SendTxErr = errors.New("connection refused")
+	fresh := sign(2)
+	require.Error(t, r.SendTx(acc, fresh))
+
+	require.Equal(t, 1, acc.pendingTxs.Len())
+	require.Nil(t, acc.pendingTxs.GetTxRecord(fresh.Hash()), "failed new tx must be untracked")
+	require.NotNil(t, acc.pendingTxs.GetTxRecord(existing.Hash()))
+
+	journalTxs, err := journal.ParseAllTxs()
+	require.NoError(t, err)
+	require.Len(t, journalTxs, 1)
+	require.Equal(t, existing.Hash(), journalTxs[0].Hash())
+}
+
 // TestHandleReorg tests the handling of chain reorganizations
 func TestHandleReorg(t *testing.T) {
 	r, _, _, _ := setupTestRollup(t)

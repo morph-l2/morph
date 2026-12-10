@@ -76,27 +76,63 @@ func (pt *PendingTxs) dump() error {
 
 // Add adds a transaction to the pending pool
 func (pt *PendingTxs) Add(tx *ethtypes.Transaction) error {
+	_, err := pt.Track(tx)
+	return err
+}
+
+// Track adds tx to the pending pool and returns an undo func that reverts
+// exactly this add. A resend can produce a tx with the same hash as one that
+// is already tracked (same fields, unchanged market fee), in which case the
+// new record overwrites the old one; undo then restores the previous record
+// instead of dropping the hash, so a failed broadcast never untracks an
+// in-flight nonce.
+//
+// undo is a no-op if the entry under this hash was replaced or removed by
+// someone else after Track returned, so it never clobbers concurrent updates.
+func (pt *PendingTxs) Track(tx *ethtypes.Transaction) (undo func() error, err error) {
 	if tx == nil {
-		return fmt.Errorf("cannot add nil transaction")
+		return nil, fmt.Errorf("cannot add nil transaction")
 	}
 
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
 	hash := tx.Hash()
-	pt.txinfos[hash] = &types.TxRecord{
+	prev := pt.txinfos[hash]
+	record := &types.TxRecord{
 		Tx:         tx,
 		SendTime:   uint64(time.Now().Unix()),
 		QueryTimes: 0,
 		Confirmed:  false,
 	}
+	pt.txinfos[hash] = record
 
 	if err := pt.journal.AppendTx(tx); err != nil {
-		delete(pt.txinfos, hash)
-		return fmt.Errorf("failed to append tx to journal: %w", err)
+		pt.restoreLocked(hash, prev)
+		return nil, fmt.Errorf("failed to append tx to journal: %w", err)
 	}
 
-	return nil
+	return func() error {
+		pt.mu.Lock()
+		defer pt.mu.Unlock()
+		if pt.txinfos[hash] != record {
+			return nil
+		}
+		pt.restoreLocked(hash, prev)
+		// Rewrite the journal so the entry appended by Track is dropped
+		// (and, for a restored record, not left duplicated).
+		return pt.dump()
+	}, nil
+}
+
+// restoreLocked puts prev back under hash, or deletes hash when prev is nil.
+// Caller must hold pt.mu.
+func (pt *PendingTxs) restoreLocked(hash common.Hash, prev *types.TxRecord) {
+	if prev != nil {
+		pt.txinfos[hash] = prev
+	} else {
+		delete(pt.txinfos, hash)
+	}
 }
 
 // Remove removes a transaction from the pending pool

@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 
 	"github.com/morph-l2/go-ethereum"
 	"github.com/morph-l2/go-ethereum/common"
+	"github.com/morph-l2/go-ethereum/core"
 	"github.com/morph-l2/go-ethereum/core/types"
+	"github.com/morph-l2/go-ethereum/rpc"
 )
 
 // L1Clients wraps several L1 RPC clients. Every call is tried against the
 // clients in order; when a client returns an error (including ethereum.NotFound
 // for transaction/receipt lookups) the next client is tried. If all clients
 // fail, the error from the last client is returned, so a NotFound result is
-// preserved when every client reports NotFound.
+// preserved when every client reports NotFound. SendTransaction has its own
+// error selection, see its doc.
 type L1Clients struct {
 	Clients []L1Client
 }
@@ -83,8 +87,40 @@ func (c *L1Clients) EstimateGas(ctx context.Context, call ethereum.CallMsg) (res
 	return
 }
 
+// SendTransaction broadcasts tx to the clients in order. Unlike tryAll it
+// keeps the node's verdict from being masked by a later client's transport
+// error:
+//   - "already known": the tx is already in a node's pool, treated as success.
+//   - "nonce too low": the nonce is already used on chain, so every node will
+//     reject it; returned immediately so callers can resync the nonce.
+//   - otherwise the next client is tried. If all fail, the first JSON-RPC
+//     rejection (e.g. "replacement transaction underpriced") is preferred over
+//     transport errors (dial/timeout/HTTP status).
+//
+// Errors are returned unwrapped: callers match and parse their text.
 func (c *L1Clients) SendTransaction(ctx context.Context, tx *types.Transaction) error {
-	return c.tryAll(func(cl L1Client) error { return cl.SendTransaction(ctx, tx) })
+	if len(c.Clients) == 0 {
+		return errors.New("no L1 clients available")
+	}
+	var rejectErr, lastErr error
+	for _, cl := range c.Clients {
+		err := cl.SendTransaction(ctx, tx)
+		if err == nil || strings.Contains(err.Error(), core.ErrAlreadyKnown.Error()) {
+			return nil
+		}
+		if strings.Contains(err.Error(), core.ErrNonceTooLow.Error()) {
+			return err
+		}
+		var rpcErr rpc.Error
+		if rejectErr == nil && errors.As(err, &rpcErr) {
+			rejectErr = err
+		}
+		lastErr = err
+	}
+	if rejectErr != nil {
+		return rejectErr
+	}
+	return lastErr
 }
 
 func (c *L1Clients) FilterLogs(ctx context.Context, query ethereum.FilterQuery) (res []types.Log, err error) {

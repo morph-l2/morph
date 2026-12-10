@@ -1500,8 +1500,10 @@ func UpdateGasLimit(tx *ethtypes.Transaction) (*ethtypes.Transaction, error) {
 }
 
 // SendTx tracks the transaction in the pending pool, then broadcasts it to L1.
-// Add runs before send so a broadcast failure never leaves an untracked in-flight nonce.
-// If send fails after Add, the tx is removed from the pool and journal.
+// Tracking runs before send so a broadcast failure never leaves an untracked in-flight nonce.
+// If send fails, the tracking is reverted: a new hash is removed from the pool and journal,
+// while a resend with the same hash as an already-tracked tx restores the original record,
+// so the original in-flight tx stays tracked.
 func (r *Rollup) SendTx(acc *Account, tx *ethtypes.Transaction) error {
 	if tx == nil {
 		return errors.New("nil tx")
@@ -1510,17 +1512,19 @@ func (r *Rollup) SendTx(acc *Account, tx *ethtypes.Transaction) error {
 		return fmt.Errorf("block not growth in %d blocks time", r.cfg.BlockNotIncreasedThreshold)
 	}
 
+	var undo func() error
 	if acc.pendingTxs != nil {
-		if err := acc.pendingTxs.Add(tx); err != nil {
+		var err error
+		if undo, err = acc.pendingTxs.Track(tx); err != nil {
 			return fmt.Errorf("track tx before send: %w", err)
 		}
 	}
 
 	if err := sendTx(r.L1Client, r.cfg.TxFeeLimit, tx); err != nil {
-		if acc.pendingTxs != nil {
-			if remErr := acc.pendingTxs.Remove(tx.Hash()); remErr != nil {
-				log.Error("failed to untrack tx after send failure",
-					"hash", tx.Hash().String(), "send_err", err, "remove_err", remErr)
+		if undo != nil {
+			if undoErr := undo(); undoErr != nil {
+				log.Error("failed to revert tx tracking after send failure",
+					"hash", tx.Hash().String(), "send_err", err, "revert_err", undoErr)
 			}
 		}
 		return err
