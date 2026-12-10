@@ -3,11 +3,13 @@ package iface
 import (
 	"context"
 	"errors"
+	"math/big"
 	"testing"
 
 	"github.com/morph-l2/go-ethereum"
 	"github.com/morph-l2/go-ethereum/common"
 	"github.com/morph-l2/go-ethereum/core/types"
+	"github.com/morph-l2/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -99,4 +101,64 @@ func TestL1ClientsFailover(t *testing.T) {
 
 	_, err = NewL1Clients(nil)
 	require.Error(t, err)
+}
+
+func (f *fakeL1) TransactionByHash(context.Context, common.Hash) (*types.Transaction, bool, error) {
+	f.calls++
+	return nil, false, f.err
+}
+
+func (f *fakeL1) EstimateGas(context.Context, ethereum.CallMsg) (uint64, error) {
+	f.calls++
+	if f.err != nil {
+		return 0, f.err
+	}
+	return 21000, nil
+}
+
+func (f *fakeL1) CallContract(context.Context, ethereum.CallMsg, *big.Int) ([]byte, error) {
+	f.calls++
+	return nil, f.err
+}
+
+// A later client's transport error must not mask an earlier node verdict.
+func TestL1ClientsPreferVerdict(t *testing.T) {
+	netErr := errors.New("dial tcp 127.0.0.1:8545: connect: connection refused")
+	httpErr := rpc.HTTPError{StatusCode: 429, Status: "429 Too Many Requests"}
+	revert := &fakeRPCErr{"execution reverted: only active submitter allowed"}
+	ctx := context.Background()
+
+	mk := func(clients ...*fakeL1) *L1Clients {
+		list := make([]L1Client, len(clients))
+		for i, cl := range clients {
+			list[i] = cl
+		}
+		c, err := NewL1Clients(list)
+		require.NoError(t, err)
+		return c
+	}
+
+	// NotFound wins over a later transport error, in either position.
+	_, err := mk(&fakeL1{err: ethereum.NotFound}, &fakeL1{err: netErr}).TransactionReceipt(ctx, common.Hash{})
+	require.ErrorIs(t, err, ethereum.NotFound)
+	_, err = mk(&fakeL1{err: netErr}, &fakeL1{err: ethereum.NotFound}, &fakeL1{err: httpErr}).TransactionReceipt(ctx, common.Hash{})
+	require.ErrorIs(t, err, ethereum.NotFound)
+	_, _, err = mk(&fakeL1{}, &fakeL1{err: httpErr}).TransactionByHash(ctx, common.Hash{})
+	require.ErrorIs(t, err, ethereum.NotFound)
+	// only transport errors: last one returned, not NotFound
+	_, err = mk(&fakeL1{err: netErr}, &fakeL1{err: httpErr}).TransactionReceipt(ctx, common.Hash{})
+	require.Equal(t, httpErr, err)
+
+	// A revert wins over a later transport error.
+	_, err = mk(&fakeL1{err: revert}, &fakeL1{err: netErr}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, revert, err)
+	_, err = mk(&fakeL1{err: netErr}, &fakeL1{err: revert}, &fakeL1{err: httpErr}).CallContract(ctx, ethereum.CallMsg{}, nil)
+	require.Equal(t, revert, err)
+	// a later healthy node still succeeds
+	gas, err := mk(&fakeL1{err: revert}, &fakeL1{}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(21000), gas)
+	// HTTP status errors are transport errors, not node verdicts
+	_, err = mk(&fakeL1{err: httpErr}, &fakeL1{err: netErr}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, netErr, err)
 }

@@ -16,9 +16,10 @@ import (
 // L1Clients wraps several L1 RPC clients. Every call is tried against the
 // clients in order; when a client returns an error (including ethereum.NotFound
 // for transaction/receipt lookups) the next client is tried. If all clients
-// fail, the error from the last client is returned, so a NotFound result is
-// preserved when every client reports NotFound. SendTransaction has its own
-// error selection, see its doc.
+// fail, the error from the last client is returned, except that a node verdict
+// wins over later transport errors: ethereum.NotFound for transaction/receipt
+// lookups, and a JSON-RPC error (e.g. execution reverted) for EstimateGas and
+// CallContract. SendTransaction has its own error selection, see its doc.
 type L1Clients struct {
 	Clients []L1Client
 }
@@ -38,18 +39,41 @@ func (c *L1Clients) Len() int { return len(c.Clients) }
 
 // tryAll runs fn on each client in order until one succeeds.
 func (c *L1Clients) tryAll(fn func(L1Client) error) error {
+	return c.tryAllPrefer(fn, nil)
+}
+
+// tryAllPrefer is tryAll, but when every client fails it returns the first
+// error matching prefer (if any) instead of the last one, so a node's verdict
+// is not masked by a later client's transport error.
+func (c *L1Clients) tryAllPrefer(fn func(L1Client) error, prefer func(error) bool) error {
 	if len(c.Clients) == 0 {
 		return errors.New("no L1 clients available")
 	}
-	var lastErr error
+	var preferErr, lastErr error
 	for _, client := range c.Clients {
 		err := fn(client)
 		if err == nil {
 			return nil
 		}
+		if preferErr == nil && prefer != nil && prefer(err) {
+			preferErr = err
+		}
 		lastErr = err
 	}
+	if preferErr != nil {
+		return preferErr
+	}
 	return lastErr
+}
+
+// isNotFound matches the "no such tx/receipt" answer of a healthy node.
+func isNotFound(err error) bool { return errors.Is(err, ethereum.NotFound) }
+
+// isRPCReject matches a JSON-RPC error returned by a node (e.g. execution
+// reverted), as opposed to transport errors (dial/timeout/HTTP status).
+func isRPCReject(err error) bool {
+	var rpcErr rpc.Error
+	return errors.As(err, &rpcErr)
 }
 
 func (c *L1Clients) CodeAt(ctx context.Context, contract common.Address, blockNumber *big.Int) (res []byte, err error) {
@@ -58,7 +82,7 @@ func (c *L1Clients) CodeAt(ctx context.Context, contract common.Address, blockNu
 }
 
 func (c *L1Clients) CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) (res []byte, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.CallContract(ctx, call, blockNumber); return })
+	err = c.tryAllPrefer(func(cl L1Client) (e error) { res, e = cl.CallContract(ctx, call, blockNumber); return }, isRPCReject)
 	return
 }
 
@@ -83,7 +107,7 @@ func (c *L1Clients) SuggestGasTipCap(ctx context.Context) (res *big.Int, err err
 }
 
 func (c *L1Clients) EstimateGas(ctx context.Context, call ethereum.CallMsg) (res uint64, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.EstimateGas(ctx, call); return })
+	err = c.tryAllPrefer(func(cl L1Client) (e error) { res, e = cl.EstimateGas(ctx, call); return }, isRPCReject)
 	return
 }
 
@@ -139,24 +163,24 @@ func (c *L1Clients) SubscribeNewHead(ctx context.Context, ch chan<- *types.Heade
 }
 
 func (c *L1Clients) TransactionByHash(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) {
+	err = c.tryAllPrefer(func(cl L1Client) (e error) {
 		tx, isPending, e = cl.TransactionByHash(ctx, hash)
 		if e == nil && tx == nil {
 			return ethereum.NotFound
 		}
 		return e
-	})
+	}, isNotFound)
 	return
 }
 
 func (c *L1Clients) TransactionReceipt(ctx context.Context, txHash common.Hash) (res *types.Receipt, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) {
+	err = c.tryAllPrefer(func(cl L1Client) (e error) {
 		res, e = cl.TransactionReceipt(ctx, txHash)
 		if e == nil && res == nil {
 			return ethereum.NotFound
 		}
 		return e
-	})
+	}, isNotFound)
 	return
 }
 
