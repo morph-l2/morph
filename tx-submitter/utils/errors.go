@@ -37,6 +37,29 @@ func IsRpcErr(err error) bool {
 	return false
 }
 
+// nonceOccupiedErrTargets are tx pool rejections that mean the nonce (or, for
+// the blob pool, the whole account) is still held by a pending tx in the
+// node's pool, so the tx was not actually dropped.
+var nonceOccupiedErrTargets = []string{
+	"replacement transaction underpriced",
+	"address already reserved",
+}
+
+// IsNonceOccupiedErr reports whether a send failure means a tx with the same
+// nonce is still pending in the node's pool.
+func IsNonceOccupiedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, target := range nonceOccupiedErrTargets {
+		if strings.Contains(msg, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // revertErrTargets are the eth_estimateGas failures that mean the node
 // simulated the call and the contract rejected it.
 var revertErrTargets = []string{
