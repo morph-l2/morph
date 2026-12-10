@@ -235,6 +235,9 @@ services:
       - MORPH_NODE_L1_CONFIRMATIONS=0
       - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
       - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
+      # A validator only votes for a block whose L1 messages it has synced
+      # itself, so the validators must not lag each other's view of L1.
+      - MORPH_NODE_SYNC_POLL_INTERVAL=1s
     volumes:
       - ".devnet/node0:${NODE_DATA_DIR}"
       - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
@@ -264,6 +267,9 @@ services:
       - MORPH_NODE_L1_CONFIRMATIONS=0
       - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
       - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
+      # A validator only votes for a block whose L1 messages it has synced
+      # itself, so the validators must not lag each other's view of L1.
+      - MORPH_NODE_SYNC_POLL_INTERVAL=1s
     volumes:
       - ".devnet/node1:${NODE_DATA_DIR}"
       - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
@@ -293,6 +299,9 @@ services:
       - MORPH_NODE_L1_CONFIRMATIONS=0
       - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
       - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
+      # A validator only votes for a block whose L1 messages it has synced
+      # itself, so the validators must not lag each other's view of L1.
+      - MORPH_NODE_SYNC_POLL_INTERVAL=1s
     volumes:
       - ".devnet/node2:${NODE_DATA_DIR}"
       - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"
@@ -322,6 +331,9 @@ services:
       - MORPH_NODE_L1_CONFIRMATIONS=0
       - MORPH_NODE_ROLLUP_ADDRESS=${MORPH_ROLLUP:-0x6900000000000000000000000000000000000010}
       - MORPH_NODE_SYNC_START_HEIGHT=${MORPH_NODE_SYNC_START_HEIGHT:-1}
+      # A validator only votes for a block whose L1 messages it has synced
+      # itself, so the validators must not lag each other's view of L1.
+      - MORPH_NODE_SYNC_POLL_INTERVAL=1s
     volumes:
       - ".devnet/node3:${NODE_DATA_DIR}"
       - "${PWD}/jwt-secret.txt:${JWT_SECRET_PATH}"

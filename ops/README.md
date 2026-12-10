@@ -47,6 +47,11 @@ and `ops/docker/validators.json`. Never use them outside a devnet. A fresh set
 is made with `morphnode alpenglow-keygen`, which prints the `validators.json`
 entry for the key it writes.
 
+The nodes poll L1 every second (`MORPH_NODE_SYNC_POLL_INTERVAL=1s`) instead of
+the default 15: a validator only votes for a block whose L1 messages it has
+synced itself, so a deposit that the leader has seen and the others have not
+costs skipped slots until they catch up.
+
 Block time is the node default of 400 ms and every slot produces a block, so an
 idle devnet still grows by about 2.5 blocks per second. Set
 `MORPH_NODE_ALPENGLOW_BLOCK_TIME` on the four nodes to slow it down.
