@@ -62,7 +62,7 @@ func TestAccountSignBackoff(t *testing.T) {
 
 	// first failure reaches the sign service and arms the backoff
 	_, err = acc.Sign(tx)
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrExternalSign)
 	require.False(t, errors.Is(err, ErrSignBackoff))
 	require.EqualValues(t, 1, hits.Load())
 
@@ -70,10 +70,4 @@ func TestAccountSignBackoff(t *testing.T) {
 	_, err = acc.Sign(tx)
 	require.ErrorIs(t, err, ErrSignBackoff)
 	require.EqualValues(t, 1, hits.Load())
-
-	// the same-pass fallback bypasses the gate
-	_, err = acc.SignIgnoringBackoff(tx)
-	require.Error(t, err)
-	require.False(t, errors.Is(err, ErrSignBackoff))
-	require.EqualValues(t, 2, hits.Load())
 }

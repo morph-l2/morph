@@ -295,7 +295,8 @@ func TestCancelTx(t *testing.T) {
 
 	// Verify the cancel transaction
 	require.Equal(t, originalDynamicTx.Nonce(), cancelTx.Nonce())
-	require.Equal(t, originalDynamicTx.Gas(), cancelTx.Gas())
+	require.Equal(t, originalDynamicTx.To(), cancelTx.To(), "cancel keeps the original target")
+	require.Equal(t, uint64(21000), cancelTx.Gas(), "cancel uses its own estimated gas")
 	require.Equal(t, 0, len(cancelTx.Data()))
 
 	// Verify fee multipliers for DynamicFeeTx (1.2x)
@@ -336,7 +337,8 @@ func TestCancelTx(t *testing.T) {
 
 	// Verify the cancel blob transaction
 	require.Equal(t, blobTx.Nonce(), cancelBlobTx.Nonce())
-	require.Equal(t, blobTx.Gas(), cancelBlobTx.Gas())
+	require.Equal(t, *blobTx.To(), *cancelBlobTx.To(), "cancel keeps the original target")
+	require.Equal(t, uint64(21000), cancelBlobTx.Gas(), "cancel uses its own estimated gas")
 	require.Equal(t, 0, len(cancelBlobTx.Data()))
 
 	// Verify fee multipliers for BlobTx (2x)

@@ -251,8 +251,10 @@ func TestHandleDiscardedTxSameHashSendFailureKeepsOriginal(t *testing.T) {
 	require.Equal(t, 1, acc.pendingTxs.Len(), "original tx must stay tracked")
 	record := acc.pendingTxs.GetTxRecord(tx.Hash())
 	require.Same(t, txRecord, record, "original record must be restored, not replaced")
-	require.Equal(t, uint64(5), record.QueryTimes, "discard retry state must be preserved")
+	require.Equal(t, uint64(0), record.QueryTimes, "transient failure restarts the missing-query count")
 	require.Equal(t, uint64(1), record.SendTime)
+	require.Equal(t, uint64(7), record.Tx.Nonce())
+	require.Equal(t, tx.Hash(), record.Tx.Hash(), "no transfer replacement on a transport error")
 
 	journalTxs, err := journal.ParseAllTxs()
 	require.NoError(t, err)

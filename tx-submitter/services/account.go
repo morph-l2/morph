@@ -38,6 +38,9 @@ const (
 // is in failure backoff; the sign machine is not called in that case.
 var ErrSignBackoff = errors.New("external sign in backoff after previous failure")
 
+// ErrExternalSign wraps a failed external sign request (the backoff is armed).
+var ErrExternalSign = errors.New("externalsign sign tx error")
+
 // signBackoff is an exponential backoff gate for external sign requests:
 // each consecutive failure doubles the wait (signBackoffMin..signBackoffMax),
 // a success resets it.
@@ -149,27 +152,14 @@ func (a *Account) WalletAddr() common.Address {
 // In external sign mode it returns ErrSignBackoff without calling the sign
 // service while the account is in failure backoff.
 func (a *Account) Sign(tx *ethtypes.Transaction) (*ethtypes.Transaction, error) {
-	return a.sign(tx, true)
-}
-
-// SignIgnoringBackoff is Sign without the backoff gate (the result still
-// updates the backoff). It is only for a fallback that runs right after a
-// failed Sign in the same pass, which the gate would otherwise always block.
-func (a *Account) SignIgnoringBackoff(tx *ethtypes.Transaction) (*ethtypes.Transaction, error) {
-	return a.sign(tx, false)
-}
-
-func (a *Account) sign(tx *ethtypes.Transaction, respectBackoff bool) (*ethtypes.Transaction, error) {
 	if a.useExtSign {
-		if respectBackoff {
-			if err := a.signBackoff.check(); err != nil {
-				return nil, err
-			}
+		if err := a.signBackoff.check(); err != nil {
+			return nil, err
 		}
 		signedTx, err := a.extSigner.RequestSign(a.extURL, tx)
 		if err != nil {
 			wait := a.signBackoff.fail()
-			return nil, fmt.Errorf("externalsign sign tx error (next attempt in %s):%v", wait, err)
+			return nil, fmt.Errorf("%w (next attempt in %s):%v", ErrExternalSign, wait, err)
 		}
 		a.signBackoff.succeed()
 		return signedTx, nil

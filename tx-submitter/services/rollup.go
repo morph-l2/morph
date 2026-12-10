@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +19,6 @@ import (
 	"github.com/morph-l2/go-ethereum/consensus/misc/eip4844"
 	"github.com/morph-l2/go-ethereum/core"
 	ethtypes "github.com/morph-l2/go-ethereum/core/types"
-	"github.com/morph-l2/go-ethereum/crypto/kzg4844"
 	"github.com/morph-l2/go-ethereum/eth"
 	"github.com/morph-l2/go-ethereum/log"
 	"github.com/morph-l2/go-ethereum/params"
@@ -726,6 +728,14 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		if utils.IsNonceOccupiedErr(err) {
 			return r.handleNonceOccupiedTx(acc, txRecord, tx, method, err)
 		}
+		if isTransientResendErr(err) {
+			// The resend itself is fine and will work once the condition
+			// clears; a transfer would only throw the batch tx away. Restart
+			// the missing-query count so it is retried after another round of
+			// lookups instead of on every tick.
+			acc.pendingTxs.ResetQueryTimes(tx.Hash())
+			return fmt.Errorf("resend discarded tx deferred: %w", err)
+		}
 
 		// If resubmit failed, try to replace it with a simple transfer transaction
 		log.Warn("Resubmit failed, attempting to replace with simple transfer transaction",
@@ -757,6 +767,34 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		"nonce", replacedTx.Nonce())
 
 	return nil
+}
+
+// isTransientResendErr reports whether a resend failed for a reason that does
+// not depend on the tx itself and passes on its own: a sign service failure,
+// the fee limit (market spike), L1 not producing blocks, a transport error,
+// insufficient balance or a full tx pool. Replacing the tx with a transfer
+// does not help in these cases.
+func isTransientResendErr(err error) bool {
+	if errors.Is(err, ErrExternalSign) ||
+		errors.Is(err, utils.ErrExceedFeeLimit) ||
+		errors.Is(err, ErrBlockNotGrowth) {
+		return true
+	}
+	var netErr net.Error
+	var httpErr rpc.HTTPError
+	if errors.As(err, &netErr) || errors.As(err, &httpErr) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// Errors whose type was lost to string formatting on the way up.
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") {
+		return true
+	}
+	return utils.IsRpcErr(err) ||
+		utils.ErrStringMatch(err, core.ErrInsufficientFunds) ||
+		utils.ErrStringMatch(err, core.ErrTxPoolOverflow)
 }
 
 // handleNonceOccupiedTx handles a "discarded" tx whose resend was rejected
@@ -993,6 +1031,9 @@ func (r *Rollup) finalize() error {
 		return core.ErrOversizedData
 	}
 
+	if err := r.preSendCheck(tx); err != nil {
+		return fmt.Errorf("pre-send check: %w", err)
+	}
 	signedTx, err := acc.Sign(tx)
 	if err != nil {
 		return fmt.Errorf("sign tx error:%w", err)
@@ -1169,6 +1210,9 @@ func (r *Rollup) rollup() error {
 		return fmt.Errorf("failed to create rollup tx: %w", err)
 	}
 
+	if err := r.preSendCheck(tx); err != nil {
+		return fmt.Errorf("pre-send check: %w", err)
+	}
 	signedTx, err := acc.Sign(tx)
 	if err != nil {
 		return fmt.Errorf("failed to sign tx: %w", err)
@@ -1298,7 +1342,11 @@ func (r *Rollup) tryRebuildRollupCommitTx(tx *ethtypes.Transaction, tip, gasFeeC
 			return nil, false, nil
 		}
 	} else {
-		if method == constants.MethodCommitBatch {
+		// A blob commitBatch recovered from the journal has lost its sidecar
+		// (the JSON decoder does not restore it), so it cannot be resent as is
+		// and must be rebuilt from the batch cache.
+		missingSidecar := tx.Type() == ethtypes.BlobTxType && tx.BlobTxSidecar() == nil
+		if method == constants.MethodCommitBatch && !missingSidecar {
 			return nil, false, nil
 		}
 	}
@@ -1535,8 +1583,10 @@ func (r *Rollup) SendTx(acc *Account, tx *ethtypes.Transaction) error {
 	if tx == nil {
 		return errors.New("nil tx")
 	}
-	if r.bm != nil && !r.bm.IsGrowth() {
-		return fmt.Errorf("block not growth in %d blocks time", r.cfg.BlockNotIncreasedThreshold)
+	// Callers already ran preSendCheck before signing; repeated here as a
+	// last guard (sendTx re-checks the fee limit).
+	if err := r.checkBlockGrowth(); err != nil {
+		return err
 	}
 
 	var undo func() error
@@ -1560,26 +1610,51 @@ func (r *Rollup) SendTx(acc *Account, tx *ethtypes.Transaction) error {
 	return nil
 }
 
+// ErrBlockNotGrowth is returned when L1 has not produced a block within the
+// configured threshold, so no tx is sent.
+var ErrBlockNotGrowth = errors.New("block not growth")
+
+func (r *Rollup) checkBlockGrowth() error {
+	if r.bm != nil && !r.bm.IsGrowth() {
+		return fmt.Errorf("%w in %d blocks time", ErrBlockNotGrowth, r.cfg.BlockNotIncreasedThreshold)
+	}
+	return nil
+}
+
+// preSendCheck runs the local checks that would make SendTx reject tx. They
+// only read unsigned fields, so every caller runs it before Sign: a tx that
+// is rejected locally must not cost an external sign request (a successful
+// sign also resets the sign backoff, so it would be retried every tick).
+func (r *Rollup) preSendCheck(tx *ethtypes.Transaction) error {
+	if err := r.checkBlockGrowth(); err != nil {
+		return err
+	}
+	return checkFeeLimit(r.cfg.TxFeeLimit, tx)
+}
+
+// checkFeeLimit rejects tx when its max fee (execution + blob) exceeds
+// txFeeLimit; 0 disables the check.
+func checkFeeLimit(txFeeLimit uint64, tx *ethtypes.Transaction) error {
+	if txFeeLimit == 0 {
+		return nil
+	}
+	// big.Int: a uint64 product wraps for fees above ~18 ETH and would pass.
+	fee := new(big.Int).Mul(tx.GasPrice(), new(big.Int).SetUint64(tx.Gas()))
+	if tx.Type() == ethtypes.BlobTxType {
+		blobFee := new(big.Int).Mul(tx.BlobGasFeeCap(), new(big.Int).SetUint64(tx.BlobGas()))
+		fee.Add(fee, blobFee)
+	}
+	if fee.Cmp(new(big.Int).SetUint64(txFeeLimit)) > 0 {
+		return fmt.Errorf("%w:limit=%v,but got=%v", utils.ErrExceedFeeLimit, txFeeLimit, fee)
+	}
+	return nil
+}
+
 // send tx to l1 with business logic check
 func sendTx(client iface.Client, txFeeLimit uint64, tx *ethtypes.Transaction) error {
-	// fee limit
-	if txFeeLimit > 0 {
-		var fee uint64
-		// calc tx gas fee
-		if tx.Type() == ethtypes.BlobTxType {
-			// blob fee
-			fee = tx.BlobGasFeeCap().Uint64() * tx.BlobGas()
-			// tx fee
-			fee += tx.GasPrice().Uint64() * tx.Gas()
-		} else {
-			fee = tx.GasPrice().Uint64() * tx.Gas()
-		}
-
-		if fee > txFeeLimit {
-			return fmt.Errorf("%v:limit=%v,but got=%v", utils.ErrExceedFeeLimit, txFeeLimit, fee)
-		}
+	if err := checkFeeLimit(txFeeLimit, tx); err != nil {
+		return err
 	}
-
 	return client.SendTransaction(context.Background(), tx)
 }
 
@@ -1670,12 +1745,20 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 		case ethtypes.BlobTxType:
 			sidecar := tx.BlobTxSidecar()
 			version := blob.DetermineBlobVersion(head, r.chainId.Uint64())
-			if sidecar != nil {
-				if sidecar.Version == ethtypes.BlobSidecarVersion0 && version == ethtypes.BlobSidecarVersion1 {
-					err = blob.BlobSidecarVersionToV1(sidecar)
-					if err != nil {
-						return nil, err
-					}
+			if sidecar == nil {
+				// Recovered from the journal, which drops the sidecar. A commit
+				// was rebuilt above; the only other blob tx is a cancel, whose
+				// single empty blob can be regenerated. L1 rejects a blob tx
+				// without sidecar, so never sign one.
+				sidecar, err = rebuildEmptyBlobSidecar(tx, version)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if sidecar.Version == ethtypes.BlobSidecarVersion0 && version == ethtypes.BlobSidecarVersion1 {
+				err = blob.BlobSidecarVersionToV1(sidecar)
+				if err != nil {
+					return nil, err
 				}
 			}
 
@@ -1743,6 +1826,9 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 		"gas_fee_cap_gwei", weiToGwei(gasFeeCap),
 		"blob_fee_cap_gwei", weiToGwei(blobFeeCap),
 	)
+	if err = r.preSendCheck(newTx); err != nil {
+		return nil, fmt.Errorf("pre-send check: %w", err)
+	}
 	// sign tx
 	newTx, err = acc.Sign(newTx)
 	if err != nil {
@@ -1866,10 +1952,16 @@ func (r *Rollup) CancelTx(acc *Account, tx *ethtypes.Transaction) (*ethtypes.Tra
 		"nonce", tx.Nonce(),
 	)
 
-	tip, gasFeeCap, blobFeeCap, _, err := r.GetGasTipAndCap()
+	tip, gasFeeCap, blobFeeCap, head, err := r.GetGasTipAndCap()
 	if err != nil {
 		return nil, fmt.Errorf("get gas tip and cap error:%w", err)
 	}
+
+	// The cancel keeps the original target: the external sign service only
+	// signs txs to whitelisted addresses. Empty calldata with zero value hits
+	// the rollup proxy's receive(), so it succeeds and only consumes the nonce.
+	to := *tx.To()
+	gas := r.cancelTxGas(acc, to, tx.Gas(), gasFeeCap, tip)
 
 	// bump tip & feeCap
 	bumpedFeeCap := calcThresholdValue(tx.GasFeeCap(), tx.Type() == ethtypes.BlobTxType)
@@ -1896,24 +1988,21 @@ func (r *Rollup) CancelTx(acc *Account, tx *ethtypes.Transaction) (*ethtypes.Tra
 	case ethtypes.DynamicFeeTxType:
 		newTx = ethtypes.NewTx(&ethtypes.DynamicFeeTx{
 			ChainID:   tx.ChainId(),
-			To:        tx.To(),
+			To:        &to,
 			Nonce:     tx.Nonce(),
 			GasFeeCap: gasFeeCap,
 			GasTipCap: tip,
-			Gas:       tx.Gas(),
-			Value:     tx.Value(),
+			Gas:       gas,
+			Value:     big.NewInt(0),
 			Data:      []byte{}, // Empty calldata for cancellation
 		})
 	case ethtypes.BlobTxType:
-		// For blob transactions, we need to keep one empty blob
-		var emptyBlob kzg4844.Blob
-		emptyCommitment, err := kzg4844.BlobToCommitment(&emptyBlob)
+		// The blob pool only replaces a blob tx with another blob tx, so the
+		// cancel keeps one empty blob. Its sidecar must use the version the
+		// current fork requires (cell proofs since Osaka), like createBlobTx.
+		sidecar, err := emptyBlobSidecar(blob.DetermineBlobVersion(head, r.chainId.Uint64()))
 		if err != nil {
-			return nil, fmt.Errorf("failed to create empty blob commitment: %w", err)
-		}
-		emptyProof, err := kzg4844.ComputeBlobProof(&emptyBlob, emptyCommitment)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create empty blob proof: %w", err)
+			return nil, err
 		}
 
 		newTx = ethtypes.NewTx(&ethtypes.BlobTx{
@@ -1921,17 +2010,13 @@ func (r *Rollup) CancelTx(acc *Account, tx *ethtypes.Transaction) (*ethtypes.Tra
 			Nonce:      tx.Nonce(),
 			GasTipCap:  uint256.MustFromBig(tip),
 			GasFeeCap:  uint256.MustFromBig(gasFeeCap),
-			Gas:        tx.Gas(),
-			To:         *tx.To(),
-			Value:      uint256.MustFromBig(tx.Value()),
+			Gas:        gas,
+			To:         to,
+			Value:      uint256.NewInt(0),
 			Data:       []byte{}, // Empty calldata for cancellation
 			BlobFeeCap: uint256.MustFromBig(blobFeeCap),
-			BlobHashes: []common.Hash{kZGToVersionedHash(emptyCommitment)},
-			Sidecar: &ethtypes.BlobTxSidecar{
-				Blobs:       []kzg4844.Blob{emptyBlob},
-				Commitments: []kzg4844.Commitment{emptyCommitment},
-				Proofs:      []kzg4844.Proof{emptyProof},
-			},
+			BlobHashes: []common.Hash{kZGToVersionedHash(sidecar.Commitments[0])},
+			Sidecar:    sidecar,
 		})
 	default:
 		return nil, fmt.Errorf("cancel unknown tx type:%v", tx.Type())
@@ -1944,6 +2029,9 @@ func (r *Rollup) CancelTx(acc *Account, tx *ethtypes.Transaction) (*ethtypes.Tra
 		"blob_fee_cap_gwei", utils.WeiToGwei(blobFeeCap),
 	)
 
+	if err = r.preSendCheck(newTx); err != nil {
+		return nil, fmt.Errorf("pre-send check: %w", err)
+	}
 	// sign tx
 	newTx, err = acc.Sign(newTx)
 	if err != nil {
@@ -1957,6 +2045,30 @@ func (r *Rollup) CancelTx(acc *Account, tx *ethtypes.Transaction) (*ethtypes.Tra
 	}
 
 	return newTx, nil
+}
+
+// cancelTxFallbackGas is the cancel gas limit when estimation fails: a plain
+// call through the rollup proxy into receive() needs ~30k.
+const cancelTxFallbackGas = 100_000
+
+// cancelTxGas returns the gas limit of an empty-calldata cancel tx to `to`.
+// The original commit/finalize limit (often 0.5M-2M) would inflate the max
+// fee checked against TxFeeLimit and the balance for no reason. It never
+// exceeds the original limit.
+func (r *Rollup) cancelTxGas(acc *Account, to common.Address, origGas uint64, feeCap, tip *big.Int) uint64 {
+	gas := uint64(cancelTxFallbackGas)
+	if est, err := r.EstimateGas(acc.WalletAddr(), to, nil, feeCap, tip, nil, nil); err == nil {
+		gas = r.BumpGas(est)
+	} else {
+		log.Warn("estimate cancel tx gas failed, using fallback", "fallback", gas, "error", err)
+	}
+	if gas < params.TxGas {
+		gas = params.TxGas
+	}
+	if origGas > 0 && gas > origGas {
+		gas = origGas
+	}
+	return gas
 }
 
 // createReplacementTransferTx creates a simple transfer transaction with the same nonce
@@ -2029,10 +2141,12 @@ func (r *Rollup) createReplacementTransferTx(acc *Account, tx *ethtypes.Transact
 		"to", senderAddr.Hex(),
 	)
 
-	// Sign transaction. This runs right after ReSubmitTx failed in the same
-	// pass (handleDiscardedTx); if that failure was a sign error it just armed
-	// the backoff, which would otherwise block this fallback forever.
-	newTx, err = acc.SignIgnoringBackoff(newTx)
+	if err = r.preSendCheck(newTx); err != nil {
+		return nil, fmt.Errorf("pre-send check: %w", err)
+	}
+	// handleDiscardedTx never falls back here after a sign failure (that keeps
+	// the backoff), so the normal backoff gate applies.
+	newTx, err = acc.Sign(newTx)
 	if err != nil {
 		return nil, fmt.Errorf("sign tx error: %w", err)
 	}
