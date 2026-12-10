@@ -9,6 +9,7 @@ import (
 	ethtypes "github.com/morph-l2/go-ethereum/core/types"
 	"github.com/stretchr/testify/require"
 
+	"morph-l2/bindings/bindings"
 	"morph-l2/tx-submitter/mock"
 )
 
@@ -58,6 +59,36 @@ func TestPendingTxsTrackUndoRestoresSameHashRecord(t *testing.T) {
 	require.Len(t, journalTxs, 1, "undo rewrites the journal without the duplicate entry")
 }
 
+// A same-hash re-track must not append the tx to the journal again: it would
+// grow the file and move the old nonce to the end of the journal.
+func TestPendingTxsTrackSameHashSkipsJournalAppend(t *testing.T) {
+	j := &failingJournal{MockJournal: mock.NewMockJournal()}
+	pt := NewPendingTxs(j)
+	tx1, tx2 := newTestTx(1), newTestTx(2)
+	require.NoError(t, pt.Add(tx1))
+	require.NoError(t, pt.Add(tx2))
+
+	// Even a failing journal does not matter: nothing is written.
+	j.appendErr = errors.New("disk full")
+	undo, err := pt.Track(tx1)
+	require.NoError(t, err)
+	require.NoError(t, undo())
+
+	journalTxs, err := j.ParseAllTxs()
+	require.NoError(t, err)
+	require.Len(t, journalTxs, 2)
+	require.Equal(t, tx2.Hash(), journalTxs[1].Hash())
+}
+
+// Recover must take the max nonce, not the nonce of the last journal entry.
+func TestPendingTxsRecoverUsesMaxNonce(t *testing.T) {
+	abi, err := bindings.RollupMetaData.GetAbi()
+	require.NoError(t, err)
+	pt := NewPendingTxs(mock.NewMockJournal())
+	require.NoError(t, pt.Recover([]*ethtypes.Transaction{newTestTx(10), newTestTx(12), newTestTx(11)}, abi))
+	require.Equal(t, uint64(12), pt.GetNonce())
+}
+
 func TestPendingTxsTrackUndoRemovesNewHash(t *testing.T) {
 	j := &failingJournal{MockJournal: mock.NewMockJournal()}
 	pt := NewPendingTxs(j)
@@ -83,9 +114,10 @@ func TestPendingTxsTrackJournalFailureKeepsSameHashRecord(t *testing.T) {
 	orig := pt.GetTxRecord(tx.Hash())
 
 	j.appendErr = errors.New("disk full")
+	// A same-hash re-track does not write the journal, so it cannot fail on it.
 	undo, err := pt.Track(tx)
-	require.Error(t, err)
-	require.Nil(t, undo)
+	require.NoError(t, err)
+	require.NoError(t, undo())
 	require.Same(t, orig, pt.GetTxRecord(tx.Hash()), "journal failure must not drop the tracked tx")
 
 	other := newTestTx(2)

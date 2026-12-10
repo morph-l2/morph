@@ -723,6 +723,9 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 			}
 			return nil
 		}
+		if utils.IsNonceOccupiedErr(err) {
+			return r.handleNonceOccupiedTx(acc, txRecord, tx, method, err)
+		}
 
 		// If resubmit failed, try to replace it with a simple transfer transaction
 		log.Warn("Resubmit failed, attempting to replace with simple transfer transaction",
@@ -732,6 +735,9 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 
 		replacedTx, err = r.createReplacementTransferTx(acc, tx)
 		if err != nil {
+			if utils.IsNonceOccupiedErr(err) {
+				return r.handleNonceOccupiedTx(acc, txRecord, tx, method, err)
+			}
 			return fmt.Errorf("failed to create replacement transfer tx: %w", err)
 		}
 	}
@@ -751,6 +757,27 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		"nonce", replacedTx.Nonce())
 
 	return nil
+}
+
+// handleNonceOccupiedTx handles a "discarded" tx whose resend was rejected
+// because its nonce is still held in some node's pool (replacement underpriced,
+// or the blob pool reserving the account). The lookup missed it, but it was
+// not dropped, so it must not be replaced by a transfer: that either fails
+// against the blob pool reservation, or cancels a healthy type-2 tx.
+//
+// The missing-query count is restarted so the resend is retried only after
+// another round of lookups instead of on every loop tick, and the tx then goes
+// through the pending-tx path, which cancels an obsolete commit/finalize or,
+// once TxTimeout has passed since the last successful send, replaces it with
+// the required fee bump.
+func (r *Rollup) handleNonceOccupiedTx(acc *Account, txRecord *types.TxRecord, tx *ethtypes.Transaction, method string, sendErr error) error {
+	acc.pendingTxs.ResetQueryTimes(tx.Hash())
+	log.Warn("Discarded tx still occupies its nonce in the L1 pool, keep tracking it",
+		"hash", tx.Hash().String(),
+		"nonce", tx.Nonce(),
+		"method", method,
+		"error", sendErr)
+	return r.handlePendingTx(acc, txRecord, tx, method)
 }
 
 // handleConfirmedTx handles a confirmed transaction.

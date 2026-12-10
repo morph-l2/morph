@@ -266,6 +266,48 @@ func TestHandleDiscardedTxSameHashSendFailureKeepsOriginal(t *testing.T) {
 	require.Equal(t, uint64(0), acc.pendingTxs.GetTxRecord(tx.Hash()).QueryTimes)
 }
 
+// TestHandleDiscardedTxNonceOccupied covers a "discarded" tx whose resend is
+// rejected because the nonce is still held in a node's pool (e.g. a blob tx
+// that one RPC cannot see). It must stay tracked without a transfer fallback,
+// restart its missing-query count (no retry on every tick), and only be
+// replaced with a fee bump once TxTimeout has passed.
+func TestHandleDiscardedTxNonceOccupied(t *testing.T) {
+	for _, sendErr := range []string{
+		"replacement transaction underpriced: new tx blob gas fee cap 2 <= 1 queued + 100% replacement penalty",
+		"address already reserved",
+	} {
+		r, l1Mock, _, _ := setupTestRollup(t)
+		acc := r.rollupAcc
+		journal := acc.pendingTxs.journal
+
+		tx, err := acc.Sign(newTestTx(7))
+		require.NoError(t, err)
+		require.NoError(t, acc.pendingTxs.Add(tx))
+		txRecord := acc.pendingTxs.GetTxRecord(tx.Hash())
+		txRecord.QueryTimes = 5
+
+		l1Mock.SendTxErr = errors.New(sendErr)
+
+		// Not timed out yet: keep waiting, nothing replaced.
+		require.NoError(t, r.handleDiscardedTx(acc, txRecord, tx, "transfer"), sendErr)
+		require.Equal(t, 1, acc.pendingTxs.Len(), "no transfer replacement may be tracked")
+		require.Same(t, txRecord, acc.pendingTxs.GetTxRecord(tx.Hash()))
+		require.Zero(t, txRecord.QueryTimes, "missing-query count must restart")
+		journalTxs, err := journal.ParseAllTxs()
+		require.NoError(t, err)
+		require.Len(t, journalTxs, 1)
+
+		// Timed out: a bumped replacement is attempted (and fails here),
+		// the original stays tracked.
+		txRecord.QueryTimes = 5
+		txRecord.SendTime = 1
+		require.ErrorContains(t, r.handleDiscardedTx(acc, txRecord, tx, "transfer"), "resubmit tx error")
+		require.Equal(t, 1, acc.pendingTxs.Len())
+		require.Same(t, txRecord, acc.pendingTxs.GetTxRecord(tx.Hash()))
+		require.Zero(t, txRecord.QueryTimes)
+	}
+}
+
 // TestSendTxFailureNewHashUntracks checks that a failed broadcast of a tx with
 // a new hash is removed from the pool and journal without touching other txs.
 func TestSendTxFailureNewHashUntracks(t *testing.T) {

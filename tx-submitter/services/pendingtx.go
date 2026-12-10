@@ -107,9 +107,14 @@ func (pt *PendingTxs) Track(tx *ethtypes.Transaction) (undo func() error, err er
 	}
 	pt.txinfos[hash] = record
 
-	if err := pt.journal.AppendTx(tx); err != nil {
-		pt.restoreLocked(hash, prev)
-		return nil, fmt.Errorf("failed to append tx to journal: %w", err)
+	// A same-hash tx is already in the journal. Appending it again would only
+	// grow the file (a blob tx is large) and move an old nonce to its end,
+	// so the journal is left untouched and undo only restores the record.
+	if prev == nil {
+		if err := pt.journal.AppendTx(tx); err != nil {
+			pt.restoreLocked(hash, prev)
+			return nil, fmt.Errorf("failed to append tx to journal: %w", err)
+		}
 	}
 
 	return func() error {
@@ -119,8 +124,10 @@ func (pt *PendingTxs) Track(tx *ethtypes.Transaction) (undo func() error, err er
 			return nil
 		}
 		pt.restoreLocked(hash, prev)
-		// Rewrite the journal so the entry appended by Track is dropped
-		// (and, for a restored record, not left duplicated).
+		if prev != nil {
+			return nil
+		}
+		// Rewrite the journal so the entry appended by Track is dropped.
 		return pt.dump()
 	}, nil
 }
@@ -189,6 +196,15 @@ func (pt *PendingTxs) IncQueryTimes(txHash common.Hash) {
 	defer pt.mu.Unlock()
 	if tx, ok := pt.txinfos[txHash]; ok {
 		tx.QueryTimes++
+	}
+}
+
+// ResetQueryTimes restarts the missing-query count for a transaction.
+func (pt *PendingTxs) ResetQueryTimes(txHash common.Hash) {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if tx, ok := pt.txinfos[txHash]; ok {
+		tx.QueryTimes = 0
 	}
 }
 
@@ -295,9 +311,15 @@ func (pt *PendingTxs) Recover(txs []*ethtypes.Transaction, abi *abi.ABI) error {
 
 	log.Info("Starting to recover transactions", "count", len(txs))
 
-	var maxCommitBatchIndex, maxFinalizeBatchIndex uint64
+	var maxCommitBatchIndex, maxFinalizeBatchIndex, maxNonce uint64
 
 	for _, tx := range txs {
+		// The journal is not guaranteed to be in nonce order, so the pending
+		// nonce must be the max nonce, not the nonce of the last entry.
+		if tx.Nonce() > maxNonce {
+			maxNonce = tx.Nonce()
+		}
+
 		// Get method name
 		method := utils.ParseMethod(tx, abi)
 
@@ -347,7 +369,7 @@ func (pt *PendingTxs) Recover(txs []*ethtypes.Transaction, abi *abi.ABI) error {
 
 	pt.SetPindex(maxCommitBatchIndex)
 	pt.SetPFinalize(maxFinalizeBatchIndex)
-	pt.SetNonce(txs[len(txs)-1].Nonce())
+	pt.SetNonce(maxNonce)
 
 	// Rewrite the journal with the deduplicated in-memory set.
 	// This replaces any duplicate entries accumulated by previous buggy restarts.
