@@ -31,10 +31,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MORPH="${MORPH:-$(cd "${ROOT}/../.." && pwd)}"
-BIN="${ROOT}/bin"
+BIN="${BIN:-${ROOT}/bin}"
 # These can be overridden with relative paths, but `spawn` changes the working directory of this script (it runs the
 # processes from the state directory), so everything that is used afterwards has to be absolute by then.
 MORPH="$(realpath -m -- "${MORPH}")"
+BIN="$(realpath -m -- "${BIN}")"
 L1_RUN="$(realpath -m -- "${L1_RUN:-${ROOT}/run/l1}")"
 L2_RUN="$(realpath -m -- "${L2_RUN:-${ROOT}/run/l2}")"
 SECRETS="$(realpath -m -- "${SECRETS:-${ROOT}/env/secrets.env}")"
@@ -43,7 +44,7 @@ LOGS="${L2_RUN}/logs"
 STATE="${L2_RUN}/state"
 
 ALL=(l1-proxy morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2 tx-submitter gas-price-oracle)
-OPTIONAL=(challenger)   # not started by a plain `up` unless CHALLENGER_ENABLE=1
+OPTIONAL=(challenger p2p-latency-proxy morph-el-3 node-3 morph-el-4 node-4)   # started when named or via CHALLENGER_ENABLE=1 / MULTI_REGION_ENABLE=1
 CHAIN_ID=53077
 JWT="${L2_RUN}/jwt-secret.txt"
 
@@ -76,7 +77,7 @@ addr() {
 }
 
 # ---------------------------------------------------------------- ports (PLAN.md §6)
-idx_of() { case "$1" in morph-el-0|node-0) echo 0;; morph-el-1|node-1) echo 1;; morph-el-2|node-2) echo 2;; *) echo 0;; esac; }
+idx_of() { case "$1" in morph-el-[0-7]|node-[0-7]) echo "${1##*-}";; *) echo 0;; esac; }
 el_http() { echo $((8545 + 100 * $1)); }
 el_ws() { echo $((8546 + 100 * $1)); }
 el_auth() { echo $((8551 + 100 * $1)); }
@@ -149,7 +150,13 @@ launch() {
       spawn l1-proxy "PROXY_UPSTREAMS=${L1_UPSTREAM}${L1_FALLBACKS:+,${L1_FALLBACKS}}" -- node "${ROOT}/scripts/rpc-consistency-proxy.js" "${L1_PROXY_PORT}"
       wait_port "${L1_PROXY_PORT}" 15
       ;;
-    morph-el-0|morph-el-1|morph-el-2)
+    p2p-latency-proxy)
+      local lport="${LATENCY_PROXY_PORT:-18547}"
+      spawn p2p-latency-proxy "LATENCY_TOPOLOGY_FILE=${L2_RUN}/region-topology.json" "LATENCY_SCALE=${LATENCY_SCALE:-1}" -- \
+        node "${ROOT}/scripts/p2p-latency-proxy.js" "${lport}"
+      wait_port "${lport}" 15
+      ;;
+    morph-el-[0-7])
       spawn "${name}" -- "${BIN}/morph-geth/geth" --datadir "${L2_RUN}/el${i}" --verbosity=3 \
         --http --http.corsdomain='*' --http.vhosts='*' --http.addr=127.0.0.1 --http.port="$(el_http "${i}")" \
         --http.api=web3,debug,eth,txpool,net,morph,engine,admin \
@@ -160,7 +167,7 @@ launch() {
         --metrics --metrics.expensive --metrics.addr=127.0.0.1 --metrics.port="$(el_metrics "${i}")"
       wait_port "$(el_http "${i}")" 60
       ;;
-    node-0|node-1|node-2)
+    node-[0-7])
       local envs=(
         "MORPH_NODE_L2_ETH_RPC=http://127.0.0.1:$(el_http "${i}")"
         "MORPH_NODE_L2_ENGINE_RPC=http://127.0.0.1:$(el_auth "${i}")"
@@ -170,21 +177,24 @@ launch() {
         "MORPH_NODE_SYNC_DEPOSIT_CONTRACT_ADDRESS=$(addr Proxy__L1MessageQueueWithGasPriceOracle)"
         "MORPH_NODE_L1_CONFIRMATIONS=0"
         "MORPH_NODE_ROLLUP_ADDRESS=$(addr Proxy__Rollup)"
-        "MORPH_NODE_SYNC_START_HEIGHT=$(cat "${L1_RUN}/state/start-block.dec")"
+        "MORPH_NODE_SYNC_START_HEIGHT=${SYNC_START_HEIGHT:-$(cat "${L1_RUN}/state/start-block.dec")}"
         "MORPH_NODE_UPGRADE_BATCH_TIME=0"
         "MORPH_NODE_L1_SEQUENCER_CONTRACT=$(addr Proxy__L1Sequencer)"
         "MORPH_NODE_SEQUENCER_UPGRADE_TIME=$(upgrade_time_ms)"
       )
+      local seq_var="SEQUENCER_PRIVATE_KEY_${i}"
       if [[ "${name}" == node-0 ]]; then
         envs+=("MORPH_NODE_SEQUENCER_PRIVATE_KEY=${SEQUENCER_PRIVATE_KEY}")
-      elif [[ "${name}" == node-2 ]]; then
-        # an ordinary full node: runs tendermint (so node-0's block pool always has a peer after a restart), follows node-0,
-        # and holds NO sequencer key (only one node may, unless HA is on)
-        :
-      else
+      elif [[ "${name}" == node-1 ]]; then
         # layer1 verify mode: no tendermint. Its metrics port defaults to 26660, the same as node-0's tendermint prometheus
         envs+=("EMPTY_BLOCK_DELAY=true" "MORPH_NODE_DERIVATION_VERIFY_MODE=layer1"
                "MORPH_NODE_METRICS_SERVER_ENABLE=true" "MORPH_NODE_METRICS_PORT=27660")
+      elif [[ -n "${!seq_var:-}" ]]; then
+        # multi-validator / decentralized mode: node-i has its own sequencer key
+        envs+=("MORPH_NODE_SEQUENCER_PRIVATE_KEY=${!seq_var}")
+      else
+        # an ordinary full node: runs tendermint, follows peers over P2P, holds NO sequencer key
+        :
       fi
       spawn "${name}" "${envs[@]}" -- "${BIN}/morphnode/morphnode" --home "${L2_RUN}/nodes/node${i}"
       ;;
@@ -249,6 +259,14 @@ cmd_setup() {
     --tendermint "${BIN}/morphnode/tendermint" --geth "${BIN}/morph-geth/geth"
 }
 
+cmd_setup_multi_region() {
+  [[ -s "${L1_RUN}/genesis/genesis-l2.json" ]] || die "no ${L1_RUN}/genesis/genesis-l2.json — run deploy-l1.sh first"
+  [[ -d "${L2_RUN}/nodes/node0" ]] || cmd_setup
+  python3 -I "${ROOT}/scripts/setup-multi-region.py" --morph "${MORPH}" --run-dir "${L2_RUN}" \
+    --genesis "${L1_RUN}/genesis/genesis-l2.json" \
+    --tendermint "${BIN}/morphnode/tendermint" --geth "${BIN}/morph-geth/geth" "$@"
+}
+
 # clean: never deletes anything -- it MOVES data into run/archive/<what>-<timestamp>/ so a mistake can be undone.
 cmd_clean() {
   local what="${1:-}" p ts dest
@@ -276,7 +294,15 @@ cmd_up() {
   [[ -f "${L1_RUN}/deployment/hoodidev.json" ]] || die "no L1 deployment at ${L1_RUN}/deployment/hoodidev.json"
   [[ -d "${L2_RUN}/nodes/node0" ]] || die "no ${L2_RUN}/nodes — run: morph-native.sh setup"
   load_secrets
-  local names=("$@"); [[ ${#names[@]} -gt 0 ]] || { names=("${ALL[@]}"); [[ "${CHALLENGER_ENABLE:-0}" == "1" ]] && names+=("${OPTIONAL[@]}"); }
+  local names=("$@")
+  if [[ ${#names[@]} -eq 0 ]]; then
+    if [[ "${MULTI_REGION_ENABLE:-0}" == "1" ]]; then
+      names=(l1-proxy p2p-latency-proxy morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2 morph-el-3 node-3 morph-el-4 node-4 tx-submitter gas-price-oracle)
+    else
+      names=("${ALL[@]}")
+    fi
+    [[ "${CHALLENGER_ENABLE:-0}" == "1" ]] && names+=(challenger)
+  fi
   for n in "${names[@]}"; do launch "${n}"; done
 }
 
@@ -296,7 +322,15 @@ cmd_status() {
   for n in "${OPTIONAL[@]}"; do
     if alive "${n}"; then printf '  %-18s running (pid %s)  [optional]\n' "${n}" "$(cat "${PIDS}/${n}.pid")"; else printf '  %-18s stopped  [optional]\n' "${n}"; fi
   done
-  echo ">>> L2 heights:  el-0 :$(el_http 0) -> $(rpc_height "$(el_http 0)")    el-1 :$(el_http 1) -> $(rpc_height "$(el_http 1)")    el-2 :$(el_http 2) -> $(rpc_height "$(el_http 2)")"
+  local hline=">>> L2 heights:  el-0 :$(el_http 0) -> $(rpc_height "$(el_http 0)")    el-1 :$(el_http 1) -> $(rpc_height "$(el_http 1)")    el-2 :$(el_http 2) -> $(rpc_height "$(el_http 2)")"
+  if [[ -d "${L2_RUN}/el3" ]] || alive morph-el-3; then
+    hline+="    el-3 :$(el_http 3) -> $(rpc_height "$(el_http 3)")    el-4 :$(el_http 4) -> $(rpc_height "$(el_http 4)")"
+  fi
+  echo "${hline}"
+  if alive p2p-latency-proxy; then
+    local lport="${LATENCY_PROXY_PORT:-18547}"
+    echo ">>> p2p-latency-proxy (127.0.0.1:${lport}): $(curl -s -m 2 "http://127.0.0.1:${lport}/health" 2>/dev/null || echo '-')"
+  fi
   if [[ -f "${SECRETS}" ]]; then
     load_secrets
     echo ">>> L1 (Hoodi) head: $(cast block-number --rpc-url "${L1_UPSTREAM}" 2>/dev/null || echo '-')"
@@ -309,13 +343,14 @@ cmd_status() {
 }
 
 case "${1:-}" in
-  setup)  cmd_setup ;;
-  clean)  shift; cmd_clean "$@" ;;
-  up)     shift; cmd_up "$@" ;;
-  down)   cmd_down ;;
-  status) cmd_status ;;
-  logs)   [[ -n "${2:-}" ]] || die "usage: logs NAME"; tail -n 100 -F "${LOGS}/$2.log" ;;
-  kill)   [[ -n "${2:-}" ]] || die "usage: kill NAME"; stop_one "$2" ;;
-  start)  [[ -n "${2:-}" ]] || die "usage: start NAME"; cmd_up "$2" ;;
-  *)      sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  setup)              cmd_setup ;;
+  setup-multi-region) shift; cmd_setup_multi_region "$@" ;;
+  clean)              shift; cmd_clean "$@" ;;
+  up)                 shift; cmd_up "$@" ;;
+  down)               cmd_down ;;
+  status)             cmd_status ;;
+  logs)               [[ -n "${2:-}" ]] || die "usage: logs NAME"; tail -n 100 -F "${LOGS}/$2.log" ;;
+  kill)               [[ -n "${2:-}" ]] || die "usage: kill NAME"; stop_one "$2" ;;
+  start)              [[ -n "${2:-}" ]] || die "usage: start NAME"; cmd_up "$2" ;;
+  *)                  sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

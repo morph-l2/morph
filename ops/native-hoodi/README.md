@@ -131,6 +131,20 @@ A successful challenge is a real transaction that locks the challenge deposit an
 calls `revertBatch`; once `proofWindow` has passed, the submitter that committed the batch can be slashed. Run it only on
 purpose. All options are in `challenger/env.example`.
 
+### 4b. Multi-region P2P latency and partition simulation (optional)
+
+`scripts/setup-multi-region.py` and `scripts/p2p-latency-proxy.js` expand the L2 cluster to 5 nodes across simulated
+geographic regions (`us-east-1`, `us-west-2`, `ap-northeast-1`, `eu-central-1`, `ap-southeast-1`) and route every
+Tendermint (`26656+` via `36000+`) and Geth (`30303+` via `31000+`) P2P connection through a user-space TCP latency and
+partition proxy on `127.0.0.1:18547` (no Docker or `CAP_NET_ADMIN` needed):
+
+```bash
+scripts/morph-native.sh setup-multi-region --node-count 5 --mode proxy
+MULTI_REGION_ENABLE=1 scripts/morph-native.sh up
+curl -s http://127.0.0.1:18547/stats | jq .                 # active P2P links and measured delays
+scripts/multi-region-test.sh                                # runs D-01..D-04 (latency spike, region isolation, 2v2 partition & heal)
+```
+
 End-to-end tests (each uses a few mETH; read the header of each script):
 
 | script | what it proves | time |
@@ -138,7 +152,8 @@ End-to-end tests (each uses a few mETH; read the header of each script):
 | `scripts/deposit-test.sh` | L1 → L2 deposit arrives on both L2 nodes | ~8 min |
 | `scripts/withdraw-test.sh` | L2 → L1 withdrawal: Merkle proof built locally, relayed on L1 | ~10 min |
 | `scripts/restart-test.sh` (then `restart-test.sh T7`) | crash/restart recovery of every component | ~35 min |
-| `scripts/rpc-consistency-proxy.selftest.js`, `scripts/withdraw-proof.selftest.js` | offline unit checks | seconds |
+| `scripts/multi-region-test.sh` | 4-region WAN latency, jitter spike, single-region isolation and 2v2 partition recovery | ~1 min |
+| `scripts/rpc-consistency-proxy.selftest.js`, `scripts/p2p-latency-proxy.selftest.js`, `scripts/withdraw-proof.selftest.js` | offline unit checks | seconds |
 
 ## 5. Daily use, reset, export
 
