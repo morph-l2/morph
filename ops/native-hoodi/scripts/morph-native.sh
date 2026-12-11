@@ -31,7 +31,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MORPH="${MORPH:-$(cd "${ROOT}/../.." && pwd)}"
-BIN="${BIN:-${ROOT}/bin}"
+BIN="${MORPH_NATIVE_BIN:-${ROOT}/bin}"
 # These can be overridden with relative paths, but `spawn` changes the working directory of this script (it runs the
 # processes from the state directory), so everything that is used afterwards has to be absolute by then.
 MORPH="$(realpath -m -- "${MORPH}")"
@@ -298,6 +298,14 @@ configured_node_count() {
   fi
 }
 
+configured_region_mode() {
+  if [[ -f "${L2_RUN}/region-topology.json" ]]; then
+    node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).mode || "proxy")' "${L2_RUN}/region-topology.json" 2>/dev/null || echo proxy
+  else
+    echo proxy
+  fi
+}
+
 cmd_up() {
   [[ -f "${L1_RUN}/deployment/hoodidev.json" ]] || die "no L1 deployment at ${L1_RUN}/deployment/hoodidev.json"
   [[ -d "${L2_RUN}/nodes/node0" ]] || die "no ${L2_RUN}/nodes — run: morph-native.sh setup"
@@ -305,10 +313,15 @@ cmd_up() {
   local names=("$@")
   if [[ ${#names[@]} -eq 0 ]]; then
     if [[ "${MULTI_REGION_ENABLE:-0}" == "1" ]]; then
-      local ncount i; ncount="$(configured_node_count)"
-      [[ "${ncount}" -lt 5 ]] && [[ ! -f "${L2_RUN}/region-topology.json" ]] && ncount=5
-      names=(l1-proxy p2p-latency-proxy morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2)
+      [[ -f "${L2_RUN}/region-topology.json" ]] || die "no ${L2_RUN}/region-topology.json — run: morph-native.sh setup-multi-region"
+      local ncount rmode i
+      ncount="$(configured_node_count)"
+      rmode="$(configured_region_mode)"
+      names=(l1-proxy)
+      [[ "${rmode}" == "proxy" ]] && names+=(p2p-latency-proxy)
+      names+=(morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2)
       for ((i = 3; i < ncount; i++)); do
+        [[ -d "${L2_RUN}/el${i}" && -d "${L2_RUN}/nodes/node${i}" ]] || die "missing ${L2_RUN}/el${i} or nodes/node${i} — run: morph-native.sh setup-multi-region --node-count ${ncount}"
         names+=("morph-el-${i}" "node-${i}")
       done
       names+=(tx-submitter gas-price-oracle)

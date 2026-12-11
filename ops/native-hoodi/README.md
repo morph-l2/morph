@@ -134,7 +134,7 @@ purpose. All options are in `challenger/env.example`.
 ### 4b. Multi-region P2P latency and partition simulation (optional)
 
 `scripts/setup-multi-region.py` and `scripts/p2p-latency-proxy.js` expand the L2 cluster to `3..8` nodes (default `5`) across
-simulated geographic regions and route every Tendermint (`26656+` via `36000+`) and Geth (`30303+` via `31000+`) P2P
+simulated geographic regions and route every Tendermint (`26656+` via `32000+`) and Geth (`30303+` via `31000+`) P2P
 connection through a user-space TCP latency and partition proxy on `127.0.0.1:18547` (no Docker or `CAP_NET_ADMIN` needed):
 
 | Node | Default region | Role | Geth HTTP / P2P | Tendermint P2P / RPC |

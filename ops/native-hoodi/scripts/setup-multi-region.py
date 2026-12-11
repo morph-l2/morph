@@ -2,18 +2,21 @@
 """setup-multi-region.py — configure a multi-node, multi-region Morph L2 cluster (without Docker).
 
 Works on top of an existing L2 run directory (created by setup-nodes.py + add-node2.py) or initializes
-additional Tendermint + morph-geth nodes (node-3, node-4, ...) and wires all P2P connections
+additional Tendermint + morph-geth nodes (node-3, node-4, ..., up to node-7) and wires all P2P connections
 (Tendermint `persistent_peers` and Geth `static-nodes.json`) either:
-  - through `p2p-latency-proxy.js` (`--mode proxy`, the default) so every (srcRegion, dstRegion) pair
-    experiences realistic WAN latency, jitter, and on-demand network partitions; or
+  - through `p2p-latency-proxy.js` (`--mode proxy`, the default) using ports 31000+ (EL) and 32000+ (TM),
+    both below the Linux ephemeral port range 32768..60999; or
   - directly over loopback (`--mode direct`) for a zero-latency baseline comparison.
 
-Default 5-node regional layout:
+Default regional layout (up to 8 nodes):
   node-0 / el-0 : us-east-1      (Tendermint block producer / sequencer)
   node-1 / el-1 : us-west-2      (layer1 verify mode: derives chain from L1 blobs, no Tendermint)
   node-2 / el-2 : ap-northeast-1 (Tendermint full node)
   node-3 / el-3 : eu-central-1   (Tendermint full node)
   node-4 / el-4 : ap-southeast-1 (Tendermint full node)
+  node-5 / el-5 : eu-west-1      (Tendermint full node)
+  node-6 / el-6 : ap-east-1      (Tendermint full node)
+  node-7 / el-7 : sa-east-1      (Tendermint full node)
 
 Idempotent and non-destructive: existing node data is preserved, and switching between `--mode proxy`
 and `--mode direct` only rewrites `persistent_peers`, `static-nodes.json`, and `region-topology.json`.
@@ -40,18 +43,40 @@ DEFAULT_REGIONS = {
     7: "sa-east-1",
 }
 
+# Complete 28-pair one-way delay (RTT / 2) and jitter matrix in milliseconds across all 8 regions.
 BASE_PAIRS = [
     ("us-east-1", "us-west-2", 32, 3),
-    ("us-east-1", "eu-central-1", 38, 4),
     ("us-east-1", "ap-northeast-1", 75, 8),
+    ("us-east-1", "eu-central-1", 38, 4),
     ("us-east-1", "ap-southeast-1", 90, 10),
-    ("us-west-2", "eu-central-1", 68, 6),
+    ("us-east-1", "eu-west-1", 34, 4),
+    ("us-east-1", "ap-east-1", 85, 9),
+    ("us-east-1", "sa-east-1", 58, 6),
     ("us-west-2", "ap-northeast-1", 52, 5),
+    ("us-west-2", "eu-central-1", 68, 6),
     ("us-west-2", "ap-southeast-1", 72, 7),
-    ("eu-central-1", "ap-northeast-1", 105, 12),
-    ("eu-central-1", "ap-southeast-1", 80, 8),
+    ("us-west-2", "eu-west-1", 64, 6),
+    ("us-west-2", "ap-east-1", 65, 6),
+    ("us-west-2", "sa-east-1", 86, 8),
+    ("ap-northeast-1", "eu-central-1", 105, 12),
     ("ap-northeast-1", "ap-southeast-1", 32, 3),
+    ("ap-northeast-1", "eu-west-1", 102, 11),
+    ("ap-northeast-1", "ap-east-1", 24, 3),
+    ("ap-northeast-1", "sa-east-1", 132, 14),
+    ("eu-central-1", "ap-southeast-1", 80, 8),
+    ("eu-central-1", "eu-west-1", 12, 2),
+    ("eu-central-1", "ap-east-1", 92, 9),
+    ("eu-central-1", "sa-east-1", 95, 10),
+    ("ap-southeast-1", "eu-west-1", 84, 8),
+    ("ap-southeast-1", "ap-east-1", 18, 2),
+    ("ap-southeast-1", "sa-east-1", 148, 15),
+    ("eu-west-1", "ap-east-1", 96, 10),
+    ("eu-west-1", "sa-east-1", 90, 9),
+    ("ap-east-1", "sa-east-1", 142, 14),
 ]
+
+EL_PROXY_BASE = 31000
+TM_PROXY_BASE = 32000
 
 
 def el_http_port(i):
@@ -106,6 +131,62 @@ def el_enode_pubkey(_morph_root, nodekey_path):
     return f"{r[0]:064x}{r[1]:064x}"
 
 
+def _ed25519_pubkey(seed32):
+    """Derive the 32-byte Ed25519 public key from a 32-byte seed using standard-library integer math."""
+    q = (1 << 255) - 19
+    d = (-121665 * pow(121666, q - 2, q)) % q
+    sqrt_m1 = pow(2, (q - 1) // 4, q)
+
+    def xrecover(y):
+        xx = (y * y - 1) * pow(d * y * y + 1, q - 2, q) % q
+        x = pow(xx, (q + 3) // 8, q)
+        if (x * x - xx) % q != 0:
+            x = (x * sqrt_m1) % q
+        return (q - x) if (x & 1) else x
+
+    by = (4 * pow(5, q - 2, q)) % q
+    bx = xrecover(by) % q
+    base = (bx, by, 1, (bx * by) % q)
+
+    def pt_add(p1, p2):
+        (x1, y1, z1, t1), (x2, y2, z2, t2) = p1, p2
+        a = (y1 - x1) * (y2 - x2) % q
+        b = (y1 + x1) * (y2 + x2) % q
+        c = 2 * d * t1 * t2 % q
+        dd = 2 * z1 * z2 % q
+        e, f, g, h = (b - a) % q, (dd - c) % q, (dd + c) % q, (b + a) % q
+        return (e * f % q, g * h % q, f * g % q, e * h % q)
+
+    digest = bytearray(hashlib.sha512(seed32).digest()[:32])
+    digest[0] &= 248
+    digest[31] &= 127
+    digest[31] |= 64
+    scalar = int.from_bytes(digest, "little")
+
+    res, cur = (0, 1, 1, 0), base
+    while scalar > 0:
+        if scalar & 1:
+            res = pt_add(res, cur)
+        cur = pt_add(cur, cur)
+        scalar >>= 1
+
+    rx, ry, rz, _ = res
+    zi = pow(rz, q - 2, q)
+    x, y = (rx * zi) % q, (ry * zi) % q
+    out = bytearray(y.to_bytes(32, "little"))
+    out[31] |= (x & 1) << 7
+    return bytes(out)
+
+
+def write_deterministic_tm_node_key(index, dst_path):
+    """Write a deterministic Tendermint node_key.json derived from node index."""
+    seed = hashlib.sha256(f"morph-native-tm-nodekey-{index}".encode()).digest()
+    pub = _ed25519_pubkey(seed)
+    val = base64.b64encode(seed + pub).decode("ascii")
+    with open(dst_path, "w") as f:
+        json.dump({"priv_key": {"type": "tendermint/PrivKeyEd25519", "value": val}}, f, indent=2)
+
+
 def ensure_node_i(i, a, docker_dir, run_dir, nodes_dir, genesis):
     """Create nodes/node{i} and el{i} for i >= 3 if they do not exist yet."""
     ni = os.path.join(nodes_dir, f"node{i}")
@@ -127,7 +208,7 @@ def ensure_node_i(i, a, docker_dir, run_dir, nodes_dir, genesis):
             shutil.rmtree(tmp, ignore_errors=True)
 
         cfg_dir = os.path.join(ni, "config")
-        # Deterministic node_key.json per index so reruns keep the same Tendermint peer ID
+        write_deterministic_tm_node_key(i, os.path.join(cfg_dir, "node_key.json"))
         shutil.copyfile(os.path.join(docker_dir, "tendermint-devnet-genesis.json"), os.path.join(cfg_dir, "genesis.json"))
         for f in (
             os.path.join(cfg_dir, "priv_validator_key.json"),
@@ -159,7 +240,6 @@ def ensure_node_i(i, a, docker_dir, run_dir, nodes_dir, genesis):
 
     if not os.path.exists(eli):
         os.makedirs(os.path.join(eli, "geth"), exist_ok=True)
-        # Reuse ha-nodekey0..2 from ops/docker when available, else derive deterministically in run_dir
         ha_idx = i - 3
         ha_key = os.path.join(docker_dir, f"ha-nodekey{ha_idx}")
         dst_key = os.path.join(eli, "geth", "nodekey")
@@ -221,7 +301,6 @@ def main():
     for i in range(3, a.node_count):
         ensure_node_i(i, a, docker_dir, run_dir, nodes_dir, a.genesis)
 
-    # Collect node metadata (Tendermint IDs and Geth enode public keys)
     nodes_meta = {}
     for i in range(a.node_count):
         el_key = os.path.join(run_dir, f"el{i}", "geth", "nodekey")
@@ -253,7 +332,7 @@ def main():
                 "dst": dst,
                 "srcRegion": nodes_meta[src]["region"],
                 "dstRegion": nodes_meta[dst]["region"],
-                "listenPort": 31000 + src * 10 + dst,
+                "listenPort": EL_PROXY_BASE + src * 10 + dst,
                 "targetHost": "127.0.0.1",
                 "targetPort": nodes_meta[dst]["elP2pPort"],
             })
@@ -264,18 +343,17 @@ def main():
                     "dst": dst,
                     "srcRegion": nodes_meta[src]["region"],
                     "dstRegion": nodes_meta[dst]["region"],
-                    "listenPort": 36000 + src * 10 + dst,
+                    "listenPort": TM_PROXY_BASE + src * 10 + dst,
                     "targetHost": "127.0.0.1",
                     "targetPort": nodes_meta[dst]["tmP2pPort"],
                 })
 
-    # Rewrite Geth static-nodes.json for every el{i} and Tendermint persistent_peers for every node{i}
     for src in range(a.node_count):
         static_enodes = []
         for dst in range(a.node_count):
             if src == dst:
                 continue
-            port = (31000 + src * 10 + dst) if a.mode == "proxy" else nodes_meta[dst]["elP2pPort"]
+            port = (EL_PROXY_BASE + src * 10 + dst) if a.mode == "proxy" else nodes_meta[dst]["elP2pPort"]
             static_enodes.append(f"enode://{nodes_meta[dst]['enodePubkey']}@127.0.0.1:{port}")
         static_path = os.path.join(run_dir, f"el{src}", "geth", "static-nodes.json")
         with open(static_path + ".tmp", "w") as f:
@@ -287,12 +365,11 @@ def main():
             for dst in range(a.node_count):
                 if src == dst or nodes_meta[dst]["tmP2pPort"] is None:
                     continue
-                port = (36000 + src * 10 + dst) if a.mode == "proxy" else nodes_meta[dst]["tmP2pPort"]
+                port = (TM_PROXY_BASE + src * 10 + dst) if a.mode == "proxy" else nodes_meta[dst]["tmP2pPort"]
                 tm_peers.append(f"{nodes_meta[dst]['tmNodeId']}@127.0.0.1:{port}")
             cfg_path = os.path.join(nodes_dir, f"node{src}", "config", "config.toml")
             c = open(cfg_path).read()
             c = re.sub(r'persistent_peers\s*=\s*".*?"', f'persistent_peers = "{",".join(tm_peers)}"', c)
-            # Allow multiple connections from loopback (through proxy ports) without IP rate-limiting
             c = c.replace("allow_duplicate_ip = false", "allow_duplicate_ip = true")
             c = c.replace("addr_book_strict = true", "addr_book_strict = false")
             with open(cfg_path + ".tmp", "w") as f:

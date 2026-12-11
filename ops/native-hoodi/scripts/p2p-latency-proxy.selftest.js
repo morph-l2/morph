@@ -4,10 +4,12 @@
  *
  * Tests:
  *   1. Full-duplex RTT delay matches the configured (srcRegion, dstRegion) one-way delays.
- *   2. FIFO ordering is preserved under high-frequency burst writes with jitter.
- *   3. Dynamic runtime latency update via POST /matrix takes effect immediately on open sockets.
- *   4. Network partition via POST /partition severs cross-partition sockets and leaves intra-partition sockets intact.
- *   5. POST /heal restores connectivity and base latency.
+ *   2. High-rate multi-tick burst (5,000 frames across many 1ms ticks with jitter) preserves 100% FIFO order (0 out-of-order pairs).
+ *   3. Graceful half-close (`end` while chunks are delayed in-flight) flushes all trailing bytes before closing.
+ *   4. Dynamic runtime latency update via POST /matrix takes effect immediately on open sockets.
+ *   5. Input validation & security: rejects NaN/negative delay (400), text/plain POST (415), and browser Origin headers (403).
+ *   6. Network partition via POST /partition severs cross-partition sockets and leaves intra-partition sockets intact.
+ *   7. POST /heal restores connectivity and base latency.
  */
 const fs = require("fs");
 const os = require("os");
@@ -16,7 +18,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 
 const PROXY = process.argv[2] || path.join(__dirname, "p2p-latency-proxy.js");
-const BASE = 41000 + Math.floor(Math.random() * 5000);
+const BASE = 21000 + Math.floor(Math.random() * 5000);
 const HTTP_PORT = BASE;
 const TARGET_A = BASE + 1;
 const TARGET_B = BASE + 2;
@@ -24,12 +26,18 @@ const LISTEN_0_TO_1 = BASE + 10; // us-east-1 -> us-east-1 (same region, 2ms one
 const LISTEN_0_TO_2 = BASE + 11; // us-east-1 -> ap-northeast-1 (cross region, 60ms one-way -> ~120ms RTT)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const postJson = (url, obj, headers = {}) =>
+  fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(obj),
+  });
 
-// Echo server that replies to each newline-terminated frame with the same line.
 function startEchoServer(port) {
-  const srv = net.createServer((sock) => {
+  const srv = net.createServer({ allowHalfOpen: true }, (sock) => {
     sock.setNoDelay(true);
     sock.on("data", (d) => { if (!sock.destroyed) sock.write(d); });
+    sock.on("end", () => { if (!sock.destroyed) sock.end(); });
     sock.on("error", () => {});
   });
   return new Promise((resolve, reject) => {
@@ -123,37 +131,99 @@ function sendFrameAndMeasureRtt(sock, payload) {
       `intra=${rIntra.rttMs}ms, cross=${rCross.rttMs}ms`
     );
 
-    // 2) FIFO ordering under burst with jitter
-    await fetch(`http://127.0.0.1:${HTTP_PORT}/matrix`, {
-      method: "POST",
-      body: JSON.stringify({ "us-east-1:ap-northeast-1": { delay: 30, jitter: 20 } }),
+    // 2) High-rate multi-tick burst with jitter (5,000 frames across multiple 1ms ticks -> 0 out-of-order pairs)
+    await postJson(`http://127.0.0.1:${HTTP_PORT}/matrix`, {
+      "us-east-1:ap-northeast-1": { delay: 25, jitter: 20 },
     });
-    const expected = Array.from({ length: 20 }, (_, i) => `frame-${i}`).join("\n") + "\n";
-    const orderDone = new Promise((resolve) => {
-      let acc = "";
-      const h = (d) => {
-        acc += d.toString("utf8");
-        if (acc.length >= expected.length) { sCross.off("data", h); resolve(acc); }
-      };
-      sCross.on("data", h);
-    });
-    for (let i = 0; i < 20; i++) sCross.write(`frame-${i}\n`);
-    const received = await orderDone;
-    check("FIFO byte order preserved across 20 burst frames with jitter", received === expected, `bytes=${received.length}`);
+    const TOTAL_FRAMES = 5000;
+    const sBurst = net.connect(LISTEN_0_TO_2, "127.0.0.1");
+    sBurst.setNoDelay(true);
+    await new Promise((res) => sBurst.once("connect", res));
 
-    // 3) Dynamic matrix update increases RTT immediately
-    await fetch(`http://127.0.0.1:${HTTP_PORT}/matrix`, {
-      method: "POST",
-      body: JSON.stringify({ "us-east-1:ap-northeast-1": { delay: 110, jitter: 0 } }),
+    const burstReceived = new Promise((resolve) => {
+      const chunks = [];
+      let lineCount = 0;
+      sBurst.on("data", (d) => {
+        chunks.push(d);
+        for (let i = 0; i < d.length; i++) {
+          if (d[i] === 10) lineCount++;
+        }
+        if (lineCount >= TOTAL_FRAMES) {
+          resolve(Buffer.concat(chunks).toString("utf8"));
+        }
+      });
+    });
+
+    // Send 5,000 frames paced at ~5 frames per millisecond across 1,000 ticks (the exact condition that triggered Date.now() vs setTimeout skew)
+    for (let i = 0; i < TOTAL_FRAMES; i++) {
+      sBurst.write(`${i}\n`);
+      if (i % 5 === 4) await new Promise((r) => setImmediate(r));
+    }
+    const burstText = await burstReceived;
+    const lines = burstText.trim().split("\n").map(Number);
+    let outOfOrder = 0;
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i] !== lines[i - 1] + 1) outOfOrder++;
+    }
+    sBurst.destroy();
+    check(
+      "single-queue + single-timer preserves strict FIFO across 5,000 multi-tick frames with jitter",
+      lines.length === TOTAL_FRAMES && outOfOrder === 0,
+      `frames=${lines.length}, outOfOrder=${outOfOrder}`
+    );
+
+    // 3) Graceful half-close (end while delayed chunks are still queued in-flight)
+    const sHalf = net.connect({ port: LISTEN_0_TO_2, host: "127.0.0.1", allowHalfOpen: true });
+    await new Promise((res) => sHalf.once("connect", res));
+    const halfDone = new Promise((resolve) => {
+      let buf = "";
+      sHalf.on("data", (d) => { buf += d.toString("utf8"); });
+      sHalf.on("end", () => resolve(buf));
+    });
+    sHalf.write("trailing-1\n");
+    sHalf.write("trailing-2\n");
+    sHalf.end("trailing-3\n"); // immediate FIN while chunks are still delayed by ~25ms
+    const trailing = await halfDone;
+    check(
+      "graceful half-close flushes all delayed trailing bytes before EOF",
+      trailing === "trailing-1\ntrailing-2\ntrailing-3\n",
+      `received=${JSON.stringify(trailing)}`
+    );
+
+    // 4) Dynamic matrix update increases RTT immediately
+    await postJson(`http://127.0.0.1:${HTTP_PORT}/matrix`, {
+      "us-east-1:ap-northeast-1": { delay: 110, jitter: 0 },
     });
     const rBumped = await sendFrameAndMeasureRtt(sCross, "ping-bumped");
     check("POST /matrix updates live connection RTT to ~220ms", rBumped.rttMs >= 190, `rtt=${rBumped.rttMs}ms`);
 
-    // 4) POST /partition severs cross-region socket while keeping intra-region socket alive
-    const crossClosed = new Promise((res) => sCross.once("close", () => res(true)));
-    await fetch(`http://127.0.0.1:${HTTP_PORT}/partition`, {
+    // 5) Input validation & security checks (NaN delay -> 400, text/plain -> 415, browser Origin -> 403)
+    const rNan = await postJson(`http://127.0.0.1:${HTTP_PORT}/matrix`, {
+      "us-east-1:ap-northeast-1": { delay: "not-a-number" },
+    });
+    const rNeg = await postJson(`http://127.0.0.1:${HTTP_PORT}/matrix`, {
+      "us-east-1:ap-northeast-1": { delay: -10 },
+    });
+    const rPlain = await fetch(`http://127.0.0.1:${HTTP_PORT}/matrix`, {
       method: "POST",
-      body: JSON.stringify({ groups: [["us-east-1"], ["ap-northeast-1"]] }),
+      headers: { "content-type": "text/plain" },
+      body: '{"us-east-1:ap-northeast-1":{"delay":10}}',
+    });
+    const rOrigin = await postJson(
+      `http://127.0.0.1:${HTTP_PORT}/matrix`,
+      { "us-east-1:ap-northeast-1": { delay: 10 } },
+      { Origin: "https://evil.example" }
+    );
+    check(
+      "control API rejects NaN/negative delay (400), text/plain POST (415), and browser Origin (403)",
+      rNan.status === 400 && rNeg.status === 400 && rPlain.status === 415 && rOrigin.status === 403,
+      `nan=${rNan.status}, neg=${rNeg.status}, plain=${rPlain.status}, origin=${rOrigin.status}`
+    );
+
+    // 6) POST /partition severs cross-region socket while keeping intra-region socket alive
+    const crossClosed = new Promise((res) => sCross.once("close", () => res(true)));
+    await postJson(`http://127.0.0.1:${HTTP_PORT}/partition`, {
+      groups: [["us-east-1"], ["ap-northeast-1"]],
     });
     const wasClosed = await Promise.race([crossClosed, sleep(1000).then(() => false)]);
     const rIntraStillAlive = await sendFrameAndMeasureRtt(sIntra, "still-alive");
@@ -163,8 +233,8 @@ function sendFrameAndMeasureRtt(sock, payload) {
       `crossClosed=${wasClosed}, intraReply=${rIntraStillAlive.line}`
     );
 
-    // 5) POST /heal restores connectivity
-    await fetch(`http://127.0.0.1:${HTTP_PORT}/heal`, { method: "POST" });
+    // 7) POST /heal restores connectivity
+    await postJson(`http://127.0.0.1:${HTTP_PORT}/heal`, {});
     const sCrossReconnected = net.connect(LISTEN_0_TO_2, "127.0.0.1");
     await new Promise((res) => sCrossReconnected.once("connect", res));
     const rHealed = await sendFrameAndMeasureRtt(sCrossReconnected, "ping-healed");
