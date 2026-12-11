@@ -133,16 +133,44 @@ purpose. All options are in `challenger/env.example`.
 
 ### 4b. Multi-region P2P latency and partition simulation (optional)
 
-`scripts/setup-multi-region.py` and `scripts/p2p-latency-proxy.js` expand the L2 cluster to 5 nodes across simulated
-geographic regions (`us-east-1`, `us-west-2`, `ap-northeast-1`, `eu-central-1`, `ap-southeast-1`) and route every
-Tendermint (`26656+` via `36000+`) and Geth (`30303+` via `31000+`) P2P connection through a user-space TCP latency and
-partition proxy on `127.0.0.1:18547` (no Docker or `CAP_NET_ADMIN` needed):
+`scripts/setup-multi-region.py` and `scripts/p2p-latency-proxy.js` expand the L2 cluster to `3..8` nodes (default `5`) across
+simulated geographic regions and route every Tendermint (`26656+` via `36000+`) and Geth (`30303+` via `31000+`) P2P
+connection through a user-space TCP latency and partition proxy on `127.0.0.1:18547` (no Docker or `CAP_NET_ADMIN` needed):
+
+| Node | Default region | Role | Geth HTTP / P2P | Tendermint P2P / RPC |
+|---|---|---|---|---|
+| `node-0` / `el-0` | `us-east-1` | block producer / sequencer | `8545` / `30303` | `26656` / `26657` |
+| `node-1` / `el-1` | `us-west-2` | `layer1` verify mode (no Tendermint) | `8645` / `30304` | — |
+| `node-2` / `el-2` | `ap-northeast-1` | Tendermint full node | `8745` / `30305` | `26666` / `26667` |
+| `node-3` / `el-3` | `eu-central-1` | Tendermint full node | `8845` / `30306` | `26676` / `26677` |
+| `node-4` / `el-4` | `ap-southeast-1` | Tendermint full node | `8945` / `30307` | `26686` / `26687` |
+| `node-5..7` / `el-5..7` | `eu-west-1`, `ap-east-1`, `sa-east-1` | Tendermint full nodes (when `--node-count 6..8`) | `9045..9245` / `30308..30310` | `26696..26716` / `26697..26717` |
 
 ```bash
 scripts/morph-native.sh setup-multi-region --node-count 5 --mode proxy
 MULTI_REGION_ENABLE=1 scripts/morph-native.sh up
 curl -s http://127.0.0.1:18547/stats | jq .                 # active P2P links and measured delays
-scripts/multi-region-test.sh                                # runs D-01..D-04 (latency spike, region isolation, 2v2 partition & heal)
+scripts/multi-region-test.sh                                # runs D-01..D-06 (latency spike, region isolation, 2v2 partition, remote tx, restart)
+```
+
+**Adding or removing nodes (scaling between 3 and 8 nodes):**
+
+`setup-multi-region` is idempotent and never deletes existing chain data:
+
+```bash
+# Scale UP (e.g. from 5 to 7 nodes, adding node-5 in eu-west-1 and node-6 in ap-east-1):
+scripts/morph-native.sh down
+scripts/morph-native.sh setup-multi-region --node-count 7 --mode proxy
+MULTI_REGION_ENABLE=1 scripts/morph-native.sh up            # starts nodes 0..6 and p2p-latency-proxy; new nodes sync from peers
+
+# Scale DOWN (e.g. from 7 back to 4 nodes, or 3 for the base topology):
+scripts/morph-native.sh down                                # stops all nodes first so removed nodes are not left running
+scripts/morph-native.sh setup-multi-region --node-count 4 --mode proxy
+MULTI_REGION_ENABLE=1 scripts/morph-native.sh up            # starts only nodes 0..3 (el4+/node4+ data stays on disk if you scale up later)
+
+# Override region assignments or switch to direct zero-latency loopback:
+scripts/morph-native.sh setup-multi-region --node-count 5 --regions 2=eu-west-1,3=sa-east-1 --mode proxy
+scripts/morph-native.sh setup-multi-region --node-count 5 --mode direct
 ```
 
 End-to-end tests (each uses a few mETH; read the header of each script):

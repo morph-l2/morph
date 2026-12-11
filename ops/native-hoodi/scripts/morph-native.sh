@@ -44,7 +44,7 @@ LOGS="${L2_RUN}/logs"
 STATE="${L2_RUN}/state"
 
 ALL=(l1-proxy morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2 tx-submitter gas-price-oracle)
-OPTIONAL=(challenger p2p-latency-proxy morph-el-3 node-3 morph-el-4 node-4)   # started when named or via CHALLENGER_ENABLE=1 / MULTI_REGION_ENABLE=1
+OPTIONAL=(challenger p2p-latency-proxy morph-el-3 node-3 morph-el-4 node-4 morph-el-5 node-5 morph-el-6 node-6 morph-el-7 node-7)   # started when named or via CHALLENGER_ENABLE=1 / MULTI_REGION_ENABLE=1
 CHAIN_ID=53077
 JWT="${L2_RUN}/jwt-secret.txt"
 
@@ -290,6 +290,14 @@ WARN
   esac
 }
 
+configured_node_count() {
+  if [[ -f "${L2_RUN}/region-topology.json" ]]; then
+    node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).nodeCount || 3)' "${L2_RUN}/region-topology.json" 2>/dev/null || echo 3
+  else
+    echo 3
+  fi
+}
+
 cmd_up() {
   [[ -f "${L1_RUN}/deployment/hoodidev.json" ]] || die "no L1 deployment at ${L1_RUN}/deployment/hoodidev.json"
   [[ -d "${L2_RUN}/nodes/node0" ]] || die "no ${L2_RUN}/nodes — run: morph-native.sh setup"
@@ -297,7 +305,13 @@ cmd_up() {
   local names=("$@")
   if [[ ${#names[@]} -eq 0 ]]; then
     if [[ "${MULTI_REGION_ENABLE:-0}" == "1" ]]; then
-      names=(l1-proxy p2p-latency-proxy morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2 morph-el-3 node-3 morph-el-4 node-4 tx-submitter gas-price-oracle)
+      local ncount i; ncount="$(configured_node_count)"
+      [[ "${ncount}" -lt 5 ]] && [[ ! -f "${L2_RUN}/region-topology.json" ]] && ncount=5
+      names=(l1-proxy p2p-latency-proxy morph-el-0 node-0 morph-el-1 node-1 morph-el-2 node-2)
+      for ((i = 3; i < ncount; i++)); do
+        names+=("morph-el-${i}" "node-${i}")
+      done
+      names+=(tx-submitter gas-price-oracle)
     else
       names=("${ALL[@]}")
     fi
@@ -315,17 +329,26 @@ cmd_down() {
 rpc_height() { cast block-number --rpc-url "http://127.0.0.1:$1" 2>/dev/null || echo "-"; }
 
 cmd_status() {
-  local n
+  local n i ncount; ncount="$(configured_node_count)"
   for n in "${ALL[@]}"; do
     if alive "${n}"; then printf '  %-18s running (pid %s)\n' "${n}" "$(cat "${PIDS}/${n}.pid")"; else printf '  %-18s stopped\n' "${n}"; fi
   done
-  for n in "${OPTIONAL[@]}"; do
+  for n in challenger p2p-latency-proxy; do
     if alive "${n}"; then printf '  %-18s running (pid %s)  [optional]\n' "${n}" "$(cat "${PIDS}/${n}.pid")"; else printf '  %-18s stopped  [optional]\n' "${n}"; fi
   done
+  for ((i = 3; i < 8; i++)); do
+    if [[ "${i}" -lt "${ncount}" ]] || alive "morph-el-${i}" || alive "node-${i}"; then
+      for n in "morph-el-${i}" "node-${i}"; do
+        if alive "${n}"; then printf '  %-18s running (pid %s)  [optional]\n' "${n}" "$(cat "${PIDS}/${n}.pid")"; else printf '  %-18s stopped  [optional]\n' "${n}"; fi
+      done
+    fi
+  done
   local hline=">>> L2 heights:  el-0 :$(el_http 0) -> $(rpc_height "$(el_http 0)")    el-1 :$(el_http 1) -> $(rpc_height "$(el_http 1)")    el-2 :$(el_http 2) -> $(rpc_height "$(el_http 2)")"
-  if [[ -d "${L2_RUN}/el3" ]] || alive morph-el-3; then
-    hline+="    el-3 :$(el_http 3) -> $(rpc_height "$(el_http 3)")    el-4 :$(el_http 4) -> $(rpc_height "$(el_http 4)")"
-  fi
+  for ((i = 3; i < 8; i++)); do
+    if [[ "${i}" -lt "${ncount}" ]] || alive "morph-el-${i}"; then
+      hline+="    el-${i} :$(el_http "${i}") -> $(rpc_height "$(el_http "${i}")")"
+    fi
+  done
   echo "${hline}"
   if alive p2p-latency-proxy; then
     local lport="${LATENCY_PROXY_PORT:-18547}"
