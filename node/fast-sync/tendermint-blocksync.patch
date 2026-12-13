@@ -1,6 +1,6 @@
---- a/blocksync/pool.go
-+++ b/blocksync/pool.go
-@@ -29,11 +29,25 @@
+--- a/blocksync/pool.go	2026-12-13 21:12:30
++++ b/blocksync/pool.go	2026-12-13 21:16:10
+@@ -29,11 +29,32 @@
  
  const (
  	requestIntervalMS         = 2
@@ -12,7 +12,7 @@
  	requestRetrySeconds       = 30
 +	hedgeAfterMS              = 700
 +	hedgeCheckMS              = 200
- 
++
 +	// Requests pending on one peer are capped so that about pendingBytesPerPeer
 +	// bytes of blocks are in flight to it, between minPendingRequestsPerPeer and
 +	// maxPendingRequestsPerPeer. A fixed count of 300 queues large blocks behind
@@ -24,11 +24,18 @@
 +	// With large blocks the link is the limit, requests queue for seconds, and
 +	// a hedge mostly downloads the same block twice.
 +	hedgeMaxBlockSize = 16 << 10
+ 
++	// Unanswered requests for heights already popped are retired after
++	// poppedPendingGrace so dropped hedged requests cannot permanently hold
++	// concurrency slots. Retired heights remain recognized as solicited for
++	// retiredRequestTTL so late responses do not disconnect the peer.
++	poppedPendingGrace = 3 * time.Second
++	retiredRequestTTL  = 5 * time.Minute
 +
  	// Minimum recv rate to ensure we're receiving blocks from a peer fast
  	// enough. If a peer is not sending us data at at least that rate, we
  	// consider them to have timedout and we disconnect.
-@@ -83,6 +97,9 @@
+@@ -83,6 +104,9 @@
  	// The value stores the time at which the ban expires; entries are evicted
  	// lazily by isPeerBanned. Access is guarded by mtx.
  	bannedPeers map[p2p.ID]time.Time
@@ -38,7 +45,7 @@
  
  	// atomic
  	numPending int32 // number of requests pending assignment or block response
-@@ -131,7 +148,7 @@
+@@ -131,7 +155,7 @@
  			time.Sleep(requestIntervalMS * time.Millisecond)
  			// check for timed out peers
  			pool.removeTimedoutPeers()
@@ -47,7 +54,17 @@
  			// sleep for a bit.
  			time.Sleep(requestIntervalMS * time.Millisecond)
  			// check for timed out peers
-@@ -287,8 +304,27 @@
+@@ -147,7 +171,9 @@
+ 	pool.mtx.Lock()
+ 	defer pool.mtx.Unlock()
+ 
++	now := time.Now()
+ 	for _, peer := range pool.peers {
++		peer.sweepStale(now, pool.height)
+ 		if !peer.didTimeout && peer.numPending > 0 {
+ 			curRate := peer.recvMonitor.Status().CurRate
+ 			// curRate can be 0 on start
+@@ -287,8 +313,31 @@
  	defer pool.mtx.Unlock()
  
  	height := block.GetHeight()
@@ -56,14 +73,18 @@
 +	// copy of a block is kept and later copies are dropped.
 +	solicited := false
 +	if peer := pool.peers[peerID]; peer != nil {
-+		if n := peer.requested[height]; n > 0 {
++		if _, ok := peer.pending[height]; ok {
 +			solicited = true
-+			if n == 1 {
-+				delete(peer.requested, height)
-+			} else {
-+				peer.requested[height] = n - 1
-+			}
++			delete(peer.pending, height)
 +			peer.decrPending(blockSize)
++			pool.observeBlockSize(blockSize)
++		} else if _, ok := peer.retired[height]; ok {
++			solicited = true
++			delete(peer.retired, height)
++			if peer.numPending > 0 {
++				peer.recvMonitor.Update(blockSize)
++				peer.resetTimeout()
++			}
 +			pool.observeBlockSize(blockSize)
 +		}
 +	}
@@ -75,7 +96,7 @@
  		pool.Logger.Info(
  			"peer sent us a block we didn't expect",
  			"peer",
-@@ -307,18 +343,62 @@
+@@ -307,18 +356,62 @@
  		return
  	}
  
@@ -90,12 +111,12 @@
  		pool.Logger.Info("invalid peer", "peer", peerID, "blockHeight", height)
  		pool.sendError(errors.New("invalid peer"), peerID)
 +		return
- 	}
++	}
 +	if requester.setBlock(block, peerID) {
 +		atomic.AddInt32(&pool.numPending, -1)
 +	}
- }
- 
++}
++
 +// observeBlockSize feeds a received block response into blockSizeEst. Caller
 +// must hold pool.mtx.
 +func (pool *BlockPool) observeBlockSize(size int) {
@@ -103,10 +124,10 @@
 +	if s >= pool.blockSizeEst {
 +		pool.blockSizeEst = s
 +		return
-+	}
+ 	}
 +	pool.blockSizeEst -= (pool.blockSizeEst - s) / 64
-+}
-+
+ }
+ 
 +// peerRequestLimit returns how many requests may be pending on one peer.
 +// Caller must hold pool.mtx.
 +func (pool *BlockPool) peerRequestLimit() int32 {
@@ -145,63 +166,136 @@
  // GetPeerIDs returns all peer IDs in the pool.
  func (pool *BlockPool) GetPeerIDs() []p2p.ID {
  	pool.mtx.Lock()
-@@ -484,21 +564,35 @@
+@@ -484,21 +577,40 @@
  	pool.mtx.Lock()
  	defer pool.mtx.Unlock()
  
++	now := time.Now()
 +	limit := pool.peerRequestLimit()
 +	var owing *bpPeer
++	owingPending := false
  	for _, peer := range pool.peers {
  		if peer.didTimeout {
  			pool.removePeer(peer.id)
  			continue
  		}
 -		if peer.numPending >= maxPendingRequestsPerPeer {
++		peer.sweepStale(now, pool.height)
 +		if peer.numPending >= limit {
  			continue
  		}
  		if height < peer.base || height > peer.height {
  			continue
  		}
-+		if peer.requested[height] > 0 {
-+			// A retry goes to another peer if there is one.
-+			if owing == nil {
+-		peer.incrPending()
++		_, inPending := peer.pending[height]
++		_, inRetired := peer.retired[height]
++		if inPending || inRetired {
++			// A retry goes to a peer we have not asked yet, or a retired one
++			// before re-asking a peer that still has the height in flight.
++			if owing == nil || (owingPending && !inPending) {
 +				owing = peer
++				owingPending = inPending
 +			}
 +			continue
 +		}
- 		peer.incrPending()
-+		peer.requested[height]++
++		peer.addPending(height, now)
  		return peer
  	}
 -	return nil
 +	if owing != nil {
-+		owing.incrPending()
-+		owing.requested[height]++
++		owing.addPending(height, now)
 +	}
 +	return owing
  }
  
  func (pool *BlockPool) makeNextRequester() {
-@@ -562,6 +656,9 @@
+@@ -562,6 +674,13 @@
  //-------------------------------------
  
  type bpPeer struct {
-+	// requested counts, per height, the requests sent to this peer whose
-+	// response has not arrived yet. Access is guarded by pool.mtx.
-+	requested   map[int64]int
++	// pending maps each in-flight requested height to when it was sent;
++	// numPending equals len(pending). retired tracks heights whose pending
++	// slot was already released so late responses stay solicited.
++	// Access is guarded by pool.mtx.
++	pending     map[int64]time.Time
++	retired     map[int64]time.Time
++	lastSweep   time.Time
  	didTimeout  bool
  	numPending  int32
  	height      int64
-@@ -577,6 +674,7 @@
+@@ -577,6 +696,8 @@
  
  func newBPPeer(pool *BlockPool, peerID p2p.ID, base int64, height int64) *bpPeer {
  	peer := &bpPeer{
-+		requested:  make(map[int64]int),
++		pending:    make(map[int64]time.Time),
++		retired:    make(map[int64]time.Time),
  		pool:       pool,
  		id:         peerID,
  		base:       base,
-@@ -666,14 +764,17 @@
+@@ -605,18 +726,56 @@
+ 	}
+ }
+ 
+-func (peer *bpPeer) incrPending() {
++func (peer *bpPeer) addPending(height int64, now time.Time) {
++	delete(peer.retired, height)
++	if _, ok := peer.pending[height]; ok {
++		peer.pending[height] = now
++		return
++	}
+ 	if peer.numPending == 0 {
+ 		peer.resetMonitor()
+ 		peer.resetTimeout()
+ 	}
+-	peer.numPending++
++	peer.pending[height] = now
++	peer.numPending = int32(len(peer.pending))
+ }
+ 
+-func (peer *bpPeer) decrPending(recvSize int) {
+-	peer.numPending--
+-	if peer.numPending == 0 {
++func (peer *bpPeer) retirePending(height int64, now time.Time) {
++	if _, ok := peer.pending[height]; !ok {
++		return
++	}
++	delete(peer.pending, height)
++	peer.retired[height] = now
++	peer.numPending = int32(len(peer.pending))
++	if peer.numPending == 0 && peer.timeout != nil {
+ 		peer.timeout.Stop()
++	}
++}
++
++func (peer *bpPeer) sweepStale(now time.Time, poolHeight int64) {
++	if now.Sub(peer.lastSweep) < time.Second {
++		return
++	}
++	peer.lastSweep = now
++	for h, sentAt := range peer.pending {
++		age := now.Sub(sentAt)
++		if (h < poolHeight && age >= poppedPendingGrace) || age >= requestRetrySeconds*time.Second {
++			peer.retirePending(h, now)
++		}
++	}
++	for h, retiredAt := range peer.retired {
++		if now.Sub(retiredAt) >= retiredRequestTTL {
++			delete(peer.retired, h)
++		}
++	}
++}
++
++func (peer *bpPeer) decrPending(recvSize int) {
++	peer.numPending = int32(len(peer.pending))
++	if peer.numPending == 0 {
++		if peer.timeout != nil {
++			peer.timeout.Stop()
++		}
+ 	} else {
+ 		peer.recvMonitor.Update(recvSize)
+ 		peer.resetTimeout()
+@@ -666,14 +825,17 @@
  	return nil
  }
  
@@ -221,7 +315,7 @@
  	bpr.mtx.Unlock()
  
  	select {
-@@ -721,6 +822,8 @@
+@@ -721,6 +883,8 @@
  // Responsible for making more requests as necessary
  // Returns only when a block is found (e.g. AddBlock() is called)
  func (bpr *bpRequester) requestRoutine() {
@@ -230,18 +324,18 @@
  OUTER_LOOP:
  	for {
  		// Pick a peer to send request to.
-@@ -730,6 +833,10 @@
+@@ -729,6 +893,10 @@
+ 		for {
  			if !bpr.IsRunning() || !bpr.pool.IsRunning() {
  				return
- 			}
++			}
 +			if bpr.getBlock() != nil {
 +				// A late response to an earlier request filled the block.
 +				break PICK_PEER_LOOP
-+			}
+ 			}
  			peer = bpr.pool.pickIncrAvailablePeer(bpr.height)
  			if peer == nil {
- 				bpr.Logger.Debug("No peers currently available; will retry shortly", "height", bpr.height)
-@@ -738,16 +845,28 @@
+@@ -738,16 +906,28 @@
  			}
  			break PICK_PEER_LOOP
  		}
@@ -275,7 +369,7 @@
  			case <-bpr.pool.Quit():
  				if err := bpr.Stop(); err != nil {
  					bpr.Logger.Error("Error stopped requester", "err", err)
-@@ -756,12 +875,17 @@
+@@ -756,12 +936,18 @@
  			case <-bpr.Quit():
  				return
  			case <-to.C:
@@ -285,6 +379,7 @@
 +					continue WAIT_LOOP
 +				}
 +				bpr.Logger.Debug("Retrying block request after timeout", "height", bpr.height, "peer", bpr.getPeerID())
++				bpr.pool.retireHeight(bpr.height)
  				// Simulate a redo
  				bpr.reset()
  				continue OUTER_LOOP
@@ -295,10 +390,21 @@
  					bpr.reset()
  					continue OUTER_LOOP
  				} else {
-@@ -782,3 +906,24 @@
+@@ -782,3 +968,36 @@
  	Height int64
  	PeerID p2p.ID
  }
++
++// retireHeight releases in-flight pending slots for height across all peers
++// while keeping height in each peer's retired set for late responses.
++func (pool *BlockPool) retireHeight(height int64) {
++	pool.mtx.Lock()
++	defer pool.mtx.Unlock()
++	now := time.Now()
++	for _, peer := range pool.peers {
++		peer.retirePending(height, now)
++	}
++}
 +
 +// hedgeRequest asks one more peer for the height the pool is blocked on.
 +func (pool *BlockPool) hedgeRequest(height int64, original p2p.ID) (p2p.ID, bool) {
@@ -307,15 +413,16 @@
 +	if height != pool.height || pool.blockSizeEst > hedgeMaxBlockSize {
 +		return "", false
 +	}
++	now := time.Now()
 +	for _, peer := range pool.peers {
 +		if peer.id == original || peer.didTimeout || height < peer.base || height > peer.height {
 +			continue
 +		}
-+		if peer.requested[height] > 0 {
++		peer.sweepStale(now, pool.height)
++		if _, ok := peer.pending[height]; ok {
 +			continue
 +		}
-+		peer.incrPending()
-+		peer.requested[height]++
++		peer.addPending(height, now)
 +		return peer.id, true
 +	}
 +	return "", false
