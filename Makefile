@@ -1,7 +1,7 @@
 ################## update dependencies ####################
-ETHEREUM_SUBMODULE_COMMIT_OR_TAG := 1c528b351da0c205eae0ea5e16f5053c2dd67eca
-ETHEREUM_TARGET_VERSION := v1.10.14-0.20261109063348-1c528b351da0
-TENDERMINT_TARGET_VERSION := v0.3.11-0.20261109041511-1a8d8e58eb85
+ETHEREUM_SUBMODULE_COMMIT_OR_TAG := morph-v2.2.9
+ETHEREUM_TARGET_VERSION := morph-v2.2.9
+TENDERMINT_TARGET_VERSION := v0.3.12
 
 ETHEREUM_MODULE_NAME := github.com/morph-l2/go-ethereum
 TENDERMINT_MODULE_NAME := github.com/morph-l2/tendermint
@@ -11,11 +11,11 @@ update_mod:
 	@echo "Updating go.mod in $(MODULE)..."
 	
 	@if grep -q '$(ETHEREUM_MODULE_NAME)' $(MODULE)/go.mod; then \
-		sed -i '' -e "s|$(ETHEREUM_MODULE_NAME) v[0-9][^[:space:]]*|$(ETHEREUM_MODULE_NAME) $(ETHEREUM_TARGET_VERSION)|" $(MODULE)/go.mod; \
+		sed -i.bak -e "s|$(ETHEREUM_MODULE_NAME) v[0-9][^[:space:]]*|$(ETHEREUM_MODULE_NAME) $(ETHEREUM_TARGET_VERSION)|" $(MODULE)/go.mod && rm -f $(MODULE)/go.mod.bak; \
 	fi
 
 	@if grep -q '$(TENDERMINT_MODULE_NAME)' $(MODULE)/go.mod; then \
-		sed -i '' -e "s|$(TENDERMINT_MODULE_NAME) v[0-9][^[:space:]]*|$(TENDERMINT_MODULE_NAME) $(TENDERMINT_TARGET_VERSION)|" $(MODULE)/go.mod; \
+		sed -i.bak -e "s|$(TENDERMINT_MODULE_NAME) v[0-9][^[:space:]]*|$(TENDERMINT_MODULE_NAME) $(TENDERMINT_TARGET_VERSION)|" $(MODULE)/go.mod && rm -f $(MODULE)/go.mod.bak; \
 	fi
 
 	@cd $(MODULE) && go mod tidy
