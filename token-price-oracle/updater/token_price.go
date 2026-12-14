@@ -370,15 +370,7 @@ func (u *PriceUpdater) calculatePriceRatioWithInfo(tokenID uint16, tokenPrice *c
 	priceRatio.Quo(priceRatio, tokenPrice.EthPriceUSD)
 
 	// Convert to big.Int. Truncating the fractional part is expected.
-	priceRatioInt, accuracy := priceRatio.Int(nil)
-	if accuracy != big.Exact {
-		log.Debug("Price ratio conversion lost precision",
-			"token_id", tokenID,
-			"symbol", tokenPrice.Symbol,
-			"accuracy", accuracy.String(),
-			"float_value", priceRatio.String(),
-			"int_value", priceRatioInt.String())
-	}
+	priceRatioInt, _ := priceRatio.Int(nil)
 
 	log.Info("Calculated price ratio",
 		"token_id", tokenID,
