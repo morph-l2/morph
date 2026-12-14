@@ -370,7 +370,7 @@ task("upgradeRollupBatchRing")
         }
 
         // Rollup.BATCH_RING_SIZE. Checked against the new implementation once it is deployed.
-        const batchRingSize = 1024
+        const batchRingSize = 4096
         // Storage slot of batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex.
         const batchRingStateSlot = 175
 
