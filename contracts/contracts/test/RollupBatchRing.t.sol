@@ -11,6 +11,10 @@ import {Rollup} from "../l1/rollup/Rollup.sol";
 interface RingTestCheats {
     function blobhashes(bytes32[] calldata hashes) external;
 
+    function pauseGasMetering() external;
+
+    function resumeGasMetering() external;
+
     function snapshotState() external returns (uint256 snapshotId);
 
     function revertToState(uint256 snapshotId) external returns (bool success);
@@ -144,6 +148,24 @@ abstract contract RollupBatchRingBase is L1MessageBaseTest {
         _track(index, postStateRoot);
     }
 
+    function _deadlineOf(uint256 index) internal view returns (uint256 deadline) {
+        (, deadline, , ) = rollup.batchDataStore(index);
+    }
+
+    function _challenge(uint64 index) internal {
+        hevm.deal(bob, CHALLENGE_DEPOSIT);
+        hevm.prank(bob);
+        rollup.challengeState{value: CHALLENGE_DEPOSIT}(index, headerHashes[index]);
+    }
+
+    function _cancelChallenge() internal {
+        hevm.startPrank(multisig);
+        rollup.setPause(true);
+        rollup.setPause(false);
+        hevm.stopPrank();
+        assertFalse(rollup.inChallenge());
+    }
+
     function _finalize(uint256 index) internal {
         (, uint256 finalizeTimestamp, , ) = rollup.batchDataStore(index);
         if (finalizeTimestamp > block.timestamp) {
@@ -155,12 +177,19 @@ abstract contract RollupBatchRingBase is L1MessageBaseTest {
 
     /// @dev Commits and finalizes every batch in [from, to], one at a time.
     function _commitAndFinalize(uint256 from, uint256 to) internal {
+        _fill(from, to, true);
+    }
+
+    /// @dev A whole lap now exceeds Forge's gas limit for a single test. Only exclude fixture setup.
+    function _fill(uint256 from, uint256 to, bool finalize) internal {
+        cheats.pauseGasMetering();
         for (uint256 i = from; i <= to; i++) {
             uint256 memoryMark = _memoryMark();
             _commit(i);
-            _finalize(i);
+            if (finalize) _finalize(i);
             _releaseMemory(memoryMark);
         }
+        cheats.resumeGasMetering();
     }
 
     /// @dev Long loops would otherwise spend most of the test gas limit on memory expansion: memory
@@ -253,7 +282,8 @@ abstract contract RollupBatchRingBase is L1MessageBaseTest {
 contract RollupBatchRingTest is RollupBatchRingBase {
     function test_initialize_startsTheRingAtTheFirstBatch() public {
         assertEq(rollup.batchRingStartIndex(), 1);
-        assertEq(rollup.BATCH_RING_SIZE(), RING);
+        assertEq(rollup.BATCH_RING_SIZE(), 4096);
+        assertEq(RING, rollup.BATCH_RING_SIZE());
         assertEq(rollup.highestRevertedBatchIndex(), 0);
     }
 
@@ -297,11 +327,7 @@ contract RollupBatchRingTest is RollupBatchRingBase {
 
     function test_commitBatch_revertsWhenEveryEntryIsStillNeeded() public {
         // Entries of the last finalized batch (genesis) and of batches 1..RING-1 are all still needed.
-        for (uint256 i = 1; i < RING; i++) {
-            uint256 memoryMark = _memoryMark();
-            _commit(i);
-            _releaseMemory(memoryMark);
-        }
+        _fill(1, RING - 1, false);
 
         IRollup.BatchDataInput memory input = _input(RING, _root(RING));
         _setBlobHash(_blobHash(RING));
@@ -329,11 +355,7 @@ contract RollupBatchRingTest is RollupBatchRingBase {
     function test_commitBatch_capacityFollowsTheLastFinalizedBatch() public {
         _commitAndFinalize(1, 5);
         uint256 last = 5 + RING - 1;
-        for (uint256 i = 6; i <= last; i++) {
-            uint256 memoryMark = _memoryMark();
-            _commit(i);
-            _releaseMemory(memoryMark);
-        }
+        _fill(6, last, false);
 
         // Every entry now describes a different batch: the last finalized one and RING - 1 unfinalized ones.
         _assertBatchData(5);
@@ -356,11 +378,7 @@ contract RollupBatchRingTest is RollupBatchRingBase {
     }
 
     function test_commitBatchWithProof_fullRing_goesThroughOnceAnyoneFinalizesABatch() public {
-        for (uint256 i = 1; i < RING; i++) {
-            uint256 memoryMark = _memoryMark();
-            _commit(i);
-            _releaseMemory(memoryMark);
-        }
+        _fill(1, RING - 1, false);
         _setupDelayAndWarpForProof();
         _mockVerifierForProof();
 
@@ -541,36 +559,156 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         _assertNoBatchData(RING + 3);
     }
 
-    function test_challengeState_handlesAFullRing() public {
-        for (uint256 i = 1; i < RING; i++) {
-            uint256 memoryMark = _memoryMark();
-            _commit(i);
-            _releaseMemory(memoryMark);
-        }
-        (, uint256 firstBefore, , ) = rollup.batchDataStore(1);
-        (, uint256 lastBefore, , ) = rollup.batchDataStore(RING - 1);
-
-        hevm.deal(bob, CHALLENGE_DEPOSIT);
-        bytes32 batchHash = rollup.committedBatches(2);
+    function _checkChallengeWrites(uint256 last) internal {
+        _fill(1, last, false);
+        uint256 before = _deadlineOf(1);
         hevm.record();
-        hevm.prank(bob);
-        rollup.challengeState{value: CHALLENGE_DEPOSIT}(2, batchHash);
+        _challenge(2);
         (, bytes32[] memory writes) = hevm.accesses(address(rollup));
+        // Four challenge slots, batchChallenged, inChallenge, cumulative delay and the target's deadline.
+        assertEq(writes.length, 8);
+        assertEq(_deadlineOf(1), before + proofWindow);
+        assertEq(_deadlineOf(2), before);
+        assertEq(_deadlineOf(last), before + proofWindow);
+    }
 
-        // The call writes one finalizeTimestamp per unfinalized batch other than the challenged one,
-        // the challenge (4 slots), batchChallenged and inChallenge. The ring bounds that number, which
-        // is what keeps the call under the per-transaction gas limit (EIP-7825, 16,777,216 gas) once a
-        // rewritten slot costs 12,100 gas (EIP-8038): about 13.6M gas for this call.
-        assertEq(writes.length, (RING - 2) + 6);
+    function test_challengeState_threeOutstanding() public {
+        _checkChallengeWrites(3);
+    }
 
-        (, uint256 finalizeTimestamp, , ) = rollup.batchDataStore(1);
-        assertEq(finalizeTimestamp, firstBefore + proofWindow);
-        (, finalizeTimestamp, , ) = rollup.batchDataStore(RING - 1);
-        assertEq(finalizeTimestamp, lastBefore + proofWindow);
+    function test_challengeState_handlesAFullRing() public {
+        _checkChallengeWrites(RING - 1);
+
+        // The owner must roll back the newest suffix first, keeping every blob for recommit.
+        hevm.prank(multisig);
+        hevm.expectRevert("reverting must start from the ending");
+        rollup.revertBatch(_headerOf(1), 128);
+        uint256 last = RING - 1;
+        while (last > 0) {
+            uint256 first = last > 128 ? last - 127 : 1;
+            _revertFrom(first);
+            _assertNoBatchData(first);
+            _assertNoBatchData(last);
+            assertEq(rollup.batchBlobVersionedHashes(first), _blobHash(first));
+            assertEq(rollup.batchBlobVersionedHashes(last), _blobHash(last));
+            assertEq(rollup.highestRevertedBatchIndex(), RING - 1);
+            last = first - 1;
+        }
+        assertFalse(rollup.inChallenge());
+        assertEq(rollup.batchChallengeReward(bob), CHALLENGE_DEPOSIT);
+        _commitState(1, _root(1));
+        assertEq(_deadlineOf(1), block.timestamp + finalizationPeriodSeconds);
+    }
+
+    function test_challengeState_changedWindowsAndNegativeRelativeDeadlines() public {
+        hevm.warp(10);
+        _commit(1);
+        _commit(2);
+        uint256 before = block.timestamp + finalizationPeriodSeconds;
+        _challenge(1);
+        // The unchanged target deadline is earlier than the cumulative extension.
+        uint256 entry = uint256(keccak256(abi.encode(uint256(1), BATCH_RING_SLOT)));
+        int256 stored = int256(uint256(hevm.load(address(rollup), bytes32(entry + 1))));
+        assertEq(stored, int256(before) - int256(proofWindow));
+        assertEq(_deadlineOf(1), before);
+        assertEq(_deadlineOf(2), before + proofWindow);
+
+        hevm.warp(11);
+        _commit(3); // Only the remaining 99 seconds, not another full extension.
+        _cancelChallenge();
+        assertEq(_deadlineOf(3), before + proofWindow);
+        hevm.prank(multisig);
+        rollup.updateProofWindow(37);
+        _challenge(2);
+        _mockVerifierForProof();
+        hevm.prank(alice);
+        rollup.proveState(_headerOf(2), hex"deadbeef");
+        assertEq(_deadlineOf(1), before + 37);
+        assertEq(_deadlineOf(2), before + proofWindow);
+        assertEq(_deadlineOf(3), before + proofWindow + 37);
+
+        hevm.warp(before + 36);
+        assertTrue(rollup.batchInsideChallengeWindow(1));
+        hevm.expectRevert("batch in challenge window");
+        rollup.finalizeBatch(_headerOf(1));
+        _finalize(1);
+        _commit(4); // Even a new batch now has a negative relative deadline.
+        assertEq(_deadlineOf(4), block.timestamp + finalizationPeriodSeconds);
+        _challenge(3);
+        assertEq(_deadlineOf(1), before + 37, "finalized ring parent is frozen");
+        assertFalse(rollup.batchInsideChallengeWindow(1));
+        assertEq(_deadlineOf(2), before + proofWindow + 37);
+        assertEq(_deadlineOf(3), before + proofWindow + 37);
+        assertEq(_deadlineOf(4), block.timestamp + finalizationPeriodSeconds + 37);
+        _assertNoBatchData(5);
+    }
+
+    function test_challengeState_rejectsOutOfRangeWindow() public {
+        _commit(1);
+        hevm.prank(multisig);
+        rollup.updateProofWindow(uint256(type(int256).max) + 1);
+        hevm.deal(bob, CHALLENGE_DEPOSIT);
+        hevm.prank(bob);
+        hevm.expectRevert("SafeCast: value doesn't fit in an int256");
+        rollup.challengeState{value: CHALLENGE_DEPOSIT}(1, headerHashes[1]);
+    }
+
+    function test_challengeState_rejectsDelayThatCouldOverflowAnotherBatch() public {
+        _commit(1);
+        _commit(2);
+        uint256 before = _deadlineOf(1);
+        hevm.prank(multisig);
+        rollup.updateProofWindow(uint256(type(int256).max));
+        hevm.deal(bob, CHALLENGE_DEPOSIT);
+        hevm.prank(bob);
+        hevm.expectRevert("time overflow");
+        rollup.challengeState{value: CHALLENGE_DEPOSIT}(2, headerHashes[2]);
+        assertFalse(rollup.inChallenge());
+        assertEq(_deadlineOf(1), before);
+        _finalize(1);
+    }
+
+    function test_challengeState_boundsTotalDelayNotJustOneWindow() public {
+        _commit(1);
+        _commit(2);
+        uint256 before = _deadlineOf(1);
+        _challenge(2);
+        _cancelChallenge();
+        hevm.prank(multisig);
+        rollup.updateProofWindow(type(uint128).max - proofWindow);
+        _challenge(2);
+        _cancelChallenge();
+        assertEq(_deadlineOf(1), before + type(uint128).max);
+        assertEq(_deadlineOf(2), before);
+        hevm.prank(multisig);
+        rollup.updateProofWindow(1);
+        hevm.deal(bob, CHALLENGE_DEPOSIT);
+        hevm.prank(bob);
+        hevm.expectRevert("time overflow");
+        rollup.challengeState{value: CHALLENGE_DEPOSIT}(2, headerHashes[2]);
+        assertEq(_deadlineOf(1), before + type(uint128).max);
+    }
+
+    function test_commitBatch_boundsAbsoluteDeadline() public {
+        hevm.prank(multisig);
+        rollup.updateFinalizePeriodSeconds(type(uint128).max - block.timestamp);
+        _commit(1);
+        assertEq(_deadlineOf(1), type(uint128).max);
+        hevm.warp(block.timestamp + 1);
+        IRollup.BatchDataInput memory input = _input(2, _root(2));
+        _setBlobHash(_blobHash(2));
+        hevm.prank(alice);
+        hevm.expectRevert("time overflow");
+        rollup.commitBatch(input);
+        assertEq(rollup.lastCommittedBatchIndex(), 1);
     }
 
     function test_commitBatchWithProof_afterOneLap_canBeFinalizedAtOnce() public {
-        _commitAndFinalize(1, RING);
+        _commit(1);
+        _challenge(1);
+        _cancelChallenge();
+        _finalize(1);
+        _commitAndFinalize(2, RING);
         _setupDelayAndWarpForProof();
         _mockVerifierForProof();
 
@@ -626,6 +764,74 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         _commitState(RING + 2, bytes32(uint256(0xcafe)));
         _finalize(RING + 1);
         _finalize(RING + 2);
+    }
+
+    function _enqueueAndReachDelayBoundary() internal {
+        hevm.prank(multisig);
+        rollup.updateRollupDelayPeriod(7 days);
+        hevm.prank(address(l1CrossDomainMessenger));
+        l1MessageQueueWithGasPriceOracle.appendCrossDomainMessage(alice, defaultGasLimit, hex"abcd");
+        uint256 enqueued = l1MessageQueueWithGasPriceOracle.getFirstUnfinalizedMessageEnqueueTime();
+        hevm.warp(enqueued + 7 days);
+        _commit(1); // Strict inequality: still allowed at the boundary.
+        _challenge(1);
+        _cancelChallenge();
+    }
+
+    function test_commitBatch_overdueMessageRequiresInclusionEvenWithFreeRingSpace() public {
+        _enqueueAndReachDelayBoundary();
+        // The old message is already in a committed batch but has not been finalized.
+        IRollup.BatchDataInput memory input = _input(2, _root(2));
+        input.version = 0;
+        input.numL1Messages = 1;
+        _setBlobHash(bytes32(0));
+        hevm.prank(alice);
+        rollup.commitBatch(input);
+        bytes32 dataHash = keccak256(
+            abi.encodePacked(uint64(2), uint16(1), l1MessageQueueWithGasPriceOracle.getCrossDomainMessage(0))
+        );
+        bytes memory parent = _createBatchHeaderV0ForProof(
+            2, 1, 1, dataHash, _root(1), _root(2), WITHDRAWAL_ROOT, bytes32(0), headerHashes[1]
+        );
+        assertEq(keccak256(parent), rollup.committedBatches(2));
+        hevm.warp(block.timestamp + 1);
+        input = _input(3, _root(3));
+        input.parentBatchHeader = parent;
+        input.prevStateRoot = _root(2);
+        _setBlobHash(_blobHash(3));
+        hevm.prank(alice);
+        hevm.expectRevert("l1msg delay");
+        rollup.commitBatch(input);
+        hevm.prank(bob);
+        hevm.expectRevert("l1msg delay");
+        rollup.commitBatchWithProof(input, _buildHeader(3, _root(3)), hex"deadbeef");
+
+        // A fresh message does not reset the oldest unfinalized message's timer.
+        hevm.prank(address(l1CrossDomainMessenger));
+        l1MessageQueueWithGasPriceOracle.appendCrossDomainMessage(bob, defaultGasLimit, hex"cdef");
+        hevm.prank(alice);
+        hevm.expectRevert("l1msg delay");
+        rollup.commitBatch(input);
+        input.numL1Messages = 1;
+        hevm.prank(alice);
+        rollup.commitBatch(input);
+        assertEq(rollup.lastCommittedBatchIndex(), 3);
+    }
+
+    function test_commitState_overdueMessageRequiresInclusionAfterRollback() public {
+        _enqueueAndReachDelayBoundary();
+        _commit(2);
+        _revertFrom(2);
+        hevm.warp(block.timestamp + 1);
+        IRollup.BatchDataInput memory input = _input(2, _root(2));
+        _setBlobHash(bytes32(0));
+        hevm.prank(alice);
+        hevm.expectRevert("l1msg delay");
+        rollup.commitState(input);
+        input.numL1Messages = 1;
+        hevm.prank(alice);
+        rollup.commitState(input);
+        assertEq(rollup.lastCommittedBatchIndex(), 2);
     }
 
     function test_proveState_afterOneLap_slashesTheSubmitterOfTheChallengedBatch() public {
@@ -736,7 +942,7 @@ contract RollupBatchRingRandomWalkTest is RollupBatchRingBase {
     }
 
     function test_randomWalk_viewsMatchPerIndexBookkeeping() public {
-        // Getting to the end of the first lap takes about half of the test gas limit.
+        // Start just before wraparound so the walk exercises both laps.
         _commitAndFinalize(1, RING - 20);
         highestCommitted = RING - 20;
 
@@ -897,11 +1103,7 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
     }
 
     function test_initialize5_revertsWhileTooManyBatchesAwaitFinalization() public {
-        for (uint256 i = 1; i < RING; i++) {
-            uint256 memoryMark = _memoryMark();
-            _commit(i);
-            _releaseMemory(memoryMark);
-        }
+        _fill(1, RING - 1, false);
 
         // With RING - 1 unfinalized batches the first batch in the ring could not be committed:
         // starting the ring would stop every commit until a batch is finalized.
@@ -1064,15 +1266,74 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         }
     }
 
+    function test_cutover_rollbackFreezesNegativeLegacyDeadline() public {
+        hevm.warp(10);
+        _commit(1);
+        _commit(2);
+        _startRing();
+        _commit(3);
+        uint256 before = _deadlineOf(2);
+        assertLt(before, proofWindow);
+        _challenge(2); // Stored target deadline is now negative.
+        _revertFrom(2);
+        assertEq(_deadlineOf(2), before);
+        _challenge(1);
+        assertEq(_deadlineOf(2), before);
+        hevm.warp(before);
+        assertFalse(rollup.batchInsideChallengeWindow(2));
+        _assertNoBatchData(3);
+    }
+
+    function test_cutover_revertedLegacyDeadlineFreezesUntilRecommit() public {
+        _commit(1);
+        _commit(2);
+        _commit(3);
+        uint256 before = _deadlineOf(1);
+        _startRing();
+        _commit(4);
+        _challenge(4);
+        _revertFrom(3);
+        assertEq(_deadlineOf(1), before + proofWindow);
+        assertEq(_deadlineOf(3), before + proofWindow);
+        _assertNoBatchData(4);
+        _challenge(2);
+        assertEq(_deadlineOf(1), before + 2 * proofWindow);
+        assertEq(_deadlineOf(2), before + proofWindow);
+        assertEq(_deadlineOf(3), before + proofWindow, "legacy rollback frozen");
+        assertFalse(rollup.batchExist(3));
+        _assertNoBatchData(4);
+        _cancelChallenge();
+        hevm.warp(before + proofWindow);
+        assertFalse(rollup.batchInsideChallengeWindow(3));
+        _commitState(3, _root(3));
+        _commitState(4, _root(4));
+        uint256 fresh = block.timestamp + finalizationPeriodSeconds;
+        assertEq(_deadlineOf(3), fresh);
+        assertEq(_deadlineOf(4), fresh);
+        _finalize(1);
+        _commit(5);
+        _challenge(5);
+        assertEq(_deadlineOf(1), before + 2 * proofWindow, "finalized legacy parent frozen");
+        assertEq(_deadlineOf(3), fresh + proofWindow);
+        assertEq(_deadlineOf(4), fresh + proofWindow);
+        _assertNoBatchData(0);
+    }
+
     function test_cutover_whileABatchIsChallenged() public {
         _commit(1);
         _commit(2);
-        hevm.deal(bob, CHALLENGE_DEPOSIT);
-        bytes32 batchHash = rollup.committedBatches(1);
-        hevm.prank(bob);
-        rollup.challengeState{value: CHALLENGE_DEPOSIT}(1, batchHash);
-
+        uint256 before = _deadlineOf(1);
+        _challenge(1);
+        // Simulate the pre-upgrade eager layout: absolute deadlines, zero appended delay.
+        uint256 legacyDataSlot = 162;
+        uint256 target = uint256(keccak256(abi.encode(uint256(1), legacyDataSlot)));
+        uint256 other = uint256(keccak256(abi.encode(uint256(2), legacyDataSlot)));
+        hevm.store(address(rollup), bytes32(target + 1), bytes32(before));
+        hevm.store(address(rollup), bytes32(other + 1), bytes32(before + proofWindow));
+        hevm.store(address(rollup), bytes32(BATCH_RING_SLOT + 1), bytes32(0));
         _startRing();
+        assertEq(_deadlineOf(1), before);
+        assertEq(_deadlineOf(2), before + proofWindow);
         assertTrue(rollup.inChallenge());
 
         // A batch committed during the challenge cannot be finalized before the challenge ends.

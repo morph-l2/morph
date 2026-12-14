@@ -51,7 +51,7 @@ contract L1MessageBaseTest is CommonTest {
     // batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex (next 8 bytes).
     uint256 internal constant BATCH_RING_STATE_SLOT = 175;
     uint256 internal constant BATCH_RING_SLOT = 176;
-    uint256 internal constant BATCH_RING_SIZE = 1024;
+    uint256 internal constant BATCH_RING_SIZE = 4096;
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
 
     /// @dev Puts the rollup in the state left by committing `batchIndex` without a blob and reverting it,

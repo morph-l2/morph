@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.24;
 
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
 import {BatchHeaderCodecV0} from "../../libraries/codec/BatchHeaderCodecV0.sol";
@@ -32,10 +33,12 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev Batch `i` uses entry `i % BATCH_RING_SIZE`, so committing a batch overwrites the entry of the
     ///      batch committed `BATCH_RING_SIZE` batches earlier instead of occupying new storage slots.
     ///      At most `BATCH_RING_SIZE - 1` batches can therefore await finalization at the same time.
-    ///      `challengeState` rewrites one slot per unfinalized batch and has to fit in one transaction
-    ///      (about 1,260 batches at the Amsterdam gas schedule), which bounds this value from above.
-    ///      Changing it remaps every entry and needs a new cutover.
-    uint256 public constant BATCH_RING_SIZE = 1024;
+    ///      Changing the size remaps every entry and needs a new cutover.
+    uint256 public constant BATCH_RING_SIZE = 4096;
+
+    /// @dev Bound both absolute deadlines at commit and lifetime challenge delay. Their sum then
+    ///      fits in 129 bits, even for a non-target batch whose deadline is decoded only later.
+    uint256 private constant MAX_TIME = type(uint128).max;
 
     /// @notice The chain id of the corresponding layer 2 chain.
     uint64 public immutable LAYER_2_CHAIN_ID;
@@ -150,6 +153,10 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev Per-batch data of the batches from `batchRingStartIndex` on, keyed by
     ///      `batchIndex % BATCH_RING_SIZE`. Entries are overwritten by later batches and never cleared.
     mapping(uint256 ringIndex => BatchRingEntry) private _batchRing;
+
+    /// @dev Sum of proof windows at challenge start, including cancelled challenges. Starts at zero
+    ///      so existing absolute deadlines need no migration, even during an active challenge.
+    int256 private _cumulativeChallengeDelay;
 
     /**********************
      * Function Modifiers *
@@ -446,7 +453,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
                 blobVersionedHash,
                 BatchData(
                     block.timestamp,
-                    block.timestamp + finalizationPeriodSeconds + proveRemainingTime,
+                    _relativeDeadline(block.timestamp + finalizationPeriodSeconds + proveRemainingTime),
                     batchDataInput.lastBlockNumber,
                     submitter
                 )
@@ -500,7 +507,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(committedBatches[_batchIndex] == _batchHash, "incorrect batch hash");
 
         // Override finalizeTimestamp for ZKP-backed immediate finality
-        _batchData(_batchIndex).finalizeTimestamp = block.timestamp;
+        _batchData(_batchIndex).finalizeTimestamp = _relativeDeadline(block.timestamp);
 
         // verify proof
         _verifyProof(memPtr, _batchProof);
@@ -529,10 +536,14 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
             highestRevertedBatchIndex = uint64(_lastCommitted);
         }
 
-        lastCommittedBatchIndex = _batchIndex - 1;
+        uint256 _newLastCommitted = _batchIndex - 1;
         while (_count > 0) {
             emit RevertBatch(_batchIndex, _batchHash);
 
+            // Unlike hidden ring entries, reverted legacy data stays visible until recommit.
+            if (!_inBatchRing(_batchIndex, batchRingStartIndex)) {
+                _freezeDeadline(_batchIndex);
+            }
             committedBatches[_batchIndex] = bytes32(0);
             // if challenge exist and not finished yet, return challenge deposit to challenger
             if (batchInChallenge(_batchIndex)) {
@@ -554,6 +565,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
                 break;
             }
         }
+        lastCommittedBatchIndex = _newLastCommitted;
     }
 
     /// @dev challengeState challenges a batch by submitting a deposit.
@@ -575,12 +587,12 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         challenges[batchIndex] = BatchChallenge(batchIndex, _msgSender(), msg.value, block.timestamp, false, false);
         emit ChallengeState(batchIndex, _msgSender(), msg.value);
 
-        uint256 _ringStart = batchRingStartIndex;
-        for (uint256 i = lastFinalizedBatchIndex + 1; i <= lastCommittedBatchIndex; i++) {
-            if (i != batchIndex) {
-                _batchData(i, _ringStart).finalizeTimestamp += proofWindow;
-            }
-        }
+        // Extend all live deadlines at once, cancelling this increment only for the target.
+        int256 _increment = SafeCast.toInt256(proofWindow);
+        require(_increment <= int256(MAX_TIME) - _cumulativeChallengeDelay, "time overflow");
+        _cumulativeChallengeDelay += _increment;
+        BatchData storage _target = _batchData(batchIndex);
+        _target.finalizeTimestamp = uint256(int256(_target.finalizeTimestamp) - _increment);
 
         inChallenge = true;
     }
@@ -728,6 +740,8 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         );
         // avoid duplicated verification
         require(finalizedStateRoots[_batchIndex] == bytes32(0), "batch already verified");
+        // The last finalized parent remains visible, but no longer accrues challenge delays.
+        _freezeDeadline(_batchIndex);
         // check and update lastFinalizedBatchIndex
         unchecked {
             require(lastFinalizedBatchIndex + 1 == _batchIndex, "incorrect batch index");
@@ -808,7 +822,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         uint256 _ringStart = batchRingStartIndex;
         return
             _hasBatchData(batchIndex, _ringStart) &&
-            _batchData(batchIndex, _ringStart).finalizeTimestamp > block.timestamp;
+            _deadline(batchIndex, _batchData(batchIndex, _ringStart).finalizeTimestamp) > block.timestamp;
     }
 
     /// @notice Return the data stored for a batch.
@@ -827,7 +841,12 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         uint256 _ringStart = batchRingStartIndex;
         if (_hasBatchData(batchIndex, _ringStart)) {
             BatchData storage _data = _batchData(batchIndex, _ringStart);
-            return (_data.originTimestamp, _data.finalizeTimestamp, _data.blockNumber, _data.submitter);
+            return (
+                _data.originTimestamp,
+                _deadline(batchIndex, _data.finalizeTimestamp),
+                _data.blockNumber,
+                _data.submitter
+            );
         }
     }
 
@@ -895,6 +914,29 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         return
             !_inBatchRing(batchIndex, ringStart) ||
             (batchIndex >= lastFinalizedBatchIndex && batchIndex <= lastCommittedBatchIndex);
+    }
+
+    /// @dev A live batch stores its deadline minus the delay at commit, in the existing uint256
+    ///      field. The signed difference can be negative; casts of the stored word preserve its bits.
+    function _relativeDeadline(uint256 timestamp) private view returns (uint256) {
+        require(timestamp <= MAX_TIME, "time overflow");
+        return uint256(SafeCast.toInt256(timestamp) - _cumulativeChallengeDelay);
+    }
+
+    /// @dev Only the contiguous unfinalized range uses relative time. Missing, finalized and
+    ///      reverted legacy entries retain their absolute values, including zero.
+    function _deadline(uint256 batchIndex, uint256 stored) private view returns (uint256) {
+        if (batchIndex > lastFinalizedBatchIndex && batchIndex <= lastCommittedBatchIndex) {
+            return uint256(int256(stored) + _cumulativeChallengeDelay);
+        }
+        return stored;
+    }
+
+    /// @dev Materialize the absolute deadline before moving either end of the live range.
+    function _freezeDeadline(uint256 batchIndex) private {
+        if (_cumulativeChallengeDelay == 0) return;
+        BatchData storage _data = _batchData(batchIndex);
+        _data.finalizeTimestamp = _deadline(batchIndex, _data.finalizeTimestamp);
     }
 
     /// @dev The storage location of the batch data of `batchIndex`.
