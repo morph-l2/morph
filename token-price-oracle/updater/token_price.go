@@ -369,10 +369,10 @@ func (u *PriceUpdater) calculatePriceRatioWithInfo(tokenID uint16, tokenPrice *c
 	// Step 4: Finally divide by ethPriceUSD
 	priceRatio.Quo(priceRatio, tokenPrice.EthPriceUSD)
 
-	// Convert to big.Int with precision check
+	// Convert to big.Int. Truncating the fractional part is expected.
 	priceRatioInt, accuracy := priceRatio.Int(nil)
 	if accuracy != big.Exact {
-		log.Warn("Price ratio conversion lost precision",
+		log.Debug("Price ratio conversion lost precision",
 			"token_id", tokenID,
 			"symbol", tokenPrice.Symbol,
 			"accuracy", accuracy.String(),
