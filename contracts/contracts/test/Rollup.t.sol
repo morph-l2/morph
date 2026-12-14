@@ -1344,19 +1344,173 @@ contract RollupCommitStateTest is L1MessageBaseTest {
         rollup.importGenesisBatch(batchHeader0);
 
         // When there IS stored blob hash for batch 1, commitBatch must revert
-        _setStoredBlobHash(1);
+        _setStoredBlobHash(1, 1);
         batchDataInput = IRollup.BatchDataInput(0, batchHeader0, 1, 0, stateRoot, stateRoot, bytes32(uint256(4)));
         hevm.prank(alice);
         hevm.expectRevert("commitBatch requires no stored blob hash");
         rollup.commitBatch(batchDataInput);
     }
 
+    /*//////////////////////////////////////////////////////////////
+        A recommit keeps the block range of the reverted batch
+    //////////////////////////////////////////////////////////////*/
+
+    bytes32 internal constant ROOT_BATCH_1 = bytes32(uint256(0x11));
+    bytes32 internal constant ROOT_BATCH_2 = bytes32(uint256(0x22));
+    bytes32 internal constant ROOT_CORRECTED = bytes32(uint256(0x33));
+    bytes32 internal constant WITHDRAWAL_ROOT = bytes32(uint256(4));
+
+    /// @dev V1 batch header as Rollup builds it for a batch with no L1 messages and no blob.
+    function _batchHeaderV1(
+        uint64 batchIndex,
+        uint64 lastBlockNumber,
+        bytes32 prevStateRoot,
+        bytes32 postStateRoot,
+        bytes32 parentBatchHash
+    ) internal pure returns (bytes memory batchHeader) {
+        batchHeader = abi.encodePacked(
+            uint8(1),
+            batchIndex,
+            uint64(0),
+            uint64(0),
+            _computeDataHash(lastBlockNumber, 0),
+            ZERO_VERSIONED_HASH
+        );
+        batchHeader = abi.encodePacked(
+            batchHeader,
+            prevStateRoot,
+            postStateRoot,
+            WITHDRAWAL_ROOT,
+            bytes32(0),
+            parentBatchHash,
+            lastBlockNumber
+        );
+    }
+
+    function _batchInput(
+        uint8 version,
+        bytes memory parentBatchHeader,
+        uint64 lastBlockNumber,
+        bytes32 prevStateRoot,
+        bytes32 postStateRoot
+    ) internal pure returns (IRollup.BatchDataInput memory) {
+        return
+            IRollup.BatchDataInput(
+                version,
+                parentBatchHeader,
+                lastBlockNumber,
+                0,
+                prevStateRoot,
+                postStateRoot,
+                WITHDRAWAL_ROOT
+            );
+    }
+
+    /// @dev Genesis, then batch 1 (blocks 1..100) as a V1 batch. Returns the header of batch 1.
+    function _commitFirstBatch() internal returns (bytes memory batchHeader1) {
+        bytes memory batchHeader0 = _genesisBatchHeader();
+        hevm.prank(multisig);
+        rollup.importGenesisBatch(batchHeader0);
+
+        hevm.prank(alice);
+        rollup.commitBatch(_batchInput(1, batchHeader0, 100, stateRoot, ROOT_BATCH_1));
+        batchHeader1 = _batchHeaderV1(1, 100, stateRoot, ROOT_BATCH_1, keccak256(batchHeader0));
+        assertEq(rollup.committedBatches(1), keccak256(batchHeader1));
+    }
+
+    /// @dev Batch 1 (blocks 1..100) and batch 2 (blocks 101..200), then the owner reverts batch 2.
+    ///      Returns the header of batch 1, the parent of the batch to recommit.
+    function _commitTwoBatchesAndRevertLast() internal returns (bytes memory batchHeader1) {
+        batchHeader1 = _commitFirstBatch();
+
+        hevm.prank(alice);
+        rollup.commitBatch(_batchInput(1, batchHeader1, 200, ROOT_BATCH_1, ROOT_BATCH_2));
+        bytes memory batchHeader2 = _batchHeaderV1(2, 200, ROOT_BATCH_1, ROOT_BATCH_2, keccak256(batchHeader1));
+        assertEq(rollup.committedBatches(2), keccak256(batchHeader2));
+
+        hevm.prank(multisig);
+        rollup.revertBatch(batchHeader2, 1);
+        assertEq(rollup.lastCommittedBatchIndex(), 1);
+        assertGt(uint256(rollup.batchBlobVersionedHashes(2)), 0);
+    }
+
+    /// @dev The blob of a reverted batch is reused as is, so the recommit cannot end at an earlier block:
+    ///      the blocks past the new end would drop out of the batch while its blob hash still matches.
+    function test_commitState_reverts_on_shorter_block_range() public {
+        bytes memory batchHeader1 = _commitTwoBatchesAndRevertLast();
+
+        hevm.prank(alice);
+        hevm.expectRevert("recommit must keep last block number");
+        rollup.commitState(_batchInput(1, batchHeader1, 120, ROOT_BATCH_1, ROOT_BATCH_2));
+    }
+
+    /// @dev Nor can it end at a later block than the blob holds.
+    function test_commitState_reverts_on_longer_block_range() public {
+        bytes memory batchHeader1 = _commitTwoBatchesAndRevertLast();
+
+        hevm.prank(alice);
+        hevm.expectRevert("recommit must keep last block number");
+        rollup.commitState(_batchInput(1, batchHeader1, 201, ROOT_BATCH_1, ROOT_BATCH_2));
+    }
+
+    /// @dev What commitState is for: the same blocks with a corrected state root.
+    function test_commitState_succeeds_with_corrected_state_root_on_same_block_range() public {
+        bytes memory batchHeader1 = _commitTwoBatchesAndRevertLast();
+
+        hevm.prank(alice);
+        rollup.commitState(_batchInput(1, batchHeader1, 200, ROOT_BATCH_1, ROOT_CORRECTED));
+
+        bytes memory batchHeader2 = _batchHeaderV1(2, 200, ROOT_BATCH_1, ROOT_CORRECTED, keccak256(batchHeader1));
+        assertEq(rollup.committedBatches(2), keccak256(batchHeader2));
+        assertEq(rollup.committedStateRoots(2), ROOT_CORRECTED);
+        assertEq(rollup.lastCommittedBatchIndex(), 2);
+    }
+
+    /// @dev The permissionless path reuses a stored blob hash too and is bound to the same block range.
+    function test_commitBatchWithProof_reverts_on_changed_block_range_of_stored_blob_hash() public {
+        bytes memory batchHeader1 = _commitTwoBatchesAndRevertLast();
+        _setupDelayAndWarpForProof();
+        _mockMessageQueueNotDelayedForProof();
+        _mockVerifierForProof();
+
+        bytes memory shorterBatchHeader2 = _batchHeaderV1(
+            2,
+            120,
+            ROOT_BATCH_1,
+            ROOT_BATCH_2,
+            keccak256(batchHeader1)
+        );
+        hevm.expectRevert("recommit must keep last block number");
+        rollup.commitBatchWithProof(
+            _batchInput(1, batchHeader1, 120, ROOT_BATCH_1, ROOT_BATCH_2),
+            shorterBatchHeader2,
+            hex"deadbeef"
+        );
+    }
+
+    /// @dev A V0 header has no lastBlockNumber field. Recommitting a V1 batch as V0 would hide the block
+    ///      range that the recommit has to keep from the header the next batch builds on.
+    function test_commitState_reverts_on_version_0_after_v1_parent() public {
+        bytes memory batchHeader1 = _commitTwoBatchesAndRevertLast();
+
+        hevm.prank(alice);
+        hevm.expectRevert("v0 batch after v1+ parent");
+        rollup.commitState(_batchInput(0, batchHeader1, 200, ROOT_BATCH_1, ROOT_BATCH_2));
+    }
+
+    /// @dev The same holds for a first commit.
+    function test_commitBatch_reverts_on_version_0_after_v1_parent() public {
+        bytes memory batchHeader1 = _commitFirstBatch();
+
+        hevm.prank(alice);
+        hevm.expectRevert("v0 batch after v1+ parent");
+        rollup.commitBatch(_batchInput(0, batchHeader1, 200, ROOT_BATCH_1, ROOT_BATCH_2));
+    }
 }
 
 contract RollupSubmitterUpgradeTest is L1MessageBaseTest {
     uint256 internal constant LAST_FINALIZED_BATCH_INDEX_SLOT = 157;
     uint256 internal constant LAST_COMMITTED_BATCH_INDEX_SLOT = 158;
-    uint256 internal constant BATCH_DATA_STORE_SLOT = 162;
     uint256 internal constant IN_CHALLENGE_SLOT = 166;
     uint256 internal constant REVERT_REQ_INDEX_SLOT = 168;
     uint256 internal constant LEGACY_CUTOVER_BATCH_INDEX_SLOT = 174;
@@ -1519,7 +1673,7 @@ contract RollupSubmitterIntegrationTest is L1MessageBaseTest {
     }
 
     function _commitState(bytes memory header0) internal returns (bytes memory header1) {
-        _setStoredBlobHash(1);
+        _setStoredBlobHash(1, 1);
         _mockMessageQueueNotDelayedForProof();
         IRollup.BatchDataInput memory input = IRollup.BatchDataInput(
             0,

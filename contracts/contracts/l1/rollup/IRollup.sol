@@ -187,7 +187,8 @@ interface IRollup {
     function commitBatch(BatchDataInput calldata batchDataInput) external payable;
 
     /// @notice Commit batch state when blob hash is already stored (recommit after revert without blob).
-    /// @dev Requires batchBlobVersionedHashes[nextBatchIndex] != 0.
+    /// @dev Requires batchBlobVersionedHashes[nextBatchIndex] != 0. The stored blob is reused as is, so
+    ///      lastBlockNumber must equal the one of the reverted commit.
     function commitState(BatchDataInput calldata batchDataInput) external;
 
     /// @notice Commit a batch with ZKP proof for permissionless submission.

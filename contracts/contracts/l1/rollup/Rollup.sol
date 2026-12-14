@@ -277,6 +277,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         (uint256 _batchPtr, ) = _loadBatchHeader(batchDataInput.parentBatchHeader);
         uint256 _nextBatchIndex = BatchHeaderCodecV0.getBatchIndex(_batchPtr) + 1;
         require(batchBlobVersionedHashes[_nextBatchIndex] != bytes32(0), "no stored blob hash for this batch");
+        _checkRecommitBlockRange(_nextBatchIndex, batchDataInput.lastBlockNumber);
         if (
             IL1MessageQueue(messageQueue).getFirstUnfinalizedMessageEnqueueTime() + rollupDelayPeriod < block.timestamp
         ) {
@@ -312,6 +313,12 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(_batchIndex == lastCommittedBatchIndex, "incorrect batch index");
         require(committedBatches[_batchIndex] == _parentBatchHash, "incorrect parent batch hash");
         require(committedStateRoots[_batchIndex] == batchDataInput.prevStateRoot, "incorrect previous state root");
+        // A V0 header has no lastBlockNumber field, so a V0 batch on a V1+ parent would hide its block range
+        // from the header the next batch builds on.
+        require(
+            batchDataInput.version != 0 || BatchHeaderCodecV0.getVersion(_batchPtr) == 0,
+            "v0 batch after v1+ parent"
+        );
 
         uint256 _totalL1MessagesPoppedOverall = BatchHeaderCodecV0.getTotalL1MessagePopped(_batchPtr);
         // compute the data hash for batch
@@ -404,6 +411,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         bytes32 _blobVersionedHash;
         if (batchBlobVersionedHashes[_nextBatchIndex] != bytes32(0)) {
             require(blobhash(0) == bytes32(0), "must not carry blob when using stored blob hash");
+            _checkRecommitBlockRange(_nextBatchIndex, batchDataInput.lastBlockNumber);
             _blobVersionedHash = batchBlobVersionedHashes[_nextBatchIndex];
         } else {
             _blobVersionedHash = _computeBlobVersionedHash(batchDataInput.version);
@@ -731,6 +739,17 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         assembly {
             admin := sload(slot)
         }
+    }
+
+    /// @dev A batch committed on a stored blob hash is the recommit of a reverted batch. Its blob is the one
+    ///      of the reverted commit, so it must end at the same block: a different last block would change
+    ///      which blocks of that blob belong to the batch while the blob hash still matches.
+    ///      `batchDataStore[_batchIndex].blockNumber` still holds the last block of the reverted commit:
+    ///      it is written and deleted together with the stored blob hash, and revertBatch clears neither.
+    /// @param _batchIndex      The index of the batch being recommitted.
+    /// @param _lastBlockNumber The last block number given for the recommit.
+    function _checkRecommitBlockRange(uint256 _batchIndex, uint64 _lastBlockNumber) internal view {
+        require(batchDataStore[_batchIndex].blockNumber == _lastBlockNumber, "recommit must keep last block number");
     }
 
     /// @dev Internal function to pop finalized l1 messages.
