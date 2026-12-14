@@ -491,3 +491,100 @@ func TestParseBatchBlockCountBounds(t *testing.T) {
 		require.Error(t, bi.ParseBatch(batch))
 	})
 }
+
+// TestParseBatchBlockNumbers: the blocks of a batch must be consecutive and
+// start right after the parent batch.
+func TestParseBatchBlockNumbers(t *testing.T) {
+	const (
+		parentIndex = 7
+		startBlock  = 1_000
+		blockCount  = 4
+	)
+	blobsOf := func(contexts []byte) []kzg4844.Blob {
+		compressed, err := zstd.CompressBatchBytes(append(contexts, 0x00))
+		require.NoError(t, err)
+		return splitCompressedIntoBlobs(t, compressed)
+	}
+	batchOf := func(parentHeader, contexts []byte) geth.RPCRollupBatch {
+		return geth.RPCRollupBatch{
+			Version:           1,
+			ParentBatchHeader: parentHeader,
+			LastBlockNumber:   startBlock + blockCount - 1,
+			Sidecar:           eth.BlobTxSidecar{Blobs: blobsOf(contexts)},
+		}
+	}
+	v1Parent := buildV1ParentHeader(parentIndex, startBlock)
+	// blockCount blocks with a hole after the second one.
+	withGap := append(buildBlockContexts(startBlock, 2), buildBlockContexts(startBlock+3, blockCount-2)...)
+
+	t.Run("blob numbered one block early is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		err := bi.ParseBatch(batchOf(v1Parent, buildBlockContexts(startBlock-1, blockCount)))
+		require.ErrorContains(t, err, "expected 1000")
+	})
+
+	t.Run("blob numbered one block late is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		err := bi.ParseBatch(batchOf(v1Parent, buildBlockContexts(startBlock+1, blockCount)))
+		require.ErrorContains(t, err, "expected 1000")
+	})
+
+	t.Run("gap inside the blob is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		err := bi.ParseBatch(batchOf(v1Parent, withGap))
+		require.ErrorContains(t, err, "expected 1002")
+	})
+
+	t.Run("blob matching the declared range parses", func(t *testing.T) {
+		var bi BatchInfo
+		require.NoError(t, bi.ParseBatch(batchOf(v1Parent, buildBlockContexts(startBlock, blockCount))))
+		require.EqualValues(t, startBlock, bi.FirstBlockNumber())
+		require.EqualValues(t, startBlock+blockCount-1, bi.LastBlockNumber())
+	})
+
+	// A V0 parent declares no last block, so only consecutiveness is checked.
+	v0Parent := commonbatch.BatchHeaderV0{
+		BatchIndex:        parentIndex,
+		BlobVersionedHash: blob.EmptyVersionedHash,
+	}.Bytes()
+
+	t.Run("v0 parent: gap inside the blob is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		require.ErrorContains(t, bi.ParseBatch(batchOf(v0Parent, withGap)), "expected 1002")
+	})
+
+	t.Run("v0 parent: consecutive blob parses", func(t *testing.T) {
+		var bi BatchInfo
+		require.NoError(t, bi.ParseBatch(batchOf(v0Parent, buildBlockContexts(startBlock, blockCount))))
+		require.EqualValues(t, startBlock, bi.FirstBlockNumber())
+	})
+
+	// Legacy layout: block contexts in calldata behind a 2-byte count.
+	legacyBatchOf := func(parentHeader, contexts []byte) geth.RPCRollupBatch {
+		return geth.RPCRollupBatch{
+			Version:           0,
+			ParentBatchHeader: parentHeader,
+			BlockContexts:     append([]byte{0, blockCount}, contexts...),
+			Sidecar:           eth.BlobTxSidecar{Blobs: blobsOf(nil)},
+		}
+	}
+
+	t.Run("legacy layout: gap in calldata block contexts is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		require.ErrorContains(t, bi.ParseBatch(legacyBatchOf(v0Parent, withGap)), "expected 1002")
+	})
+
+	// The start comes from the parent, whatever the version of the batch itself.
+	t.Run("v0 batch on a v1 parent numbered one block early is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		err := bi.ParseBatch(legacyBatchOf(v1Parent, buildBlockContexts(startBlock-1, blockCount)))
+		require.ErrorContains(t, err, "expected 1000")
+	})
+
+	t.Run("legacy layout: consecutive block contexts parse", func(t *testing.T) {
+		var bi BatchInfo
+		require.NoError(t, bi.ParseBatch(legacyBatchOf(v0Parent, buildBlockContexts(startBlock, blockCount))))
+		require.EqualValues(t, startBlock, bi.FirstBlockNumber())
+		require.EqualValues(t, startBlock+blockCount-1, bi.LastBlockNumber())
+	})
+}

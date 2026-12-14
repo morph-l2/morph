@@ -124,12 +124,20 @@ func (bi *BatchInfo) ParseBatch(batch geth.RPCRollupBatch) error {
 		return fmt.Errorf("decompress batch bytes error:%v", err)
 	}
 
+	parentVersion, err := parentBatchHeader.Version()
+	if err != nil {
+		return fmt.Errorf("decode batch header version error:%v", err)
+	}
+	// Only a V1+ parent header declares its last block.
+	var parentBatchBlock uint64
+	if parentVersion > 0 {
+		if parentBatchBlock, err = parentBatchHeader.LastBlockNumber(); err != nil {
+			return fmt.Errorf("decode batch header lastBlockNumber error:%v", err)
+		}
+	}
+
 	var blockCount uint64
 	if batch.Version > 0 {
-		parentVersion, err := parentBatchHeader.Version()
-		if err != nil {
-			return fmt.Errorf("decode batch header version error:%v", err)
-		}
 		if parentVersion == 0 {
 			// V0 -> V1+ transition: parent header carries no LastBlockNumber,
 			// so derive blockCount from the first block context embedded at
@@ -148,10 +156,6 @@ func (bi *BatchInfo) ParseBatch(batch geth.RPCRollupBatch) error {
 			}
 			blockCount = batch.LastBlockNumber - startBlock.Number + 1
 		} else {
-			parentBatchBlock, err := parentBatchHeader.LastBlockNumber()
-			if err != nil {
-				return fmt.Errorf("decode batch header lastBlockNumber error:%v", err)
-			}
 			// Guard against uint64 underflow for malformed batches whose
 			// LastBlockNumber is below the parent's lastBlockNumber.
 			if batch.LastBlockNumber < parentBatchBlock {
@@ -206,10 +210,20 @@ func (bi *BatchInfo) ParseBatch(batch geth.RPCRollupBatch) error {
 	var txsNum uint64
 	var l1MsgNum uint64
 	blockContexts := make([]*BlockContext, int(blockCount))
+	// Blocks of a batch must be consecutive and start right after the parent
+	// batch. A V0 parent declares no last block; only then is the start taken
+	// from the first block context.
+	firstBlock := parentBatchBlock + 1
 	for i := 0; i < int(blockCount); i++ {
 		var block BlockContext
 		if err := block.Decode(rawBlockContexts[i*60 : i*60+60]); err != nil {
 			return fmt.Errorf("decode chunk block context error:%v", err)
+		}
+		if i == 0 && parentVersion == 0 {
+			firstBlock = block.Number
+		}
+		if block.Number != firstBlock+uint64(i) {
+			return fmt.Errorf("invalid batch: block %d has number %d, expected %d", i, block.Number, firstBlock+uint64(i))
 		}
 		if i == 0 {
 			bi.firstBlockNumber = block.Number
