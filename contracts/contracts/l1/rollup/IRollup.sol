@@ -25,12 +25,14 @@ interface IRollup {
 
     /// @param originTimestamp
     /// @param finalizeTimestamp
-    /// @param blockNumber
+    /// @param packedMetadata Last block number in the low 64 bits, plus the L1 message count and version
+    ///                       for batches recorded with recommit metadata.
     /// @param submitter The account responsible for the batch, or zero for permissionless submissions.
     struct BatchData {
         uint256 originTimestamp;
         uint256 finalizeTimestamp;
-        uint256 blockNumber;
+        /// @custom:oz-renamed-from blockNumber
+        uint256 packedMetadata;
         address submitter;
     }
 
@@ -187,12 +189,14 @@ interface IRollup {
     function commitBatch(BatchDataInput calldata batchDataInput) external payable;
 
     /// @notice Commit batch state when blob hash is already stored (recommit after revert without blob).
-    /// @dev Requires batchBlobVersionedHashes[nextBatchIndex] != 0. The stored blob is reused as is, so
-    ///      lastBlockNumber must equal the one of the reverted commit.
+    /// @dev Reuses the original lastBlockNumber, numL1Messages and version, even if new L1 messages
+    ///      have since become overdue. A batch already reverted at upgrade time requires a proof.
+    /// @param batchDataInput The original batch inputs with any corrected roots.
     function commitState(BatchDataInput calldata batchDataInput) external;
 
     /// @notice Commit a batch with ZKP proof for permissionless submission.
     /// @dev This function allows anyone to submit batches when the sequencer is offline or censoring.
+    ///      A stored blob hash must be reused with the same height and, when recorded, message count and version.
     ///
     /// @param batchDataInput The BatchDataInput struct
     /// @param batchHeader    The batch header for ZKP verification
@@ -204,7 +208,8 @@ interface IRollup {
     ) external;
 
     /// @notice Revert a pending batch.
-    /// @dev one can only revert unfinalized batches.
+    /// @dev Only unfinalized batches can be reverted. Each pre-upgrade batch with a stored blob hash
+    ///      needs its own authenticated header. Revert those batches individually, newest first.
     /// @param batchHeader  The header of current batch, see the encoding in comments of `commitBatch`.
     /// @param count        The number of subsequent batches to revert, including current batch.
     function revertBatch(bytes calldata batchHeader, uint256 count) external;

@@ -50,12 +50,10 @@ contract L1MessageBaseTest is CommonTest {
     uint256 internal constant ROLLUP_DELAY_PERIOD_SLOT = 172;
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
 
-    /// @dev Plants what a reverted batch leaves in storage, so commitState/commitBatchWithProof can recommit it in
-    ///      tests: batchBlobVersionedHashes[batchIndex] and the last block number in batchDataStore[batchIndex].
-    function _setStoredBlobHash(uint256 batchIndex, uint64 lastBlockNumber) internal {
+    /// @dev Before recommit metadata was added, this slot contained only the uint64 height.
+    function _setLegacyStoredBlobHash(uint256 batchIndex, uint64 lastBlockNumber) internal {
         bytes32 slot = keccak256(abi.encode(batchIndex, BATCH_BLOB_VERSIONED_HASHES_SLOT));
         hevm.store(address(rollup), slot, ZERO_VERSIONED_HASH);
-        // BatchData.blockNumber is the third field of batchDataStore[batchIndex].
         bytes32 batchDataBase = keccak256(abi.encode(batchIndex, BATCH_DATA_STORE_SLOT));
         hevm.store(address(rollup), bytes32(uint256(batchDataBase) + 2), bytes32(uint256(lastBlockNumber)));
     }
