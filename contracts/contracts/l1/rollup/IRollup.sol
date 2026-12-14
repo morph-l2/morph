@@ -132,6 +132,9 @@ interface IRollup {
     /// @param startBatchIndex The first batch index whose per-batch data is kept in the ring.
     event BatchRingStarted(uint256 indexed startBatchIndex);
 
+    /// @notice A commit has doubled the ring. More than one doubling may occur at legacy cutover.
+    event BatchRingExpanded(uint256 oldSize, uint256 newSize, uint256 indexed batchIndex);
+
     /// @notice Emitted when the state of Challenge is updated.
     /// @param batchIndex       The index of the batch.
     /// @param challenger       The address of challenger.

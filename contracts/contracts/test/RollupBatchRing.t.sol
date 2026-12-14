@@ -27,7 +27,8 @@ abstract contract RollupBatchRingBase is L1MessageBaseTest {
     RingTestCheats internal constant cheats = RingTestCheats(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     /// @dev Number of reusable per-batch storage entries.
-    uint256 internal constant RING = BATCH_RING_SIZE;
+    uint256 internal constant RING = INITIAL_RING_SIZE;
+    uint256 internal constant MAX_RING = 16384;
     /// @dev Legacy committed state roots, used by the batches below batchRingStartIndex.
     uint256 internal constant LEGACY_COMMITTED_STATE_ROOTS_SLOT = 171;
     bytes32 internal constant WITHDRAWAL_ROOT = bytes32(uint256(3));
@@ -282,8 +283,8 @@ abstract contract RollupBatchRingBase is L1MessageBaseTest {
 contract RollupBatchRingTest is RollupBatchRingBase {
     function test_initialize_startsTheRingAtTheFirstBatch() public {
         assertEq(rollup.batchRingStartIndex(), 1);
-        assertEq(rollup.BATCH_RING_SIZE(), 4096);
-        assertEq(RING, rollup.BATCH_RING_SIZE());
+        assertEq(rollup.BATCH_RING_SIZE(), MAX_RING);
+        assertEq(rollup.currentRingSize(), 1024);
         assertEq(rollup.highestRevertedBatchIndex(), 0);
     }
 
@@ -325,39 +326,118 @@ contract RollupBatchRingTest is RollupBatchRingBase {
                                 Capacity
     //////////////////////////////////////////////////////////////*/
 
-    function test_commitBatch_revertsWhenEveryEntryIsStillNeeded() public {
-        // Entries of the last finalized batch (genesis) and of batches 1..RING-1 are all still needed.
-        _fill(1, RING - 1, false);
+    function test_growth_preservesEveryLiveEntryAcrossFourUnalignedDoublings() public {
+        // Start after the base ring has wrapped. Advance the parent between doublings so
+        // none of the four growth phases can be inferred from the others.
+        uint256 parent = RING + 5;
+        _commitAndFinalize(1, parent);
+        for (uint256 n = RING; n < MAX_RING; n *= 2) {
+            uint256 k = parent + n;
+            _fill(rollup.lastCommittedBatchIndex() + 1, k - 1, false);
+            assertEq(rollup.currentRingSize(), n);
+            uint256 parentDeadline = _deadlineOf(parent);
+            uint256 before = _deadlineOf(k - 2);
+            _challenge(uint64(k - 1));
+            hevm.expectEmit(true, false, false, true);
+            emit IRollup.BatchRingExpanded(n, n * 2, k);
+            _commit(k);
+            assertEq(rollup.currentRingSize(), n * 2);
+            assertEq(_deadlineOf(parent), parentDeadline);
+            assertEq(_deadlineOf(k - 2), before + proofWindow);
+            assertEq(_deadlineOf(k - 1), before);
+            assertEq(_deadlineOf(k), block.timestamp + finalizationPeriodSeconds + proofWindow);
+            _cancelChallenge();
 
+            // Undo the expansion-triggering batch and its parent. Recommit must find both
+            // blobs at their original addresses without shrinking or replaying growth.
+            _revertFrom(k - 1);
+            assertEq(rollup.currentRingSize(), n * 2);
+            for (uint256 i = k - 1; i <= k; i++) {
+                _assertNoBatchData(i);
+                assertEq(rollup.batchBlobVersionedHashes(i), _blobHash(i));
+                _commitState(i, bytes32(i + 100000));
+                assertEq(_deadlineOf(i), block.timestamp + finalizationPeriodSeconds);
+            }
+            _checkLiveRange(parent, k);
+            for (uint256 j = 0; j < n / RING; j++) _finalize(++parent);
+        }
+
+        // Fill all banks, then reuse the oldest physical slot after one finalization.
+        uint256 end = parent + MAX_RING - 1;
+        _fill(rollup.lastCommittedBatchIndex() + 1, end, false);
+        _checkLiveRange(parent, end);
+        _finalize(parent + 1);
+        _commit(end + 1);
+        _assertNoBatchData(parent);
+        _checkLiveRange(parent + 1, end + 1);
+    }
+
+    function _checkLiveRange(uint256 first, uint256 last) private {
+        // Compare to per-index bookkeeping, never to a copy of the contract's slot formula.
+        // Tens of thousands of separate view calls exceed the single Forge test gas budget.
+        cheats.pauseGasMetering();
+        for (uint256 i = first; i <= last; i++) {
+            uint256 mark = _memoryMark();
+            _assertBatchData(i);
+            _releaseMemory(mark);
+        }
+        cheats.resumeGasMetering();
+    }
+
+    function test_growth_failedProofRevertsExpansionAndRetryGrowsOnce() public {
+        _fill(1, RING - 1, false);
+        _setupDelayAndWarpForProof();
+        _mockVerifierForProof();
         IRollup.BatchDataInput memory input = _input(RING, _root(RING));
+        bytes memory header = _buildHeader(RING, _root(RING));
         _setBlobHash(_blobHash(RING));
+        hevm.prank(bob);
+        hevm.expectRevert("Invalid batch proof");
+        rollup.commitBatchWithProof(input, header, hex"");
+        assertEq(rollup.currentRingSize(), RING);
+        assertEq(rollup.lastCommittedBatchIndex(), RING - 1);
+        _assertBatchData(RING - 1);
+        _setBlobHash(_blobHash(RING));
+        hevm.prank(bob);
+        rollup.commitBatchWithProof(input, header, hex"deadbeef");
+        assertEq(rollup.currentRingSize(), RING * 2);
+        assertEq(_deadlineOf(RING), block.timestamp);
+        _assertBatchData(RING - 1);
+    }
+
+    function test_commitBatch_revertsWhenEveryEntryIsStillNeeded() public {
+        // Entries of the last finalized batch (genesis) and of batches 1..MAX_RING-1 are all still needed.
+        _fill(1, MAX_RING - 1, false);
+
+        IRollup.BatchDataInput memory input = _input(MAX_RING, _root(MAX_RING));
+        _setBlobHash(_blobHash(MAX_RING));
         hevm.prank(alice);
         hevm.expectRevert("batch ring full");
         rollup.commitBatch(input);
 
         // Reverting batches releases nothing for good: they have to be committed again one by one,
         // with the blobs they were first committed with.
-        _revertFrom(RING - 3);
-        for (uint256 i = RING - 3; i < RING; i++) {
+        _revertFrom(MAX_RING - 3);
+        for (uint256 i = MAX_RING - 3; i < MAX_RING; i++) {
             _commitState(i, bytes32(uint256(0xa000) + i));
         }
-        input = _input(RING, _root(RING));
-        _setBlobHash(_blobHash(RING));
+        input = _input(MAX_RING, _root(MAX_RING));
+        _setBlobHash(_blobHash(MAX_RING));
         hevm.prank(alice);
         hevm.expectRevert("batch ring full");
         rollup.commitBatch(input);
 
         // Finalizing one batch releases one entry.
         _finalize(1);
-        _commit(RING);
+        _commit(MAX_RING);
     }
 
     function test_commitBatch_capacityFollowsTheLastFinalizedBatch() public {
         _commitAndFinalize(1, 5);
-        uint256 last = 5 + RING - 1;
+        uint256 last = 5 + MAX_RING - 1;
         _fill(6, last, false);
 
-        // Every entry now describes a different batch: the last finalized one and RING - 1 unfinalized ones.
+        // Every entry now describes a different batch: the last finalized one and MAX_RING - 1 unfinalized ones.
         _assertBatchData(5);
         _assertBatchData(6);
         _assertBatchData(last);
@@ -378,13 +458,13 @@ contract RollupBatchRingTest is RollupBatchRingBase {
     }
 
     function test_commitBatchWithProof_fullRing_goesThroughOnceAnyoneFinalizesABatch() public {
-        _fill(1, RING - 1, false);
+        _fill(1, MAX_RING - 1, false);
         _setupDelayAndWarpForProof();
         _mockVerifierForProof();
 
-        IRollup.BatchDataInput memory input = _input(RING, _root(RING));
-        bytes memory header = _buildHeader(RING, _root(RING));
-        _setBlobHash(_blobHash(RING));
+        IRollup.BatchDataInput memory input = _input(MAX_RING, _root(MAX_RING));
+        bytes memory header = _buildHeader(MAX_RING, _root(MAX_RING));
+        _setBlobHash(_blobHash(MAX_RING));
         hevm.prank(bob);
         hevm.expectRevert("batch ring full");
         rollup.commitBatchWithProof(input, header, hex"deadbeef");
@@ -397,10 +477,10 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         rollup.finalizeBatch(_headerOf(1));
         assertEq(rollup.lastFinalizedBatchIndex(), 1);
 
-        _setBlobHash(_blobHash(RING));
+        _setBlobHash(_blobHash(MAX_RING));
         hevm.prank(bob);
         rollup.commitBatchWithProof(input, header, hex"deadbeef");
-        _track(RING, _root(RING));
+        _track(MAX_RING, _root(MAX_RING));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -577,13 +657,13 @@ contract RollupBatchRingTest is RollupBatchRingBase {
     }
 
     function test_challengeState_handlesAFullRing() public {
-        _checkChallengeWrites(RING - 1);
+        _checkChallengeWrites(MAX_RING - 1);
 
         // The owner must roll back the newest suffix first, keeping every blob for recommit.
         hevm.prank(multisig);
         hevm.expectRevert("reverting must start from the ending");
         rollup.revertBatch(_headerOf(1), 128);
-        uint256 last = RING - 1;
+        uint256 last = MAX_RING - 1;
         while (last > 0) {
             uint256 first = last > 128 ? last - 127 : 1;
             _revertFrom(first);
@@ -591,7 +671,7 @@ contract RollupBatchRingTest is RollupBatchRingBase {
             _assertNoBatchData(last);
             assertEq(rollup.batchBlobVersionedHashes(first), _blobHash(first));
             assertEq(rollup.batchBlobVersionedHashes(last), _blobHash(last));
-            assertEq(rollup.highestRevertedBatchIndex(), RING - 1);
+            assertEq(rollup.highestRevertedBatchIndex(), MAX_RING - 1);
             last = first - 1;
         }
         assertFalse(rollup.inChallenge());
@@ -1102,10 +1182,22 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         }
     }
 
-    function test_initialize5_revertsWhileTooManyBatchesAwaitFinalization() public {
-        _fill(1, RING - 1, false);
+    function test_initialize5_firstRingWriteGrowsOnlyWhenNeeded() public {
+        _fill(1, RING - 2, false);
+        _startRing();
+        _commit(RING - 1);
+        assertEq(rollup.currentRingSize(), RING);
+        _commit(RING);
+        assertEq(rollup.currentRingSize(), 2 * RING);
+        _assertBatchData(RING - 2);
+        _assertBatchData(RING - 1);
+        _assertBatchData(RING);
+    }
 
-        // With RING - 1 unfinalized batches the first batch in the ring could not be committed:
+    function test_initialize5_revertsWhileTooManyBatchesAwaitFinalization() public {
+        _fill(1, MAX_RING - 1, false);
+
+        // With MAX_RING - 1 unfinalized batches the first batch in the ring could not be committed:
         // starting the ring would stop every commit until a batch is finalized.
         Rollup nextImplementation = new Rollup(layer2ChainID);
         hevm.prank(multisig);
@@ -1120,9 +1212,11 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         // One finalized batch makes room for it.
         _finalize(1);
         _startRing();
-        assertEq(rollup.batchRingStartIndex(), RING);
-        _commit(RING);
-        _assertBatchData(RING);
+        assertEq(rollup.batchRingStartIndex(), MAX_RING);
+        assertEq(rollup.currentRingSize(), RING);
+        _commit(MAX_RING);
+        assertEq(rollup.currentRingSize(), MAX_RING);
+        _assertBatchData(MAX_RING);
     }
 
     function test_initialize5_runsOnce() public {

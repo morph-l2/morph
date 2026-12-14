@@ -370,7 +370,7 @@ task("upgradeRollupBatchRing")
         }
 
         // Rollup.BATCH_RING_SIZE. Checked against the new implementation once it is deployed.
-        const batchRingSize = 4096
+        const batchRingSize = 16384 // Hard limit, not the current size: the first commit can grow the ring.
         // Storage slot of batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex.
         const batchRingStateSlot = 175
 
@@ -378,11 +378,10 @@ task("upgradeRollupBatchRing")
         const proxyAdmin = ProxyAdminFactory.attach(taskArgs.proxyadminaddr)
         const RollupFactory = await hre.ethers.getContractFactory("Rollup")
         const rollup = await hre.ethers.getContractAt("Rollup", taskArgs.rollupproxyaddr)
-        const layer2ChainID = await rollup.LAYER_2_CHAIN_ID()
-
         // Every preflight check reads the state of one block. Read at different blocks, a batch that
         // is committed in between would be taken for a reverted batch that awaits its recommit.
         const preflight = { blockTag: await hre.ethers.provider.getBlockNumber() }
+        const layer2ChainID = await rollup.LAYER_2_CHAIN_ID(preflight)
 
         // Read from storage: an implementation that predates the ring has no batchRingStartIndex
         // getter, and a failed call could not be told apart from a failed request.
@@ -469,9 +468,10 @@ task("upgradeRollupBatchRing")
                 `Rollup L2 chain ID verification failed: expected=${layer2ChainID} actual=${configuredChainID}`
             )
         }
+        const currentSize = await rollup.currentRingSize()
         console.log(
             `upgrade Rollup and start the batch ring ${rec.status === 1}; ` +
-                `ringStart=${configuredRingStart} ringSize=${ringSize} finalized=${lastFinalized} ` +
+                `ringStart=${configuredRingStart} ringSize=${currentSize} maxRingSize=${ringSize} finalized=${lastFinalized} ` +
                 `l2ChainID=${configuredChainID}`
         )
     })

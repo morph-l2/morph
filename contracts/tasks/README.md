@@ -63,6 +63,20 @@ should confirm it by hand.
 
 A new deployment starts the ring in `initialize` and does not need this task.
 
+`BATCH_RING_SIZE()` is the **hard limit** (16,384 entries including the last
+finalized parent), not the number of currently allocated entries. `currentRingSize()`
+is zero before activation and starts at 1,024. A commit that would overwrite live
+data grows the ring automatically to 2,048, 4,096, 8,192 or 16,384, emitting
+`BatchRingExpanded` per doubling. The first write after a legacy cutover may grow
+several times. Do not suppress that commit at an intermediate boundary. At most
+16,382 legacy batches can be pending at upgrade, leaving room for the first write.
+
+Use the Rollup-specific Hardhat build (optimizer runs 200) and verify the runtime
+size before deployment. Never apply this implementation directly to a proxy with
+an active fixed-size ring. Its previous slot routing is not interchangeable with
+this one. Verify the ProxyAdmin owner and the legacy deadlines before the cutover;
+the task does not migrate an active ring or scan historical timestamps.
+
 For a new deployment, the `register` task reads `batchSubmitterAddresses` from
 the selected deployment configuration and does not require operator private
 keys. The owner authorizes each configured work or backup submitter and calls

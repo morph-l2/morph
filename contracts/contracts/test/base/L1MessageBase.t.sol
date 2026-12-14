@@ -51,7 +51,7 @@ contract L1MessageBaseTest is CommonTest {
     // batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex (next 8 bytes).
     uint256 internal constant BATCH_RING_STATE_SLOT = 175;
     uint256 internal constant BATCH_RING_SLOT = 176;
-    uint256 internal constant BATCH_RING_SIZE = 4096;
+    uint256 internal constant INITIAL_RING_SIZE = 1024;
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
 
     /// @dev Puts the rollup in the state left by committing `batchIndex` without a blob and reverting it,
@@ -60,8 +60,9 @@ contract L1MessageBaseTest is CommonTest {
         uint256 ringState = uint256(hevm.load(address(rollup), bytes32(BATCH_RING_STATE_SLOT)));
         uint256 ringStart = uint64(ringState);
         if (ringStart != 0 && batchIndex >= ringStart) {
-            // BatchRingEntry.blobVersionedHash is the sixth slot of the entry.
-            bytes32 entry = keccak256(abi.encode(batchIndex % BATCH_RING_SIZE, BATCH_RING_SLOT));
+            // This fixture only seeds an unexpanded ring. Growth tests retain actual committed blobs.
+            require(rollup.currentRingSize() == INITIAL_RING_SIZE, "fixture needs initial ring");
+            bytes32 entry = keccak256(abi.encode(batchIndex % INITIAL_RING_SIZE, BATCH_RING_SLOT));
             hevm.store(address(rollup), bytes32(uint256(entry) + 5), ZERO_VERSIONED_HASH);
         } else {
             bytes32 legacySlot = keccak256(abi.encode(batchIndex, BATCH_BLOB_VERSIONED_HASHES_SLOT));
@@ -69,7 +70,7 @@ contract L1MessageBaseTest is CommonTest {
         }
 
         // revertBatch records the highest batch index it has reverted.
-        ringState = (ringState & type(uint64).max) | (batchIndex << 64);
+        ringState = (ringState & ~(uint256(type(uint64).max) << 64)) | (uint256(uint64(batchIndex)) << 64);
         hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(ringState));
     }
 

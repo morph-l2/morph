@@ -29,12 +29,9 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     bytes32 private constant EIP1967_PROXY_ADMIN_SLOT =
         0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
 
-    /// @notice The number of entries in the per-batch storage ring.
-    /// @dev Batch `i` uses entry `i % BATCH_RING_SIZE`, so committing a batch overwrites the entry of the
-    ///      batch committed `BATCH_RING_SIZE` batches earlier instead of occupying new storage slots.
-    ///      At most `BATCH_RING_SIZE - 1` batches can therefore await finalization at the same time.
-    ///      Changing the size remaps every entry and needs a new cutover.
-    uint256 public constant BATCH_RING_SIZE = 4096;
+    /// @notice Hard capacity including the last finalized parent. See currentRingSize for the active size.
+    uint256 public constant BATCH_RING_SIZE = 16384;
+    uint16 private constant INITIAL_RING_SIZE = 1024;
 
     /// @dev Bound both absolute deadlines at commit and lifetime challenge delay. Their sum then
     ///      fits in 129 bits, even for a non-target batch whose deadline is decoded only later.
@@ -150,8 +147,13 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev A reverted batch keeps its blob versioned hash in storage until it is committed again.
     uint64 public highestRevertedBatchIndex;
 
-    /// @dev Per-batch data of the batches from `batchRingStartIndex` on, keyed by
-    ///      `batchIndex % BATCH_RING_SIZE`. Entries are overwritten by later batches and never cleared.
+    /// @notice Zero before activation, then doubles from 1024 to 16384. Never shrinks on rollback.
+    uint16 public currentRingSize;
+
+    /// @dev Four 16-bit growth phases, newest in the low bits. Packed with the indices in slot 175.
+    uint64 private _ringPhases;
+
+    /// @dev Per-batch data from `batchRingStartIndex` on, keyed by `_ringIndex`.
     mapping(uint256 ringIndex => BatchRingEntry) private _batchRing;
 
     /// @dev Sum of proof windows at challenge start, including cancelled challenges. Starts at zero
@@ -892,7 +894,43 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev Keeps the per-batch data of every batch from `startBatchIndex` on in the storage ring.
     function _startBatchRing(uint256 startBatchIndex) private {
         batchRingStartIndex = uint64(startBatchIndex);
+        currentRingSize = INITIAL_RING_SIZE;
         emit BatchRingStarted(startBatchIndex);
+    }
+
+    /// @dev Each doubling at K preserves [K-N,K) and routes [K,K+N) to the new N slots.
+    ///      Store K modulo 2N; even if K itself is reverted, its phase remains in force.
+    ///      Only the first ring commit after a large legacy backlog can skip several levels.
+    function _ensureRingCapacity(uint256 batchIndex) private {
+        uint256 pending = batchIndex - lastFinalizedBatchIndex;
+        require(pending < BATCH_RING_SIZE, "batch ring full");
+        uint256 size = currentRingSize;
+        if (pending < size) return;
+        require(size != 0, "ring not initialized");
+        uint64 phases = _ringPhases;
+        while (pending >= size) {
+            uint256 next = size << 1;
+            phases = (phases << 16) | uint64(batchIndex % next);
+            emit BatchRingExpanded(size, next, batchIndex);
+            size = next;
+        }
+        _ringPhases = phases;
+        currentRingSize = uint16(size);
+    }
+
+    /// @dev Resolve at most four levels, newest first. At each level the low half of the
+    ///      phase-relative period selects the newly allocated bank; the rest use the old routing.
+    function _ringIndex(uint256 batchIndex) private view returns (uint256) {
+        uint256 phases = _ringPhases;
+        for (uint256 n = currentRingSize >> 1; n >= INITIAL_RING_SIZE; n >>= 1) {
+            // N is a power of two dividing 2^256. Wrapping subtraction followed by the N bit
+            // test is equivalent to (batchIndex - phase) mod (2*N) < N, including before K.
+            unchecked {
+                if (((batchIndex - uint16(phases)) & n) == 0) return n + (batchIndex % n);
+            }
+            phases >>= 16;
+        }
+        return batchIndex % INITIAL_RING_SIZE;
     }
 
     /// @dev Whether the per-batch data of `batchIndex` is kept in the storage ring rather than in the
@@ -947,7 +985,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev Same as `_batchData(uint256)` for callers that have already loaded `batchRingStartIndex`.
     function _batchData(uint256 batchIndex, uint256 ringStart) private view returns (BatchData storage) {
         if (_inBatchRing(batchIndex, ringStart)) {
-            return _batchRing[batchIndex % BATCH_RING_SIZE].data;
+            return _batchRing[_ringIndex(batchIndex)].data;
         }
         return _legacyBatchDataStore[batchIndex];
     }
@@ -955,7 +993,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev The post state root stored for `batchIndex`.
     function _committedStateRoot(uint256 batchIndex) private view returns (bytes32) {
         if (_inBatchRing(batchIndex, batchRingStartIndex)) {
-            return _batchRing[batchIndex % BATCH_RING_SIZE].committedStateRoot;
+            return _batchRing[_ringIndex(batchIndex)].committedStateRoot;
         }
         return _legacyCommittedStateRoots[batchIndex];
     }
@@ -978,7 +1016,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         if (batchIndex > _lastStored || batchIndex < lastFinalizedBatchIndex) {
             return bytes32(0);
         }
-        return _batchRing[batchIndex % BATCH_RING_SIZE].blobVersionedHash;
+        return _batchRing[_ringIndex(batchIndex)].blobVersionedHash;
     }
 
     /// @dev Stores the per-batch data of a newly committed batch.
@@ -989,11 +1027,8 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         BatchData memory data
     ) private {
         if (_inBatchRing(batchIndex, batchRingStartIndex)) {
-            // The entry was last used by batch `batchIndex - BATCH_RING_SIZE`. It can only be overwritten
-            // once that batch is older than the last finalized batch, whose data is still read by the
-            // next commit.
-            require(batchIndex - lastFinalizedBatchIndex < BATCH_RING_SIZE, "batch ring full");
-            BatchRingEntry storage _entry = _batchRing[batchIndex % BATCH_RING_SIZE];
+            _ensureRingCapacity(batchIndex);
+            BatchRingEntry storage _entry = _batchRing[_ringIndex(batchIndex)];
             _entry.data = data;
             _entry.committedStateRoot = stateRoot;
             _entry.blobVersionedHash = blobVersionedHash;

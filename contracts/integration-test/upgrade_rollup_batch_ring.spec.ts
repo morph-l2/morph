@@ -282,13 +282,13 @@ describe("upgradeRollupBatchRing", () => {
         const [owner] = await ethers.getSigners()
         const deployment = await deployRollupBeforeTheRing()
         const proxyAdmin = await ethers.getContractAt("ProxyAdmin", deployment.proxyAdminAddress)
-        // 4095 unfinalized batches: the first batch in the ring could not be committed.
-        await setUintStorage(deployment.rollupProxyAddress, lastCommittedBatchIndexSlot, 5 + 4095)
+        // 16383 unfinalized batches: the first batch in the ring could not be committed.
+        await setUintStorage(deployment.rollupProxyAddress, lastCommittedBatchIndexSlot, 5 + 16383)
         const nonceBefore = await owner.getTransactionCount()
 
         const failure = await runAndCatch(deployment)
 
-        expect(failure?.message).to.contain("Rollup has 4095 unfinalized batches, the ring holds 4095")
+        expect(failure?.message).to.contain("Rollup has 16383 unfinalized batches, the ring holds 16383")
         expect(await owner.getTransactionCount()).to.equal(nonceBefore)
         expect(await proxyAdmin.getProxyImplementation(deployment.rollupProxyAddress)).to.equal(
             deployment.rollupImplementationAddress
@@ -297,7 +297,7 @@ describe("upgradeRollupBatchRing", () => {
 
     it("accepts a Rollup with one unfinalized batch less than the ring holds", async () => {
         const deployment = await deployRollupBeforeTheRing()
-        await setUintStorage(deployment.rollupProxyAddress, lastCommittedBatchIndexSlot, 5 + 4094)
+        await setUintStorage(deployment.rollupProxyAddress, lastCommittedBatchIndexSlot, 5 + 16382)
 
         await run("upgradeRollupBatchRing", {
             proxyadminaddr: deployment.proxyAdminAddress,
@@ -305,7 +305,9 @@ describe("upgradeRollupBatchRing", () => {
         })
 
         const rollup = await ethers.getContractAt("Rollup", deployment.rollupProxyAddress)
-        expect(await rollup.batchRingStartIndex()).to.equal(5 + 4094 + 1)
+        expect(await rollup.batchRingStartIndex()).to.equal(5 + 16382 + 1)
+        expect(await rollup.currentRingSize()).to.equal(1024)
+        expect(await rollup.BATCH_RING_SIZE()).to.equal(16384)
     })
 })
 
