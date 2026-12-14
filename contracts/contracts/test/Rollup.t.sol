@@ -1704,6 +1704,115 @@ contract RollupCommitStateTest is L1MessageBaseTest {
         rollup.commitBatchWithProof(input, header, hex"deadbeef");
         assertEq(rollup.committedBatches(2), keccak256(header));
     }
+
+    function test_recommit_reverts_when_lastBlockNumber_equals_or_below_parent_and_proof_v0_after_v1() public {
+        IRollup.BatchDataInput memory input = _revertedBatch(0);
+
+        input.lastBlockNumber = 100;
+        _expectBothRecommitsToFail(input, "recommit must keep last block number");
+
+        input.lastBlockNumber = 99;
+        _expectBothRecommitsToFail(input, "recommit must keep last block number");
+
+        input.lastBlockNumber = 0;
+        _expectBothRecommitsToFail(input, "recommit must keep last block number");
+
+        input.lastBlockNumber = 200;
+        input.version = 0;
+        _expectBothRecommitsToFail(input, "v0 batch after v1+ parent");
+    }
+
+    function test_recommit_rejects_cross_batch_block_range_after_multi_batch_revert() public {
+        bytes memory genesis = _genesisBatchHeader();
+        hevm.prank(multisig);
+        rollup.importGenesisBatch(genesis);
+
+        IRollup.BatchDataInput memory first = _batchInput(1, genesis, 100, stateRoot, ROOT_BATCH_1);
+        hevm.prank(alice);
+        rollup.commitBatch(first);
+        bytes memory header1 = _batchHeader(1, 0, first);
+
+        IRollup.BatchDataInput memory second = _batchInput(1, header1, 200, ROOT_BATCH_1, ROOT_BATCH_2);
+        hevm.prank(alice);
+        rollup.commitBatch(second);
+
+        hevm.prank(multisig);
+        rollup.revertBatch(header1, 2);
+
+        first.lastBlockNumber = 200;
+        hevm.prank(alice);
+        hevm.expectRevert("recommit must keep last block number");
+        rollup.commitState(first);
+
+        first.lastBlockNumber = 100;
+        hevm.prank(alice);
+        rollup.commitState(first);
+
+        second.lastBlockNumber = 100;
+        _expectBothRecommitsToFail(second, "recommit must keep last block number");
+    }
+
+    function test_commitState_multiple_revert_recommit_cycles_preserve_pinned_metadata() public {
+        _enqueueMessages(2);
+        IRollup.BatchDataInput memory input = _revertedBatch(1);
+
+        input.postStateRoot = ROOT_CORRECTED;
+        hevm.prank(alice);
+        rollup.commitState(input);
+        bytes memory headerCycle1 = _batchHeader(2, 0, input);
+        assertEq(rollup.committedBatches(2), keccak256(headerCycle1));
+
+        hevm.prank(multisig);
+        rollup.revertBatch(headerCycle1, 1);
+
+        input.lastBlockNumber = 150;
+        _expectBothRecommitsToFail(input, "recommit must keep last block number");
+        input.lastBlockNumber = 200;
+        input.numL1Messages = 2;
+        _expectBothRecommitsToFail(input, "recommit must keep L1 msg count");
+        input.numL1Messages = 1;
+        input.version = 2;
+        _expectBothRecommitsToFail(input, "recommit must keep batch version");
+
+        input.version = 1;
+        input.withdrawalRoot = bytes32(uint256(0x99));
+        hevm.prank(alice);
+        rollup.commitState(input);
+        assertEq(rollup.committedBatches(2), keccak256(_batchHeader(2, 0, input)));
+    }
+
+    function test_revertBatch_recovers_legacy_v2_metadata_from_authenticated_header() public {
+        _enqueueMessages(2);
+        IRollup.BatchDataInput memory input = _batchInput(2, _commitFirstBatch(), 200, ROOT_BATCH_1, ROOT_BATCH_2);
+        input.numL1Messages = 1;
+
+        bytes32[] memory hashes = new bytes32[](1);
+        hashes[0] = ZERO_VERSIONED_HASH;
+        BlobCheatcodes(address(hevm)).blobhashes(hashes);
+        hevm.prank(alice);
+        rollup.commitBatch(input);
+        BlobCheatcodes(address(hevm)).blobhashes(new bytes32[](0));
+
+        bytes32 expectedAggHash = keccak256(abi.encodePacked(hashes));
+        bytes memory header = _batchHeader(2, 0, input);
+
+        bytes32 batchDataBase = keccak256(abi.encode(uint256(2), BATCH_DATA_STORE_SLOT));
+        hevm.store(address(rollup), bytes32(uint256(batchDataBase) + 2), bytes32(uint256(200)));
+        assertEq(rollup.batchBlobVersionedHashes(2), expectedAggHash);
+
+        hevm.prank(multisig);
+        rollup.revertBatch(header, 1);
+
+        input.version = 1;
+        _expectBothRecommitsToFail(input, "recommit must keep batch version");
+        input.version = 2;
+        input.numL1Messages = 2;
+        _expectBothRecommitsToFail(input, "recommit must keep L1 msg count");
+        input.numL1Messages = 1;
+        hevm.prank(alice);
+        rollup.commitState(input);
+        assertEq(rollup.committedBatches(2), keccak256(header));
+    }
 }
 
 contract RollupSubmitterUpgradeTest is L1MessageBaseTest {
