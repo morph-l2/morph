@@ -126,9 +126,10 @@ func (c *ChainlinkPriceFeed) GetTokenPrice(ctx context.Context, tokenID uint16) 
 }
 
 // GetBatchTokenPrices returns token prices in USD for multiple tokens. Tokens with no
-// configured feed are omitted rather than failing the batch, so that a mapping which
-// covers only part of the requested set still contributes what it can and the caller
-// can source the rest elsewhere.
+// configured feed, and tokens whose feed cannot be read or fails validation, are
+// omitted rather than failing the batch, so that the feed still contributes what it
+// can and the caller can source the rest elsewhere. An unusable ETH/USD price fails
+// the whole batch, because no ratio can be computed without it.
 func (c *ChainlinkPriceFeed) GetBatchTokenPrices(ctx context.Context, tokenIDs []uint16) (map[uint16]*TokenPrice, error) {
 	c.mu.RLock()
 	mapped := make(map[uint16]common.Address, len(tokenIDs))
@@ -157,7 +158,11 @@ func (c *ChainlinkPriceFeed) GetBatchTokenPrices(ctx context.Context, tokenIDs [
 
 		tokenPrice, err := c.fetchFeedPrice(ctx, feedAddress)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch token price from Chainlink for token %d: %w", tokenID, err)
+			c.log.Warn("Failed to fetch token price from Chainlink, skipping",
+				"token_id", tokenID,
+				"feed", feedAddress.Hex(),
+				"error", err)
+			continue
 		}
 
 		prices[tokenID] = &TokenPrice{

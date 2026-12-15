@@ -127,10 +127,23 @@ func (d *Derivation) rewindAndReset(rewindToL1Height uint64) {
 
 	d.db.DeleteDerivationL1BlocksFrom(rewindToL1Height)
 
+	var cursor uint64
 	if rewindToL1Height > 0 {
-		d.db.WriteLatestDerivationL1Height(rewindToL1Height - 1)
+		cursor = rewindToL1Height - 1
+	}
+	// Batch records describe batches the cursor has passed, so the ones at or
+	// above the rewind point go with it; re-derivation records them again.
+	// Dropped in the same write as the cursor: a crash in between must not
+	// leave the cursor ahead of a batch that has no record.
+	batches := d.db.ReadDerivationBatches()
+	kept := len(batches)
+	for kept > 0 && batches[kept-1].L1BlockNumber >= rewindToL1Height {
+		kept--
+	}
+	if kept < len(batches) {
+		d.db.WriteDerivationProgress(cursor, batches[:kept])
 	} else {
-		d.db.WriteLatestDerivationL1Height(0)
+		d.db.WriteLatestDerivationL1Height(cursor)
 	}
 
 	if d.tagAdvancer != nil {
