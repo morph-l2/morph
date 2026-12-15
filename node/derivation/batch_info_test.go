@@ -477,6 +477,19 @@ func TestParseBatchBlockCountBounds(t *testing.T) {
 		require.ErrorContains(t, bi.ParseBatch(batch), "zero block count")
 	})
 
+	// A V0 batch declares no range and the current ABI carries no block
+	// contexts in calldata, so it has no blocks.
+	t.Run("v0 batch without calldata block contexts is rejected", func(t *testing.T) {
+		batch := geth.RPCRollupBatch{
+			Version:           0,
+			ParentBatchHeader: parentHeader,
+			LastBlockNumber:   startBlock,
+			Sidecar:           eth.BlobTxSidecar{Blobs: blobs},
+		}
+		var bi BatchInfo
+		require.ErrorContains(t, bi.ParseBatch(batch), "zero block count")
+	})
+
 	t.Run("overflowing block count is rejected", func(t *testing.T) {
 		batch := geth.RPCRollupBatch{
 			Version:           1,
@@ -492,8 +505,8 @@ func TestParseBatchBlockCountBounds(t *testing.T) {
 	})
 }
 
-// TestParseBatchBlockNumbers: the blocks of a batch must be consecutive and
-// start right after the parent batch.
+// TestParseBatchBlockNumbers: the blocks in the blob of a V1+ batch must be
+// exactly the range the batch declares.
 func TestParseBatchBlockNumbers(t *testing.T) {
 	const (
 		parentIndex = 7
@@ -542,7 +555,8 @@ func TestParseBatchBlockNumbers(t *testing.T) {
 		require.EqualValues(t, startBlock+blockCount-1, bi.LastBlockNumber())
 	})
 
-	// A V0 parent declares no last block, so only consecutiveness is checked.
+	// A V0 parent declares no last block: the range starts at the first block
+	// in the blob, so only consecutiveness is checked.
 	v0Parent := commonbatch.BatchHeaderV0{
 		BatchIndex:        parentIndex,
 		BlobVersionedHash: blob.EmptyVersionedHash,
@@ -557,34 +571,5 @@ func TestParseBatchBlockNumbers(t *testing.T) {
 		var bi BatchInfo
 		require.NoError(t, bi.ParseBatch(batchOf(v0Parent, buildBlockContexts(startBlock, blockCount))))
 		require.EqualValues(t, startBlock, bi.FirstBlockNumber())
-	})
-
-	// Legacy layout: block contexts in calldata behind a 2-byte count.
-	legacyBatchOf := func(parentHeader, contexts []byte) geth.RPCRollupBatch {
-		return geth.RPCRollupBatch{
-			Version:           0,
-			ParentBatchHeader: parentHeader,
-			BlockContexts:     append([]byte{0, blockCount}, contexts...),
-			Sidecar:           eth.BlobTxSidecar{Blobs: blobsOf(nil)},
-		}
-	}
-
-	t.Run("legacy layout: gap in calldata block contexts is rejected", func(t *testing.T) {
-		var bi BatchInfo
-		require.ErrorContains(t, bi.ParseBatch(legacyBatchOf(v0Parent, withGap)), "expected 1002")
-	})
-
-	// The start comes from the parent, whatever the version of the batch itself.
-	t.Run("v0 batch on a v1 parent numbered one block early is rejected", func(t *testing.T) {
-		var bi BatchInfo
-		err := bi.ParseBatch(legacyBatchOf(v1Parent, buildBlockContexts(startBlock-1, blockCount)))
-		require.ErrorContains(t, err, "expected 1000")
-	})
-
-	t.Run("legacy layout: consecutive block contexts parse", func(t *testing.T) {
-		var bi BatchInfo
-		require.NoError(t, bi.ParseBatch(legacyBatchOf(v0Parent, buildBlockContexts(startBlock, blockCount))))
-		require.EqualValues(t, startBlock, bi.FirstBlockNumber())
-		require.EqualValues(t, startBlock+blockCount-1, bi.LastBlockNumber())
 	})
 }
