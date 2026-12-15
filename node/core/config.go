@@ -22,18 +22,10 @@ import (
 	"morph-l2/node/types"
 )
 
-var (
-	MainnetBlsKeyCheckForkHeight uint64 = 18409547
-)
-
 type Config struct {
 	L2                            *types.L2Config `json:"l2"`
 	L2CrossDomainMessengerAddress common.Address  `json:"cross_domain_messenger_address"`
-	SequencerAddress              common.Address  `json:"sequencer_address"`
-	L2StakingAddress              common.Address  `json:"l2staking_address"`
 	MaxL1MessageNumPerBlock       uint64          `json:"max_l1_message_num_per_block"`
-	BlsKeyCheckForkHeight         uint64          `json:"bls_key_check_fork_height"`
-	DevSequencer                  bool            `json:"dev_sequencer"`
 	Logger                        tmlog.Logger    `json:"logger"`
 }
 
@@ -43,8 +35,6 @@ func DefaultConfig() *Config {
 		Logger:                        tmlog.NewTMLogger(tmlog.NewSyncWriter(os.Stdout)),
 		MaxL1MessageNumPerBlock:       100,
 		L2CrossDomainMessengerAddress: predeploys.L2CrossDomainMessengerAddr,
-		SequencerAddress:              predeploys.SequencerAddr,
-		L2StakingAddress:              predeploys.L2StakingAddr,
 	}
 }
 
@@ -132,23 +122,6 @@ func (c *Config) SetCliContext(ctx *cli.Context) error {
 		if len(c.L2CrossDomainMessengerAddress.Bytes()) == 0 {
 			return errors.New("invalid L2CrossDomainMessengerContractAddr")
 		}
-	}
-
-	if ctx.GlobalIsSet(flags.L2SequencerAddr.Name) {
-		addr := common.HexToAddress(ctx.GlobalString(flags.L2SequencerAddr.Name))
-		c.SequencerAddress = addr
-		if len(c.SequencerAddress.Bytes()) == 0 {
-			return errors.New("invalid L2SequencerAddr")
-		}
-	}
-
-	if ctx.GlobalIsSet(flags.DevSequencer.Name) {
-		c.DevSequencer = ctx.GlobalBool(flags.DevSequencer.Name)
-	}
-
-	if ctx.GlobalIsSet(flags.MainnetFlag.Name) {
-		c.BlsKeyCheckForkHeight = MainnetBlsKeyCheckForkHeight
-		logger.Info("mainnet historical validator compatibility enabled", "BlsKeyCheckForkHeight", c.BlsKeyCheckForkHeight)
 	}
 
 	return nil

@@ -1,5 +1,18 @@
 # Morph L2 on native processes, with public Ethereum Hoodi as L1
 
+**HotStuff-2 simulator:** use this separate launcher instead of the Hoodi runbook below. From `ops/native-hoodi/` on Linux with Python 3.9+, Go 1.24+ and a C compiler:
+
+```sh
+git -C ../.. submodule update --init go-ethereum
+scripts/hotstuff.py build
+scripts/hotstuff.py plan
+scripts/hotstuff.py up --loss-pct 1 --check-blocks 10
+```
+
+By default four Ed25519 validators each run a native geth and morphnode, using an empty local L1 stub. Binaries go to `bin/hotstuff/`. No Docker, root privileges, contracts or funded keys are needed. Use `--direct` for a baseline without proxies, omit `--check-blocks` to run until Ctrl-C, or see `scripts/hotstuff.py --help` for all options. Simulated loss delays TCP delivery rather than dropping bytes.
+
+---
+
 Run a private Morph L2 (chain id 53077) **without Docker**: every component is a native process, and the L1 is the
 public Ethereum **Hoodi** testnet (chain id 560048), so you do not run an L1 yourself. The Rollup contracts are
 deployed on Hoodi, and L2 batches are submitted there as EIP-4844 blob transactions.

@@ -43,16 +43,9 @@ const (
 	GethRetryInterval = 5 * time.Second // interval between retries
 )
 
-// GethRetryMaxElapsedTime bounds how long a geth call is retried before giving up.
-// Sequencer nodes lower it to GethRetryMaxElapsedTimeSequencer at boot (see
-// cmd/node/main.go) so a stuck geth surfaces to consensus quickly instead of
-// stalling block production; fullnodes keep the long window because they only
-// need to catch up eventually.
-var GethRetryMaxElapsedTime = 30 * time.Minute
-
-// GethRetryMaxElapsedTimeSequencer is the window used by nodes that can produce
-// blocks (i.e. a signer is configured).
-const GethRetryMaxElapsedTimeSequencer = 1 * time.Minute
+// Derivation can retry a slow execution client. HotStuff uses single-attempt
+// RPCs with short deadlines instead (see core/executor.go).
+const GethRetryMaxElapsedTime = 30 * time.Minute
 
 type RetryableClient struct {
 	authClient *authclient.Client
@@ -71,83 +64,6 @@ func NewRetryableClient(authClient *authclient.Client, ethClient *ethclient.Clie
 		b:          bo,
 		logger:     logger,
 	}
-}
-
-func (rc *RetryableClient) AssembleL2Block(ctx context.Context, number *big.Int, transactions eth.Transactions) (ret *catalyst.ExecutableL2Data, err error) {
-	timestamp := uint64(time.Now().Unix())
-	if retryErr := backoff.Retry(func() error {
-		resp, respErr := rc.authClient.AssembleL2Block(ctx, &timestamp, number, transactions)
-		if respErr != nil {
-			rc.logger.Info("failed to AssembleL2Block", "error", respErr)
-			if retryableError(respErr) {
-				return respErr
-			}
-			err = respErr
-		}
-		ret = resp
-		return nil
-	}, rc.b); retryErr != nil {
-		return nil, retryErr
-	}
-	return
-}
-
-func (rc *RetryableClient) ValidateL2Block(ctx context.Context, executableL2Data *catalyst.ExecutableL2Data) (ret bool, err error) {
-	if retryErr := backoff.Retry(func() error {
-		resp, respErr := rc.authClient.ValidateL2Block(ctx, executableL2Data)
-		if respErr != nil {
-			rc.logger.Info("failed to ValidateL2Block", "error", respErr)
-			if retryableError(respErr) {
-				return respErr
-			}
-			err = respErr
-		}
-		ret = resp
-		return nil
-	}, rc.b); retryErr != nil {
-		return false, retryErr
-	}
-	return
-}
-
-func (rc *RetryableClient) NewL2Block(ctx context.Context, executableL2Data *catalyst.ExecutableL2Data) (err error) {
-	if retryErr := backoff.Retry(func() error {
-		respErr := rc.authClient.NewL2Block(ctx, executableL2Data)
-		if respErr != nil {
-			rc.logger.Error("NewL2Block failed",
-				"block_number", executableL2Data.Number,
-				"error", respErr)
-			if retryableError(respErr) {
-				return respErr
-			}
-			err = respErr
-		}
-		return nil
-	}, rc.b); retryErr != nil {
-		return retryErr
-	}
-	return
-}
-
-func (rc *RetryableClient) NewL2BlockV2(ctx context.Context, executableL2Data *catalyst.ExecutableL2Data) (header *eth.Header, err error) {
-	if retryErr := backoff.Retry(func() error {
-		respHeader, respErr := rc.authClient.NewL2BlockV2(ctx, executableL2Data)
-		if respErr != nil {
-			rc.logger.Error("NewL2BlockV2 failed",
-				"block_number", executableL2Data.Number,
-				"error", respErr)
-			if retryableError(respErr) {
-				return respErr
-			}
-			err = respErr
-			return nil
-		}
-		header = respHeader
-		return nil
-	}, rc.b); retryErr != nil {
-		return nil, retryErr
-	}
-	return
 }
 
 func (rc *RetryableClient) NewSafeL2Block(ctx context.Context, safeL2Data *catalyst.SafeL2Data) (ret *eth.Header, err error) {
@@ -309,28 +225,4 @@ func retryableError(err error) bool {
 		!strings.Contains(msg, BlockHashMismatchError) &&
 		!strings.Contains(msg, InvalidNextL1MsgIndexError) &&
 		!strings.Contains(msg, BlockAlreadyKnownError)
-}
-
-// ============================================================================
-// L2NodeV2 methods for sequencer mode
-// ============================================================================
-
-// AssembleL2BlockV2 assembles a L2 block based on parent hash.
-func (rc *RetryableClient) AssembleL2BlockV2(ctx context.Context, parentHash common.Hash, transactions eth.Transactions) (ret *catalyst.ExecutableL2Data, err error) {
-	timestamp := uint64(time.Now().Unix())
-	if retryErr := backoff.Retry(func() error {
-		resp, respErr := rc.authClient.AssembleL2BlockV2(ctx, parentHash, &timestamp, transactions)
-		if respErr != nil {
-			rc.logger.Info("failed to AssembleL2BlockV2", "error", respErr)
-			if retryableError(respErr) {
-				return respErr
-			}
-			err = respErr
-		}
-		ret = resp
-		return nil
-	}, rc.b); retryErr != nil {
-		return nil, retryErr
-	}
-	return
 }

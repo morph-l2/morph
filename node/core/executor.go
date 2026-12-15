@@ -1,534 +1,218 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
-	syncos "sync"
+	"time"
 
-	"github.com/morph-l2/go-ethereum/accounts/abi/bind"
+	"github.com/morph-l2/go-ethereum"
 	"github.com/morph-l2/go-ethereum/common"
 	eth "github.com/morph-l2/go-ethereum/core/types"
 	"github.com/morph-l2/go-ethereum/eth/catalyst"
 	"github.com/morph-l2/go-ethereum/ethclient"
 	"github.com/morph-l2/go-ethereum/ethclient/authclient"
 	"github.com/morph-l2/go-ethereum/rlp"
-	"github.com/tendermint/tendermint/crypto"
-	"github.com/tendermint/tendermint/l2node"
+	"github.com/morph-l2/go-ethereum/rpc"
+	"github.com/morph-l2/go-ethereum/trie"
 	tmlog "github.com/tendermint/tendermint/libs/log"
 
-	"morph-l2/bindings/bindings"
-	"morph-l2/node/sync"
+	"morph-l2/node/hotstuff"
 	"morph-l2/node/types"
 )
 
-type NewSyncerFunc func() (*sync.Syncer, error)
+const (
+	// A consensus operation gets one deadline across all its RPCs, with no
+	// backoff. HotStuff can retry in a later view if the EL is unavailable.
+	executionTimeout = 500 * time.Millisecond
 
+	// Bound work on untrusted proposals before allocating the transaction
+	// array or building a trie. Leave headroom over the EL's 720 KiB L2
+	// transaction budget for L1 messages (not charged against that budget).
+	maxBlockBytes        = 8 << 20
+	maxBlockTransactions = 8192
+)
+
+// Executor is HotStuff's view of the L2 execution layer (geth). The
+// consensus hands it opaque block payloads; the executor builds them through
+// the engine API, checks what a validator must check before voting for one,
+// and executes them.
 type Executor struct {
-	mu                  syncos.RWMutex
-	l2Client            *types.RetryableClient
-	bc                  BlockConverter
-	nextL1MsgIndex      uint64
-	maxL1MsgNumPerBlock uint64
+	l2Client            *ethclient.Client
+	engineClient        *authclient.Client
 	l1MsgReader         types.L1MessageReader
-
-	newSyncerFunc NewSyncerFunc
-	syncer        *sync.Syncer
-
-	sequencerCaller *bindings.SequencerCaller
-	l2StakingCaller *bindings.L2StakingCaller
-
-	currentSeqHash *[32]byte
-	seqTmKeySet    map[[tmKeySize]byte]struct{}
-
-	nextValidators [][]byte
-	tmPubKey       []byte
-	isSequencer    bool
-	devSequencer   bool
-
-	blsKeyCheckForkHeight uint64
+	maxL1MsgNumPerBlock uint64
 
 	logger  tmlog.Logger
 	metrics *Metrics
 }
 
-func getNextL1MsgIndex(client *types.RetryableClient) (uint64, error) {
-	currentHeader, err := client.HeaderByNumber(context.Background(), nil)
+var _ hotstuff.Executor = (*Executor)(nil)
+
+// NewExecutor connects to the execution layer. l1MsgReader is the node's own
+// view of the L1 message queue, used to fill blocks and to check them.
+func NewExecutor(config *Config, l1MsgReader types.L1MessageReader) (*Executor, error) {
+	logger := config.Logger.With("module", "executor")
+	ctx, cancel := context.WithTimeout(context.Background(), executionTimeout)
+	defer cancel()
+	aClient, err := authclient.DialContext(ctx, config.L2.EngineAddr, config.L2.JwtSecret)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return currentHeader.NextL1MsgIndex, nil
+	eClient, err := ethclient.DialContext(ctx, config.L2.EthAddr)
+	if err != nil {
+		return nil, err
+	}
+	return &Executor{
+		l2Client:            eClient,
+		engineClient:        aClient,
+		l1MsgReader:         l1MsgReader,
+		maxL1MsgNumPerBlock: config.MaxL1MessageNumPerBlock,
+		logger:              logger,
+		metrics:             PrometheusMetrics("morphnode"),
+	}, nil
 }
 
-func NewExecutor(newSyncFunc NewSyncerFunc, config *Config, tmPubKey crypto.PubKey) (*Executor, error) {
-	logger := config.Logger
-	logger = logger.With("module", "executor")
-	aClient, err := authclient.DialContext(context.Background(), config.L2.EngineAddr, config.L2.JwtSecret)
+func (e *Executor) GenesisHash() (common.Hash, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), executionTimeout)
+	defer cancel()
+	header, err := e.l2Client.HeaderByNumber(ctx, big.NewInt(0))
 	if err != nil {
-		return nil, err
+		return common.Hash{}, err
 	}
-	eClient, err := ethclient.Dial(config.L2.EthAddr)
-	if err != nil {
-		return nil, err
-	}
-
-	l2Client := types.NewRetryableClient(aClient, eClient, logger)
-	index, err := getNextL1MsgIndex(l2Client)
-	if err != nil {
-		return nil, err
-	}
-	logger.Info("obtained next L1Message index when initilize executor", "index", index)
-
-	sequencer, err := bindings.NewSequencerCaller(config.SequencerAddress, l2Client)
-	if err != nil {
-		return nil, err
-	}
-	l2Staking, err := bindings.NewL2StakingCaller(config.L2StakingAddress, l2Client)
-	if err != nil {
-		return nil, err
-	}
-
-	var tmPubKeyBytes []byte
-	if tmPubKey != nil {
-		tmPubKeyBytes = tmPubKey.Bytes()
-	}
-	executor := &Executor{
-		l2Client:              l2Client,
-		bc:                    &Version1Converter{},
-		sequencerCaller:       sequencer,
-		l2StakingCaller:       l2Staking,
-		tmPubKey:              tmPubKeyBytes,
-		nextL1MsgIndex:        index,
-		maxL1MsgNumPerBlock:   config.MaxL1MessageNumPerBlock,
-		newSyncerFunc:         newSyncFunc,
-		devSequencer:          config.DevSequencer,
-		blsKeyCheckForkHeight: config.BlsKeyCheckForkHeight,
-		logger:                logger,
-		metrics:               PrometheusMetrics("morphnode"),
-	}
-
-	if config.DevSequencer {
-		executor.syncer, err = executor.newSyncerFunc()
-		if err != nil {
-			return nil, err
-		}
-		//executor.syncer.Start()
-		executor.l1MsgReader = executor.syncer
-		return executor, nil
-	}
-
-	// Get current height for initial sequencer set update
-	currentHeight, err := l2Client.BlockNumber(context.Background())
-	if err != nil {
-		return nil, err
-	}
-	if _, err = executor.updateSequencerSet(currentHeight); err != nil {
-		return nil, err
-	}
-
-	return executor, nil
+	return header.Hash(), nil
 }
 
-var _ l2node.L2Node = (*Executor)(nil)
-
-func (e *Executor) RequestBlockData(height int64) (txs [][]byte, blockMeta []byte, collectedL1Msgs bool, err error) {
-	if e.l1MsgReader == nil {
-		err = fmt.Errorf("RequestBlockData is not alllowed to be called")
-		return
+func (e *Executor) HasBlock(hash common.Hash) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), executionTimeout)
+	defer cancel()
+	_, err := e.l2Client.HeaderByHash(ctx, hash)
+	if err != nil && !errors.Is(err, ethereum.NotFound) {
+		e.logger.Error("failed to look up block", "hash", hash, "err", err)
 	}
-	e.logger.Info("RequestBlockData request", "height", height)
-	// read the l1 messages
-	fromIndex := e.nextL1MsgIndex
-	l1Messages := e.l1MsgReader.ReadL1MessagesInRange(fromIndex, fromIndex+e.maxL1MsgNumPerBlock-1)
+	return err == nil
+}
+
+// BuildBlock assembles a block on top of parent from the L1 messages that
+// follow the parent's and the execution layer's transaction pool.
+func (e *Executor) BuildBlock(parent common.Hash) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), executionTimeout)
+	defer cancel()
+	parentHeader, err := e.l2Client.HeaderByHash(ctx, parent)
+	if err != nil {
+		return nil, fmt.Errorf("read parent %s: %w", parent, err)
+	}
+	fromIndex := parentHeader.NextL1MsgIndex
+	var l1Messages []types.L1Message
+	if count := min(e.maxL1MsgNumPerBlock, maxBlockTransactions, math.MaxUint64-fromIndex); count > 0 {
+		l1Messages = e.l1MsgReader.ReadL1MessagesInRange(fromIndex, fromIndex+count-1)
+	}
 	transactions := make(eth.Transactions, len(l1Messages))
-
-	var collectedL1TxHashes []common.Hash
-	if len(l1Messages) > 0 {
-		queueIndex := fromIndex
-		for i, l1Message := range l1Messages {
-			transaction := eth.NewTx(&l1Message.L1MessageTx)
-			transactions[i] = transaction
-			if queueIndex != l1Message.QueueIndex {
-				e.logger.Error("unexpected l1message queue index", "expected", queueIndex, "actual", l1Message.QueueIndex)
-				err = types.ErrInvalidL1MessageOrder
-				return
-			}
-			collectedL1TxHashes = append(collectedL1TxHashes, l1Message.L1TxHash)
-			queueIndex++
+	for i, l1Message := range l1Messages {
+		if l1Message.QueueIndex != fromIndex+uint64(i) {
+			e.logger.Error("unexpected l1message queue index", "expected", fromIndex+uint64(i), "actual", l1Message.QueueIndex)
+			return nil, types.ErrInvalidL1MessageOrder
 		}
-		collectedL1Msgs = true
-	}
-	for _, tx := range transactions {
-		l1MsgTx := tx.AsL1MessageTx()
-		e.logger.Info("[debug]queueIndex in transactions: ", "queueIndex", l1MsgTx.QueueIndex, "gas", l1MsgTx.Gas, "hash", tx.Hash().String())
-	}
-	l2Block, err := e.l2Client.AssembleL2Block(context.Background(), big.NewInt(height), transactions)
-	if err != nil {
-		e.logger.Error("failed to assemble block", "height", height, "error", err)
-		return
-	}
-	e.logger.Info("AssembleL2Block returns l2Block", "tx length", len(l2Block.Transactions))
-
-	wb := types.WrappedBlock{
-		ParentHash:          l2Block.ParentHash,
-		Miner:               l2Block.Miner,
-		Number:              l2Block.Number,
-		GasLimit:            l2Block.GasLimit,
-		BaseFee:             l2Block.BaseFee,
-		Timestamp:           l2Block.Timestamp,
-		StateRoot:           l2Block.StateRoot,
-		GasUsed:             l2Block.GasUsed,
-		ReceiptRoot:         l2Block.ReceiptRoot,
-		LogsBloom:           l2Block.LogsBloom,
-		WithdrawTrieRoot:    l2Block.WithdrawTrieRoot,
-		NextL1MessageIndex:  l2Block.NextL1MessageIndex,
-		Hash:                l2Block.Hash,
-		CollectedL1TxHashes: collectedL1TxHashes,
-	}
-	blockMeta, err = wb.MarshalBinary()
-	txs = l2Block.Transactions
-	e.logger.Info("RequestBlockData response",
-		"txs.length", len(txs),
-		"collectedL1Msgs", collectedL1Msgs)
-	return
-}
-
-func (e *Executor) CheckBlockData(txs [][]byte, metaData []byte) (valid bool, err error) {
-	if e.l1MsgReader == nil {
-		return false, fmt.Errorf("RequestBlockData is not alllowed to be called")
-	}
-	if len(metaData) == 0 {
-		e.logger.Error("metaData cannot be nil")
-		return false, nil
+		transactions[i] = eth.NewTx(&l1Message.L1MessageTx)
 	}
 
-	wrappedBlock := new(types.WrappedBlock)
-	if err = wrappedBlock.UnmarshalBinary(metaData); err != nil {
-		e.logger.Error("failed to UnmarshalBinary meta data bytes", "err", err)
-		return false, nil
-	}
-
-	e.logger.Info("CheckBlockData requests",
-		"txs.length", len(txs),
-		"metaData length", len(metaData),
-		"eth block number", wrappedBlock.Number)
-
-	l2Block := &catalyst.ExecutableL2Data{
-		ParentHash:         wrappedBlock.ParentHash,
-		Miner:              wrappedBlock.Miner,
-		Number:             wrappedBlock.Number,
-		GasLimit:           wrappedBlock.GasLimit,
-		BaseFee:            wrappedBlock.BaseFee,
-		Timestamp:          wrappedBlock.Timestamp,
-		StateRoot:          wrappedBlock.StateRoot,
-		GasUsed:            wrappedBlock.GasUsed,
-		ReceiptRoot:        wrappedBlock.ReceiptRoot,
-		LogsBloom:          wrappedBlock.LogsBloom,
-		WithdrawTrieRoot:   wrappedBlock.WithdrawTrieRoot,
-		NextL1MessageIndex: wrappedBlock.NextL1MessageIndex,
-		Hash:               wrappedBlock.Hash,
-
-		Transactions: txs,
-	}
-	if err = e.validateL1Messages(l2Block, wrappedBlock.CollectedL1TxHashes); err != nil {
-		if !errors.Is(err, types.ErrQueryL1Message) { // hide error if it is not ErrQueryL1Message
-			err = nil
-		}
-		return false, err
-	}
-	l2Block.WithdrawTrieRoot = wrappedBlock.WithdrawTrieRoot
-
-	validated, err := e.l2Client.ValidateL2Block(context.Background(), l2Block)
-	e.logger.Info("CheckBlockData response", "validated", validated, "error", err)
-	return validated, err
-}
-
-func (e *Executor) DeliverBlock(txs [][]byte, metaData []byte, consensusData l2node.ConsensusData) (nextValidatorSet [][]byte, err error) {
-	e.logger.Info("DeliverBlock request", "txs length", len(txs),
-		"blockMeta length", len(metaData))
-	height, err := e.l2Client.BlockNumber(context.Background())
+	timestamp := uint64(time.Now().Unix())
+	block, err := e.engineClient.AssembleL2BlockV2(ctx, parent, &timestamp, transactions)
 	if err != nil {
 		return nil, err
 	}
-	if metaData == nil {
-		e.logger.Error("blockMeta cannot be nil")
-		return nil, errors.New("blockMeta cannot be nil")
+	if block == nil || block.ParentHash != parent || block.Number != parentHeader.Number.Uint64()+1 {
+		return nil, errors.New("invalid block returned by engine_assembleL2BlockV2")
 	}
+	e.logger.Debug("assembled block", "number", block.Number, "hash", block.Hash, "txs", len(block.Transactions), "l1Messages", len(l1Messages))
+	return encodeBlock(block)
+}
 
-	wrappedBlock := new(types.WrappedBlock)
-	if err = wrappedBlock.UnmarshalBinary(metaData); err != nil {
-		e.logger.Error("failed to UnmarshalBinary meta data bytes", "err", err)
-		return nil, err
-	}
-
-	if wrappedBlock.Number <= height {
-		e.logger.Info("block already delivered by geth (via P2P sync)", "block_number", wrappedBlock.Number)
-		if e.devSequencer {
-			return consensusData.ValidatorSet, nil
-		}
-		return e.getValidatorsAtHeight(int64(wrappedBlock.Number))
-	}
-
-	// We only accept the continuous blocks for now.
-	// It acts like full sync. Snap sync is not enabled until the Geth enables snapshot with zkTrie
-	if wrappedBlock.Number > height+1 {
-		e.logger.Error("geth is behind",
-			"consensus_block", wrappedBlock.Number,
-			"geth_height", height)
-		return nil, types.ErrWrongBlockNumber
-	}
-
-	l2Block := &catalyst.ExecutableL2Data{
-		ParentHash:         wrappedBlock.ParentHash,
-		Miner:              wrappedBlock.Miner,
-		Number:             wrappedBlock.Number,
-		GasLimit:           wrappedBlock.GasLimit,
-		BaseFee:            wrappedBlock.BaseFee,
-		Timestamp:          wrappedBlock.Timestamp,
-		StateRoot:          wrappedBlock.StateRoot,
-		GasUsed:            wrappedBlock.GasUsed,
-		ReceiptRoot:        wrappedBlock.ReceiptRoot,
-		LogsBloom:          wrappedBlock.LogsBloom,
-		WithdrawTrieRoot:   wrappedBlock.WithdrawTrieRoot,
-		NextL1MessageIndex: wrappedBlock.NextL1MessageIndex,
-		Hash:               wrappedBlock.Hash,
-
-		Transactions: txs,
-	}
-	err = e.l2Client.NewL2Block(context.Background(), l2Block)
+// DecodeBlock returns the block's hash, parent hash and number. It accepts
+// a payload only if it is the canonical encoding of the block with that hash.
+func (e *Executor) DecodeBlock(payload []byte) (common.Hash, common.Hash, uint64, error) {
+	block, err := decodeBlock(payload)
 	if err != nil {
-		e.logger.Error("failed to NewL2Block",
-			"error", err,
-			"block_number", l2Block.Number,
-			"block_timestamp", l2Block.Timestamp)
-		return nil, err
+		return common.Hash{}, common.Hash{}, 0, err
 	}
-
-	e.updateNextL1MessageIndex(l2Block)
-
-	newValidatorSet := consensusData.ValidatorSet
-	if !e.devSequencer {
-		if newValidatorSet, err = e.updateSequencerSet(l2Block.Number); err != nil {
-			return nil, err
-		}
-	}
-
-	e.metrics.Height.Set(float64(l2Block.Number))
-
-	return newValidatorSet, nil
+	return block.Hash, block.ParentHash, block.Number, nil
 }
 
-// EncodeTxs
-// decode each transaction bytes into Transaction, and wrap them into an array, then rlpEncode the whole array
-func (e *Executor) EncodeTxs(batchTxs [][]byte) ([]byte, error) {
-	if len(batchTxs) == 0 {
-		return []byte{}, nil
-	}
-	transactions := make([]*eth.Transaction, len(batchTxs))
-	for i, txBz := range batchTxs {
-		if len(txBz) == 0 {
-			return nil, fmt.Errorf("transaction %d is empty", i)
-		}
-		var tx eth.Transaction
-		if err := tx.UnmarshalBinary(txBz); err != nil {
-			return nil, fmt.Errorf("transaction %d is not valid: %v", i, err)
-		}
-		transactions[i] = &tx
-	}
-	return rlp.EncodeToBytes(transactions)
-}
-
-func (e *Executor) RequestHeight(tmHeight int64) (int64, error) {
-	curHeight, err := e.l2Client.BlockNumber(context.Background())
-	if err != nil {
-		return 0, err
-	}
-	return int64(curHeight), nil
-}
-
-func (e *Executor) getValidatorsAtHeight(height int64) ([][]byte, error) {
-	callOpts := &bind.CallOpts{
-		BlockNumber: big.NewInt(height),
-	}
-	addrs, err := e.sequencerCaller.GetSequencerSet2(callOpts)
-	if err != nil {
-		return nil, err
-	}
-	stakesInfo, err := e.l2StakingCaller.GetStakesInfo(callOpts, addrs)
-	if err != nil {
-		return nil, err
-	}
-	newValidators := make([][]byte, 0, len(addrs))
-	for i := range stakesInfo {
-		if !e.shouldKeepSequencerAtHeight(uint64(height), stakesInfo[i].BlsKey) {
-			e.logger.Error("getValidatorsAtHeight: skip sequencer with invalid bls key", "height", height, "addr", stakesInfo[i].Addr)
-			continue
-		}
-		newValidators = append(newValidators, stakesInfo[i].TmKey[:])
-	}
-	return newValidators, nil
-}
-
-func (e *Executor) L2Client() *types.RetryableClient {
-	return e.l2Client
-}
-
-// Syncer returns the current L1 message syncer instance, or nil if not yet
-// initialized. Callers can use this to detect whether the syncer has already
-// been set up (e.g. by updateSequencerSet in the PBFT-validator path) and
-// avoid creating a duplicate.
-func (e *Executor) Syncer() *sync.Syncer {
-	return e.syncer
-}
-
-// SetSyncer installs a pre-built syncer on the executor and wires it in as the
-// l1MsgReader. This is intended for the V2/HA separated-deployment case, where
-// a node holds a sequencer signer but is not a PBFT validator, so the normal
-// lazy-init path in updateSequencerSet never fires.
+// ValidateBlock checks the block's L1 messages against this node's own view
+// of L1. Execution cannot do that: to the execution layer an L1 message is
+// just a transaction, so a leader could mint funds with a made-up deposit.
 //
-// The call is idempotent: if a syncer is already set, it is left untouched.
-func (e *Executor) SetSyncer(s *sync.Syncer) {
-	if e.syncer != nil {
-		return
-	}
-	e.syncer = s
-	e.l1MsgReader = s
+// A block that refers to an L1 message this node has not synced yet is not
+// ready rather than invalid: the node may simply be behind the leader.
+func (e *Executor) ValidateBlock(payload []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), executionTimeout)
+	defer cancel()
+	_, err := e.checkedBlock(ctx, payload)
+	return err
 }
 
-// ============================================================================
-// L2NodeV2 interface implementation for sequencer mode
-// ============================================================================
-
-// RequestBlockDataV2 requests block data based on parent hash.
-// This differs from RequestBlockData which uses height.
-// Using parent hash allows for proper fork chain handling in the future.
-func (e *Executor) RequestBlockDataV2(parentHashBytes []byte) (*l2node.BlockV2, bool, error) {
-	if e.l1MsgReader == nil {
-		return nil, false, fmt.Errorf("RequestBlockDataV2 is not allowed to be called")
-	}
-	parentHash := common.BytesToHash(parentHashBytes)
-
-	// Read L1 messages
-	fromIndex := e.nextL1MsgIndex
-	l1Messages := e.l1MsgReader.ReadL1MessagesInRange(fromIndex, fromIndex+e.maxL1MsgNumPerBlock-1)
-	transactions := make(eth.Transactions, len(l1Messages))
-
-	collectedL1Msgs := false
-	if len(l1Messages) > 0 {
-		queueIndex := fromIndex
-		for i, l1Message := range l1Messages {
-			transaction := eth.NewTx(&l1Message.L1MessageTx)
-			transactions[i] = transaction
-			if queueIndex != l1Message.QueueIndex {
-				e.logger.Error("unexpected l1message queue index", "expected", queueIndex, "actual", l1Message.QueueIndex)
-				return nil, false, types.ErrInvalidL1MessageOrder
-			}
-			queueIndex++
-		}
-		collectedL1Msgs = true
-	}
-
-	// Call geth to assemble block based on parent hash
-	l2Block, err := e.l2Client.AssembleL2BlockV2(context.Background(), parentHash, transactions)
+// checkedBlock binds the queue cursor to the executed parent. The cursor is
+// not signed by the block hash, so it must never come from the wire. Check
+// it and the deposits on every apply, including observer and repair paths.
+func (e *Executor) checkedBlock(ctx context.Context, payload []byte) (*catalyst.ExecutableL2Data, error) {
+	block, err := decodeBlock(payload)
 	if err != nil {
-		e.logger.Error("failed to assemble block v2", "parentHash", parentHash.Hex(), "error", err)
-		return nil, false, err
-	}
-
-	e.logger.Info("AssembleL2BlockV2 success ",
-		"number", l2Block.Number,
-		"hash", l2Block.Hash.Hex(),
-		"parentHash", l2Block.ParentHash.Hex(),
-		"tx length", len(l2Block.Transactions),
-		"collectedL1Msgs", collectedL1Msgs,
-	)
-
-	return executableL2DataToBlockV2(l2Block), collectedL1Msgs, nil
-}
-
-// ApplyBlockV2 applies a block to the L2 execution layer.
-// This is a pass-through: upper layer (StateV2.ApplyBlock) handles idempotency
-// and reorg detection; lower layer (NewL2BlockV2 + SetCanonical) handles the
-// actual chain reorganization automatically.
-func (e *Executor) ApplyBlockV2(block *l2node.BlockV2) (applied bool, err error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	execBlock := blockV2ToExecutableL2Data(block)
-
-	// Reorg / idempotent detection: only check when incoming block height
-	// is at or below the current geth head (normal sequential blocks skip this).
-	currentHeight, chkErr := e.l2Client.BlockNumber(context.Background())
-	if chkErr == nil && block.Number <= currentHeight {
-		existing, exErr := e.l2Client.BlockByNumber(context.Background(), big.NewInt(int64(block.Number)))
-		if exErr == nil && existing != nil {
-			if existing.Hash() == execBlock.Hash {
-				e.logger.Debug("ApplyBlockV2: idempotent skip", "number", execBlock.Number)
-				return false, nil
-			}
-			e.logger.Info("ApplyBlockV2: REORG detected",
-				"targetHeight", execBlock.Number,
-				"newHash", execBlock.Hash.Hex(),
-				"existingHash", existing.Hash().Hex(),
-				"currentHead", currentHeight,
-			)
-		}
-	}
-
-	if _, err := e.l2Client.NewL2BlockV2(context.Background(), execBlock); err != nil &&
-		!strings.Contains(err.Error(), types.BlockAlreadyKnownError) {
-		e.logger.Error("failed to apply block v2",
-			"number", execBlock.Number,
-			"hash", execBlock.Hash.Hex(),
-			"parentHash", execBlock.ParentHash.Hex(),
-			"error", err)
-		return false, err
-	}
-
-	e.updateNextL1MessageIndex(execBlock)
-	e.metrics.Height.Set(float64(execBlock.Number))
-	e.logger.Info("ApplyBlockV2 success",
-		"number", execBlock.Number,
-		"hash", execBlock.Hash.Hex(),
-		"parentHash", execBlock.ParentHash.Hex())
-
-	return true, nil
-}
-
-// GetBlockByNumber retrieves a block by its number from the L2 execution layer.
-// Uses standard eth_getBlockByNumber JSON-RPC.
-func (e *Executor) GetBlockByNumber(height uint64) (*l2node.BlockV2, error) {
-	block, err := e.l2Client.BlockByNumber(context.Background(), big.NewInt(int64(height)))
-	if err != nil {
-		e.logger.Error("failed to get block by number", "height", height, "error", err)
 		return nil, err
 	}
-	return ethBlockToBlockV2(block)
-}
-
-// GetLatestBlockV2 returns the latest block from the L2 execution layer.
-// Uses standard eth_getBlockByNumber JSON-RPC with nil (latest).
-func (e *Executor) GetLatestBlockV2() (*l2node.BlockV2, error) {
-	block, err := e.l2Client.BlockByNumber(context.Background(), nil)
+	parent, err := e.l2Client.HeaderByHash(ctx, block.ParentHash)
 	if err != nil {
-		e.logger.Error("failed to get latest block", "error", err)
+		return nil, fmt.Errorf("%w: read parent %s: %w", hotstuff.ErrNotReady, block.ParentHash, err)
+	}
+	if block.Number != parent.Number.Uint64()+1 {
+		return nil, fmt.Errorf("wrong block number %d after %s", block.Number, parent.Number)
+	}
+	if err := e.validateL1Messages(block, parent.NextL1MsgIndex); err != nil {
 		return nil, err
 	}
-	return ethBlockToBlockV2(block)
+	return block, nil
 }
 
-// ==================== Type Conversion Functions ====================
+// ApplyBlock executes the block, allowing geth to update its canonical head
+// even if the parent is on a different branch. A transport failure is not a
+// verdict on the block; do not retry in the consensus loop.
+func (e *Executor) ApplyBlock(payload []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), executionTimeout)
+	defer cancel()
+	block, err := e.checkedBlock(ctx, payload)
+	if err != nil {
+		return err
+	}
+	header, err := e.engineClient.NewL2BlockV2(ctx, block)
+	if err != nil {
+		var rejected rpc.Error
+		switch {
+		case !errors.As(err, &rejected), strings.Contains(err.Error(), types.ParentNotFoundError):
+			return fmt.Errorf("%w: %w", hotstuff.ErrNotReady, err)
+		case err.Error() != types.BlockAlreadyKnownError:
+			return err
+		}
+	} else if header == nil || header.Hash() != block.Hash {
+		return fmt.Errorf("%w: unexpected header from engine_newL2BlockV2", hotstuff.ErrNotReady)
+	}
+	e.metrics.Height.Set(float64(block.Number))
+	e.metrics.NextL1MessageQueueIndex.Set(float64(block.NextL1MessageIndex))
+	e.logger.Debug("applied block", "number", block.Number, "hash", block.Hash, "txs", len(block.Transactions))
+	return nil
+}
 
-// ethBlockToBlockV2 converts eth.Block to BlockV2
-func ethBlockToBlockV2(block *eth.Block) (*l2node.BlockV2, error) {
-	if block == nil {
-		return nil, fmt.Errorf("block is nil")
+// GetBlock returns the payload of a block the execution layer has stored.
+func (e *Executor) GetBlock(hash common.Hash) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), executionTimeout)
+	defer cancel()
+	block, err := e.l2Client.BlockByHash(ctx, hash)
+	if err != nil {
+		return nil, err
 	}
 	header := block.Header()
-
-	// Encode transactions using MarshalBinary (handles EIP-2718 typed transactions correctly)
-	// Initialize as empty slice (not nil) to ensure JSON serialization produces [] instead of null
 	txs := make([][]byte, 0, len(block.Transactions()))
 	for _, tx := range block.Transactions() {
 		bz, err := tx.MarshalBinary()
@@ -537,71 +221,184 @@ func ethBlockToBlockV2(block *eth.Block) (*l2node.BlockV2, error) {
 		}
 		txs = append(txs, bz)
 	}
-
-	return &l2node.BlockV2{
-		ParentHash:         header.ParentHash,
-		Miner:              header.Coinbase,
-		Number:             header.Number.Uint64(),
-		GasLimit:           header.GasLimit,
-		BaseFee:            header.BaseFee,
-		Timestamp:          header.Time,
-		Transactions:       txs,
-		StateRoot:          header.Root,
-		GasUsed:            header.GasUsed,
-		ReceiptRoot:        header.ReceiptHash,
-		LogsBloom:          header.Bloom.Bytes(),
-		NextL1MessageIndex: header.NextL1MsgIndex,
-		Hash:               block.Hash(),
-	}, nil
+	return encodeBlock(&catalyst.ExecutableL2Data{
+		ParentHash:   header.ParentHash,
+		Miner:        header.Coinbase,
+		Number:       header.Number.Uint64(),
+		GasLimit:     header.GasLimit,
+		BaseFee:      header.BaseFee,
+		Timestamp:    header.Time,
+		Transactions: txs,
+		StateRoot:    header.Root,
+		GasUsed:      header.GasUsed,
+		ReceiptRoot:  header.ReceiptHash,
+		LogsBloom:    header.Bloom.Bytes(),
+		Hash:         block.Hash(),
+	})
 }
 
-// blockV2ToExecutableL2Data converts BlockV2 to ExecutableL2Data
-func blockV2ToExecutableL2Data(block *l2node.BlockV2) *catalyst.ExecutableL2Data {
-	if block == nil {
-		return nil
-	}
-	// Ensure Transactions is not nil (JSON requires [] not null)
-	txs := block.Transactions
-	if txs == nil {
-		txs = make([][]byte, 0)
-	}
-	return &catalyst.ExecutableL2Data{
-		ParentHash:         block.ParentHash,
-		Miner:              block.Miner,
-		Number:             block.Number,
-		GasLimit:           block.GasLimit,
-		BaseFee:            block.BaseFee,
-		Timestamp:          block.Timestamp,
-		Transactions:       txs,
-		StateRoot:          block.StateRoot,
-		GasUsed:            block.GasUsed,
-		ReceiptRoot:        block.ReceiptRoot,
-		LogsBloom:          block.LogsBloom,
-		WithdrawTrieRoot:   block.WithdrawTrieRoot,
-		NextL1MessageIndex: block.NextL1MessageIndex,
-		Hash:               block.Hash,
-	}
+// blockPayload is the wire form of a block: the fields of the engine API's
+// ExecutableL2Data that the block hash covers, and the hash. Fields the hash
+// does not cover (NextL1MessageIndex, WithdrawTrieRoot) are left out and
+// every field has one encoding, so that a hash names exactly one payload.
+// Otherwise a peer could hand out a damaged copy of a valid block that still
+// carries its hash and its leader's signature.
+type blockPayload struct {
+	ParentHash   common.Hash
+	Miner        common.Address
+	Number       uint64
+	GasLimit     uint64
+	BaseFee      []byte // 32 bytes, or empty if the block has no base fee
+	Timestamp    uint64
+	Transactions blockTransactions
+	StateRoot    common.Hash
+	GasUsed      uint64
+	ReceiptRoot  common.Hash
+	LogsBloom    []byte // exactly 256 bytes
+	Hash         common.Hash
 }
 
-// executableL2DataToBlockV2 converts ExecutableL2Data to BlockV2
-func executableL2DataToBlockV2(data *catalyst.ExecutableL2Data) *l2node.BlockV2 {
-	if data == nil {
-		return nil
+// Limit the count during decoding: even a small RLP list can contain
+// millions of empty byte strings, each decoded into a separate slice.
+type blockTransactions [][]byte
+
+func (txs *blockTransactions) DecodeRLP(s *rlp.Stream) error {
+	if _, err := s.List(); err != nil {
+		return err
 	}
-	return &l2node.BlockV2{
-		ParentHash:         data.ParentHash,
-		Miner:              data.Miner,
-		Number:             data.Number,
-		GasLimit:           data.GasLimit,
-		BaseFee:            data.BaseFee,
-		Timestamp:          data.Timestamp,
-		Transactions:       data.Transactions,
-		StateRoot:          data.StateRoot,
-		GasUsed:            data.GasUsed,
-		ReceiptRoot:        data.ReceiptRoot,
-		LogsBloom:          data.LogsBloom,
-		WithdrawTrieRoot:   data.WithdrawTrieRoot,
-		NextL1MessageIndex: data.NextL1MessageIndex,
-		Hash:               data.Hash,
+	*txs = nil
+	for s.MoreDataInList() {
+		if len(*txs) >= maxBlockTransactions {
+			return errors.New("too many block transactions")
+		}
+		raw, err := s.Bytes()
+		if err != nil {
+			return err
+		}
+		*txs = append(*txs, raw)
 	}
+	return s.ListEnd()
+}
+
+func encodeBlock(block *catalyst.ExecutableL2Data) ([]byte, error) {
+	if len(block.LogsBloom) > eth.BloomByteLength {
+		return nil, fmt.Errorf("logs bloom has %d bytes", len(block.LogsBloom))
+	}
+	payload := blockPayload{
+		ParentHash:   block.ParentHash,
+		Miner:        block.Miner,
+		Number:       block.Number,
+		GasLimit:     block.GasLimit,
+		Timestamp:    block.Timestamp,
+		Transactions: block.Transactions,
+		StateRoot:    block.StateRoot,
+		GasUsed:      block.GasUsed,
+		ReceiptRoot:  block.ReceiptRoot,
+		LogsBloom:    eth.BytesToBloom(block.LogsBloom).Bytes(),
+		Hash:         block.Hash,
+	}
+	if block.BaseFee != nil {
+		if block.BaseFee.Sign() < 0 || block.BaseFee.BitLen() > 256 {
+			return nil, fmt.Errorf("base fee %s out of range", block.BaseFee)
+		}
+		payload.BaseFee = block.BaseFee.FillBytes(make([]byte, 32))
+	}
+	if len(payload.Transactions) > maxBlockTransactions {
+		return nil, errors.New("too many block transactions")
+	}
+	encoded, err := rlp.EncodeToBytes(&payload)
+	if len(encoded) > maxBlockBytes {
+		return nil, errors.New("block payload too large")
+	}
+	return encoded, err
+}
+
+// decodeBlock parses a payload and rejects it unless it is the canonical
+// encoding of a block whose declared hash is the hash of its content.
+// NextL1MessageIndex is left zero: see Executor.checkedBlock.
+func decodeBlock(payload []byte) (*catalyst.ExecutableL2Data, error) {
+	if len(payload) > maxBlockBytes {
+		return nil, errors.New("block payload too large")
+	}
+	var p blockPayload
+	if err := rlp.DecodeBytes(payload, &p); err != nil {
+		return nil, fmt.Errorf("decode block: %w", err)
+	}
+	// geth constructs the header number through int64.
+	if p.Number > math.MaxInt64 {
+		return nil, errors.New("decode block: number out of range")
+	}
+	if len(p.LogsBloom) != eth.BloomByteLength {
+		return nil, fmt.Errorf("decode block: logs bloom has %d bytes", len(p.LogsBloom))
+	}
+	block := &catalyst.ExecutableL2Data{
+		ParentHash:   p.ParentHash,
+		Miner:        p.Miner,
+		Number:       p.Number,
+		GasLimit:     p.GasLimit,
+		Timestamp:    p.Timestamp,
+		Transactions: p.Transactions,
+		StateRoot:    p.StateRoot,
+		GasUsed:      p.GasUsed,
+		ReceiptRoot:  p.ReceiptRoot,
+		LogsBloom:    p.LogsBloom,
+		Hash:         p.Hash,
+	}
+	if block.Transactions == nil {
+		block.Transactions = [][]byte{} // the engine API wants [] rather than null
+	}
+	switch len(p.BaseFee) {
+	case 0:
+	case 32:
+		block.BaseFee = new(big.Int).SetBytes(p.BaseFee)
+	default:
+		return nil, fmt.Errorf("decode block: base fee has %d bytes", len(p.BaseFee))
+	}
+	hash, err := computeBlockHash(block)
+	if err != nil {
+		return nil, err
+	}
+	if hash != block.Hash {
+		return nil, fmt.Errorf("block hash mismatch: declared %s, computed %s", block.Hash, hash)
+	}
+	if canonical, err := encodeBlock(block); err != nil || !bytes.Equal(canonical, payload) {
+		return nil, errors.New("decode block: payload is not canonically encoded")
+	}
+	return block, nil
+}
+
+// computeBlockHash recomputes a block's hash from its content. It must stay
+// in step with geth's catalyst.executableDataToBlock: difficulty 0, nonce 0,
+// no uncles and no extra data are constants of the L2 consensus engine.
+func computeBlockHash(block *catalyst.ExecutableL2Data) (common.Hash, error) {
+	txs := make(eth.Transactions, len(block.Transactions))
+	for i, raw := range block.Transactions {
+		var tx eth.Transaction
+		if err := tx.UnmarshalBinary(raw); err != nil {
+			return common.Hash{}, fmt.Errorf("decode tx %d: %w", i, err)
+		}
+		// The transaction root is computed from the decoded transaction, so
+		// the bytes must be the ones it encodes to.
+		if canonical, err := tx.MarshalBinary(); err != nil || !bytes.Equal(canonical, raw) {
+			return common.Hash{}, fmt.Errorf("tx %d is not canonically encoded", i)
+		}
+		txs[i] = &tx
+	}
+	header := &eth.Header{
+		ParentHash:  block.ParentHash,
+		UncleHash:   eth.EmptyUncleHash,
+		Coinbase:    block.Miner,
+		Root:        block.StateRoot,
+		TxHash:      eth.DeriveSha(txs, trie.NewStackTrie(nil)),
+		ReceiptHash: block.ReceiptRoot,
+		Bloom:       eth.BytesToBloom(block.LogsBloom),
+		Difficulty:  new(big.Int),
+		Number:      new(big.Int).SetUint64(block.Number),
+		GasLimit:    block.GasLimit,
+		GasUsed:     block.GasUsed,
+		Time:        block.Timestamp,
+		Extra:       []byte{},
+		BaseFee:     block.BaseFee,
+	}
+	return header.Hash(), nil
 }
