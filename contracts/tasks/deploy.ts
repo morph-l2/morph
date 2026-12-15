@@ -22,6 +22,7 @@ import {
     ContractInit,
     SubmitterRegister,
     SequencerInit,
+    SetFirstSequencer,
 } from '../deploy/index'
 import { ethers } from "ethers";
 
@@ -140,7 +141,14 @@ task("initialize")
             return
         }
 
-
+        // Must come after AdminTransfer: while the deployer is still the proxy
+        // admin, calls that fall through to the implementation revert.
+        console.log('\n---------------------------------- Set first sequencer ----------------------------------')
+        err = await SetFirstSequencer(hre, storagePath, deployer, config)
+        if (err != '') {
+            console.log('SetFirstSequencer failed, err: ', err)
+            return
+        }
 
         console.log('\n---------------------------------- Contract Init ----------------------------------')
         err = await ContractInit(hre, storagePath, deployer, config)
@@ -181,7 +189,10 @@ task("register")
         const storagePath = taskArgs.storagepath
         const config = hre.deployConfig
         const owner = await hre.ethers.provider.getSigner();
-        const configuredAddresses: string[] = config.batchSubmitterAddresses;
+        const batchSubmitterPkList: string[] = JSON.parse(process.env.batchSubmitterPks || "[]");
+        const configuredAddresses: string[] = batchSubmitterPkList.length > 0
+            ? batchSubmitterPkList.map((privateKey) => new ethers.Wallet(privateKey).address)
+            : config.batchSubmitterAddresses;
         if (configuredAddresses.length === 0) {
             throw new Error("batchSubmitterAddresses must contain at least one work or backup submitter")
         }

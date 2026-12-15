@@ -14,7 +14,7 @@ const config = {
     l2BaseFee: 0.1,  // Gwei
 
     // verify contract config
-    programVkey: '0x00da5ade7ec0ec902618c53b616ac96f47de1cb79b450f815a7c6cbebd6ffaef',
+    programVkey: '0x0084f08a14f8199f87e7ae6011336724ec187b3656859184f04c7e8f382a2902',
     // rollup contract config
     // initialize config
     finalizationPeriodSeconds: 600,
@@ -31,6 +31,11 @@ const config = {
     submitterChallengeDeposit: 1, // 1 ether
     submitterMinimumStake: 1, // 1 ether
     submitterRewardPercentage: 50,
+    // L1Sequencer initialize config
+    // First single-mode sequencer, active from L2 block 0. Leave empty to skip
+    // setFirstSequencer; can also be overridden by the firstSequencerAddress env var.
+    firstSequencerAddress: '',
+
     // register sequencers
     l2SequencerAddresses: [
         "0x25d36d94b64165f72a817ae0ff9bad2ce6914c70",

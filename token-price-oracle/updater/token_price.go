@@ -356,10 +356,15 @@ func (u *PriceUpdater) calculatePriceRatioWithInfo(tokenID uint16, tokenPrice *c
 	priceRatio.Mul(priceRatio, tokenScaleFloat)
 
 	// Step 3: Multiply by 10^(18 - tokenDecimals)
-	// ETH has 18 decimals, so we need to adjust for token decimals
-	decimalAdjustment := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(18-tokenDecimals)), nil)
-	decimalAdjustmentFloat := new(big.Float).SetInt(decimalAdjustment)
-	priceRatio.Mul(priceRatio, decimalAdjustmentFloat)
+	// ETH has 18 decimals, so we need to adjust for token decimals. The exponent is
+	// computed signed: tokenDecimals is a uint8, so 18-tokenDecimals wraps around for a
+	// token with more than 18 decimals instead of going negative.
+	exponent := int64(18) - int64(tokenDecimals)
+	if exponent >= 0 {
+		priceRatio.Mul(priceRatio, new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(exponent), nil)))
+	} else {
+		priceRatio.Quo(priceRatio, new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(-exponent), nil)))
+	}
 
 	// Step 4: Finally divide by ethPriceUSD
 	priceRatio.Quo(priceRatio, tokenPrice.EthPriceUSD)

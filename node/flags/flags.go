@@ -238,10 +238,12 @@ var (
 		Value:  5 * time.Minute,
 	}
 
-	// Sequencer private key for block signing (hex encoded, without 0x prefix)
+	// Sequencer private key(s) for block signing (hex encoded, optional 0x
+	// prefix). Comma-separated for several keys: before each block the node
+	// signs with whichever key the L1 contract designates for that height.
 	SequencerPrivateKey = cli.StringFlag{
 		Name:   "sequencer.privateKey",
-		Usage:  "Sequencer private key for block signing (hex encoded)",
+		Usage:  "Sequencer private key(s) for block signing (hex encoded; comma-separated for multiple keys)",
 		EnvVar: prefixEnvVar("SEQUENCER_PRIVATE_KEY"),
 	}
 
@@ -250,8 +252,10 @@ var (
 	// --addr convention so the same string works in either tool).
 	// Mutually exclusive with sequencer.privateKey — with this set,
 	// the node never sees the plaintext key, signing happens via the
-	// enclave. The signer's EVM address is fetched at startup via
-	// GetPubkey.
+	// enclave. Which keys the enclave loads is configured with env pairs
+	// MORPH_NODE_SEQUENCER_ENCLAVE_KMS_KEY_ID_<n> /
+	// MORPH_NODE_SEQUENCER_ENCLAVE_SECRET_ID_<n> (one pair per key, any
+	// number of keys); see l1sequencer.ParseEnclaveKeys.
 	SequencerEnclaveSignerAddr = cli.StringFlag{
 		Name:   "sequencer.enclaveSignerAddr",
 		Usage:  "Vsock address of the enclave signer: `CID:port` or `vsock:CID:port`. Mutually exclusive with sequencer.privateKey.",
@@ -323,6 +327,19 @@ var (
 		Usage:  "Number of recent L1 blocks to check for reorgs (SPEC-005 §4.7.6). The scan is a no-op when --derivation.confirmations=finalized (L1 finalized doesn't reorg) and load-bearing when set lower; the gate is intentionally absent so behavior is uniform across configs. Default 64.",
 		EnvVar: prefixEnvVar("DERIVATION_REORG_CHECK_DEPTH"),
 		Value:  64,
+	}
+
+	DerivationBatchRetentionBlocks = cli.Uint64Flag{
+		Name:   "derivation.batch-retention-blocks",
+		Usage:  "Keep records of the most recently derived batches covering at least this many L2 blocks (layer1 verify mode). When the L2 execution client restarts with a head below what was already derived, derivation rewinds its L1 cursor to the recorded batch holding the first missing block and derives it again. Should exceed the number of blocks the execution client can lose on an unclean stop; a larger loss is not recovered automatically and needs --derivation.reset-l1-height. Default 128.",
+		EnvVar: prefixEnvVar("DERIVATION_BATCH_RETENTION_BLOCKS"),
+		Value:  128,
+	}
+
+	DerivationResetL1Height = cli.Uint64Flag{
+		Name:   "derivation.reset-l1-height",
+		Usage:  "One-off manual recovery: at startup, overwrite the persisted derivation L1 cursor with this height, so derivation scans L1 again from the next block. Blocks the execution client already has are skipped. Remove the flag after the node has started with it; while it stays set, every restart resets the cursor again. 0 (the default) does nothing.",
+		EnvVar: prefixEnvVar("DERIVATION_RESET_L1_HEIGHT"),
 	}
 	// Logger
 	LogLevel = &cli.StringFlag{
@@ -416,6 +433,8 @@ var Flags = []cli.Flag{
 	DerivationConfirmations,
 	DerivationVerifyMode,
 	DerivationReorgCheckDepth,
+	DerivationBatchRetentionBlocks,
+	DerivationResetL1Height,
 	L1BeaconAddr,
 
 	// L1 Sequencer options

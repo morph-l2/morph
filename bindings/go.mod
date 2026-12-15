@@ -2,9 +2,9 @@ module morph-l2/bindings
 
 go 1.24.0
 
-replace github.com/tendermint/tendermint => github.com/morph-l2/tendermint v0.3.9
+replace github.com/tendermint/tendermint => github.com/morph-l2/tendermint v0.3.13
 
-require github.com/morph-l2/go-ethereum v1.10.14-0.20260824023452-5744b8f66ec4
+require github.com/morph-l2/go-ethereum v1.10.14-0.20261201094446-830ffb64cb6e
 
 require (
 	github.com/VictoriaMetrics/fastcache v1.12.2 // indirect
