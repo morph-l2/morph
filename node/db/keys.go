@@ -9,6 +9,10 @@ var (
 
 	derivationL1HeightKey   = []byte("LastDerivationL1Height")
 	derivationL1BlockPrefix = []byte("derivL1Block")
+	// derivationBatchesKey holds the RLP list of recently derived batches
+	// (see DerivationBatch). A single key, not a prefix: the list only spans
+	// --derivation.batch-retention-blocks L2 blocks, i.e. a handful of entries.
+	derivationBatchesKey = []byte("DerivationBatches")
 )
 
 // encodeBlockNumber encodes an L1 enqueue index as big endian uint64
