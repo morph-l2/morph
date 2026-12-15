@@ -1,5 +1,16 @@
 # Morph L2 on native processes, with public Ethereum Hoodi as L1
 
+**Alpenglow branch:** use the separate launcher below instead of the legacy single-sequencer `morph-native.sh setup/up` in this runbook. Run from `ops/native-hoodi/` on Linux with Python 3.9+, Go 1.24 and a C compiler:
+
+```sh
+git -C ../.. submodule update --init go-ethereum
+python3 scripts/alpenglow.py build
+python3 scripts/alpenglow.py plan --nodes 4
+python3 scripts/alpenglow.py up --nodes 4 --loss-pct 1 --check-blocks 10
+```
+
+Each validator has a real geth and BLS key. By default L1 is an empty local RPC stub. To use the deployment artifacts from step 4 below, export `L1_ETH_RPC` and add `--l1-run run/l1`. The simulator never starts a submitter or deploys contracts. Omit `--check-blocks` to run until Ctrl-C. Use `--regions us-east-1,eu-central-1` to alternate regions, `--direct` to bypass emulation, or `--help` for all options. Percentage loss simulates TCP retransmission delay, not kernel packet drops.
+
 Run a private Morph L2 (chain id 53077) **without Docker**: every component is a native process, and the L1 is the
 public Ethereum **Hoodi** testnet (chain id 560048), so you do not run an L1 yourself. The Rollup contracts are
 deployed on Hoodi, and L2 batches are submitted there as EIP-4844 blob transactions.
