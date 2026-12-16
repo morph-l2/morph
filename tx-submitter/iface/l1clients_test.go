@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"morph-l2/tx-submitter/utils"
+
 	"github.com/morph-l2/go-ethereum"
 	"github.com/morph-l2/go-ethereum/common"
 	"github.com/morph-l2/go-ethereum/core/types"
@@ -155,13 +157,69 @@ func TestL1ClientsPreferVerdict(t *testing.T) {
 	require.Equal(t, revert, err)
 	_, err = mk(&fakeL1{err: netErr}, &fakeL1{err: revert}, &fakeL1{err: httpErr}).CallContract(ctx, ethereum.CallMsg{}, nil)
 	require.Equal(t, revert, err)
-	// a later healthy node still succeeds
-	gas, err := mk(&fakeL1{err: revert}, &fakeL1{}).EstimateGas(ctx, ethereum.CallMsg{})
+	// a later healthy node still succeeds for a call
+	_, err = mk(&fakeL1{err: revert}, &fakeL1{}).CallContract(ctx, ethereum.CallMsg{}, nil)
 	require.NoError(t, err)
-	require.Equal(t, uint64(21000), gas)
 	// HTTP status errors are transport errors, not node verdicts
 	_, err = mk(&fakeL1{err: httpErr}, &fakeL1{err: netErr}).EstimateGas(ctx, ethereum.CallMsg{})
 	require.Equal(t, netErr, err)
+}
+
+// An estimateGas revert is final: a later node's success or an earlier
+// non-revert JSON-RPC error must not mask it, or the caller would sign the tx
+// (or rough-estimate its gas) although a node simulated it reverting.
+func TestL1ClientsEstimateGasRevertFinal(t *testing.T) {
+	ctx := context.Background()
+	netErr := errors.New("dial tcp 127.0.0.1:8545: connect: connection refused")
+	revert := &fakeRPCErr{"execution reverted: batch already committed"}
+	failing := &fakeRPCErr{"gas required exceeds allowance (0) or always failing transaction"}
+	rateLimit := &fakeRPCErr{"limit exceeded"}
+	headerMissing := &fakeRPCErr{"header not found"}
+
+	mk := func(clients ...*fakeL1) *L1Clients {
+		list := make([]L1Client, len(clients))
+		for i, cl := range clients {
+			list[i] = cl
+		}
+		c, err := NewL1Clients(list)
+		require.NoError(t, err)
+		return c
+	}
+
+	// revert, then a healthy node: the revert is returned, the backup not asked.
+	backup := &fakeL1{}
+	_, err := mk(&fakeL1{err: revert}, backup).EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, revert, err)
+	require.True(t, utils.IsExecutionRevertErr(err))
+	require.Equal(t, 0, backup.calls)
+
+	backup = &fakeL1{}
+	_, err = mk(&fakeL1{err: failing}, backup).EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, failing, err)
+	require.Equal(t, 0, backup.calls)
+
+	// a non-revert JSON-RPC error does not mask a later revert.
+	_, err = mk(&fakeL1{err: rateLimit}, &fakeL1{err: revert}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, revert, err)
+	_, err = mk(&fakeL1{err: netErr}, &fakeL1{err: headerMissing}, &fakeL1{err: revert}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, revert, err)
+
+	// non-revert errors still fail over to a healthy node.
+	gas, err := mk(&fakeL1{err: rateLimit}, &fakeL1{}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(21000), gas)
+	gas, err = mk(&fakeL1{err: netErr}, &fakeL1{}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.NoError(t, err)
+	require.Equal(t, uint64(21000), gas)
+
+	// without a revert, a JSON-RPC error still wins over a later transport error.
+	_, err = mk(&fakeL1{err: rateLimit}, &fakeL1{err: netErr}).EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, rateLimit, err)
+
+	// a revert is a node answer: it does not cool the client down.
+	c := mk(&fakeL1{err: revert}, &fakeL1{})
+	_, _ = c.EstimateGas(ctx, ethereum.CallMsg{})
+	require.Equal(t, []int{0, 1}, c.order())
 }
 
 func (f *fakeL1) BlockNumber(context.Context) (uint64, error) {
@@ -264,7 +322,7 @@ func TestL1ClientsNodeAnswerNoCooldown(t *testing.T) {
 	revert := &fakeL1{err: &fakeRPCErr{"execution reverted"}}
 	c, _ = newCooldownClients(t, revert, &fakeL1{})
 	for i := 0; i < 3; i++ {
-		_, err := c.EstimateGas(ctx, ethereum.CallMsg{})
+		_, err := c.CallContract(ctx, ethereum.CallMsg{}, nil)
 		require.NoError(t, err)
 	}
 	require.Equal(t, 3, revert.calls)

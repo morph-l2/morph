@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"morph-l2/tx-submitter/utils"
+
 	"github.com/morph-l2/go-ethereum"
 	"github.com/morph-l2/go-ethereum/common"
 	"github.com/morph-l2/go-ethereum/core"
@@ -23,7 +25,8 @@ import (
 // fail, the error from the last client is returned, except that a node verdict
 // wins over later transport errors: ethereum.NotFound for transaction/receipt
 // lookups, and a JSON-RPC error (e.g. execution reverted) for EstimateGas and
-// CallContract. SendTransaction has its own error selection, see its doc.
+// CallContract. EstimateGas returns a contract revert at once, and
+// SendTransaction has its own error selection, see their docs.
 //
 // A client whose call fails with a transport error (dial/timeout/HTTP status)
 // is put in cooldown and moved behind the healthy clients, so a node that hangs
@@ -220,9 +223,36 @@ func (c *L1Clients) SuggestGasTipCap(ctx context.Context) (res *big.Int, err err
 	return
 }
 
+// EstimateGas is tried like CallContract, except that a contract revert is a
+// final answer: it is returned at once, without asking the other clients, as
+// with a single node. Otherwise a lagging node's successful estimate, or an
+// earlier non-revert JSON-RPC error (rate limit, header not found), would
+// mask it and the caller would sign the tx, or fall back to a rough gas
+// estimate, for a call a node has simulated reverting. Any other error still
+// fails over.
 func (c *L1Clients) EstimateGas(ctx context.Context, call ethereum.CallMsg) (res uint64, err error) {
-	err = c.tryAllPrefer(ctx, func(cl L1Client) (e error) { res, e = cl.EstimateGas(ctx, call); return }, isRPCReject)
-	return
+	if len(c.Clients) == 0 {
+		return 0, errors.New("no L1 clients available")
+	}
+	var rejectErr, lastErr error
+	for _, i := range c.order() {
+		res, err = c.Clients[i].EstimateGas(ctx, call)
+		c.mark(ctx, i, err)
+		if err == nil {
+			return res, nil
+		}
+		if utils.IsExecutionRevertErr(err) {
+			return 0, err
+		}
+		if rejectErr == nil && isRPCReject(err) {
+			rejectErr = err
+		}
+		lastErr = err
+	}
+	if rejectErr != nil {
+		return 0, rejectErr
+	}
+	return 0, lastErr
 }
 
 // SendTransaction broadcasts tx to the clients in order (clients in cooldown
