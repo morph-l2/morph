@@ -1,14 +1,14 @@
 [package]
 name = "prover-executor-client"
-homepage = "https://github.com/morph-l2/morph/tree/main/prover"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_with.workspace = true
 morph-da-decoder-core = { workspace = true }
 kzg-rs = { workspace = true }
 thiserror = { workspace = true }
@@ -16,20 +16,23 @@ alloy-eips = { workspace = true }
 alloy-rlp = { workspace = true }
 alloy-primitives = { workspace = true, features = [
     "sha3-keccak",
-    "map-hashbrown",
     "rayon",
 ] }
+alloy-consensus = { workspace = true }
 revm = { workspace = true }
-reth-trie.workspace = true
 prover-executor-core.workspace = true
 prover-primitives.workspace = true
 prover-storage-witness.workspace = true
 # prover-utils.workspace = true
-prover-mpt = { workspace = true }
+prover-state = { workspace = true, features = ["revm"] }
+morph-chainspec = { workspace = true }
 morph-revm = { workspace = true }
+morph-primitives = { workspace = true }
 log = { workspace = true }
 
 
 [dev-dependencies]
+minicbor-serde.workspace = true
+bincode.workspace = true
 alloy-consensus.workspace = true
 serde_json = { workspace = true }
