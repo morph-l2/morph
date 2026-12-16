@@ -2,6 +2,7 @@ package derivation
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"os"
 	"testing"
@@ -32,15 +33,22 @@ func TestGetBlob(t *testing.T) {
 	if len(logs) > 0 {
 		for _, lg := range logs {
 			txHash := lg.TxHash
+			block, err := l1Client.BlockByNumber(context.Background(), big.NewInt(int64(lg.BlockNumber)))
+			require.NoError(t, err)
 			tx, _, err := l1Client.TransactionByHash(context.Background(), txHash)
 			require.NoError(t, err)
+			indexedBlobHashes := dataAndHashesFromTxs(block.Transactions(), tx)
+			fmt.Println(indexedBlobHashes)
 			header, err := l1Client.HeaderByNumber(context.Background(), big.NewInt(int64(lg.BlockNumber)))
 			require.NoError(t, err)
-			blobs, err := l1BeaconClient.GetBlobs(context.Background(), L1BlockRef{
-				Time: header.Time,
-			}, tx.BlobHashes())
-			require.NoError(t, err)
-			t.Log(len(blobs))
+			var bts []*BlobSidecar
+			if len(indexedBlobHashes) != 0 {
+				bts, err = l1BeaconClient.GetBlobSidecarsEnhanced(context.Background(), L1BlockRef{
+					Time: header.Time,
+				}, indexedBlobHashes)
+				require.NoError(t, err)
+			}
+			t.Log(len(bts))
 		}
 
 	}
