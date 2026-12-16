@@ -129,6 +129,7 @@ func Main() func(ctx *cli.Context) error {
 		// Connect to L1 and L2 providers. Perform these last since they are the
 		// most expensive.
 		var l1List []iface.L1Client
+		var l1Names []string
 		var chainID *big.Int
 		for _, url := range cfg.L1EthRpcs {
 			c, err := dialRPC(ctx, url)
@@ -147,6 +148,7 @@ func Main() func(ctx *cli.Context) error {
 				return fmt.Errorf("l1 rpc %s chain id %s mismatches %s", url, id, chainID)
 			}
 			l1List = append(l1List, c)
+			l1Names = append(l1Names, url)
 		}
 		if len(l1List) == 0 {
 			return fmt.Errorf("cannot connect to any l1 rpc")
@@ -155,6 +157,7 @@ func Main() func(ctx *cli.Context) error {
 		if err != nil {
 			return err
 		}
+		l1Client.Names = l1Names
 
 		// l2 rpcs
 		var l2Clients []iface.L2Client

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/morph-l2/go-ethereum"
 	"github.com/morph-l2/go-ethereum/common"
@@ -161,4 +162,172 @@ func TestL1ClientsPreferVerdict(t *testing.T) {
 	// HTTP status errors are transport errors, not node verdicts
 	_, err = mk(&fakeL1{err: httpErr}, &fakeL1{err: netErr}).EstimateGas(ctx, ethereum.CallMsg{})
 	require.Equal(t, netErr, err)
+}
+
+func (f *fakeL1) BlockNumber(context.Context) (uint64, error) {
+	f.calls++
+	if f.err != nil {
+		return 0, f.err
+	}
+	return 100, nil
+}
+
+// fakeClock is a manually advanced clock for cooldown tests.
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time          { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+func newCooldownClients(t *testing.T, clients ...*fakeL1) (*L1Clients, *fakeClock) {
+	list := make([]L1Client, len(clients))
+	for i, cl := range clients {
+		list[i] = cl
+	}
+	c, err := NewL1Clients(list)
+	require.NoError(t, err)
+	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	c.now = clk.now
+	return c, clk
+}
+
+// A client failing with a transport error (e.g. hanging until the request
+// timeout) is not tried first again until its cooldown ends, so a sequence of
+// calls (like the per-block reorg backfill) waits on it only once.
+func TestL1ClientsCooldownSkipsFailingClient(t *testing.T) {
+	ctx := context.Background()
+	bad := &fakeL1{err: errors.New("Post \"http://a\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)")}
+	good := &fakeL1{}
+	c, clk := newCooldownClients(t, bad, good)
+
+	for i := 0; i < 20; i++ {
+		n, err := c.BlockNumber(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(100), n)
+	}
+	require.Equal(t, 1, bad.calls, "failing client is tried once, then cooled down")
+	require.Equal(t, 20, good.calls)
+
+	// Cooldown ends after 30s: the preferred client is tried first again.
+	clk.advance(baseClientCooldown - time.Second)
+	_, _ = c.BlockNumber(ctx)
+	require.Equal(t, 1, bad.calls)
+	clk.advance(2 * time.Second)
+	_, _ = c.BlockNumber(ctx)
+	require.Equal(t, 2, bad.calls)
+
+	// Second consecutive failure doubles the cooldown.
+	clk.advance(2*baseClientCooldown - time.Second)
+	_, _ = c.BlockNumber(ctx)
+	require.Equal(t, 2, bad.calls)
+	clk.advance(2 * time.Second)
+	_, _ = c.BlockNumber(ctx)
+	require.Equal(t, 3, bad.calls)
+
+	// Once it answers again its failure count is reset.
+	bad.err = nil
+	clk.advance(maxClientCooldown)
+	_, _ = c.BlockNumber(ctx)
+	require.Equal(t, 4, bad.calls)
+	_, _ = c.BlockNumber(ctx)
+	require.Equal(t, 5, bad.calls, "recovered client is preferred again")
+	require.Equal(t, clientHealth{}, c.health[0])
+}
+
+func TestL1ClientsCooldownCapped(t *testing.T) {
+	bad := &fakeL1{err: errors.New("connection refused")}
+	c, _ := newCooldownClients(t, bad, &fakeL1{})
+	for i := 1; i <= 10; i++ {
+		c.mark(context.Background(), 0, bad.err)
+		got := c.health[0].downUntil.Sub(c.clock())
+		require.LessOrEqual(t, got, maxClientCooldown)
+		require.Greater(t, got, time.Duration(0))
+	}
+	require.Equal(t, maxClientCooldown, c.health[0].downUntil.Sub(c.clock()))
+}
+
+// A node answer (NotFound, JSON-RPC error) means the node is reachable, so it
+// must not be cooled down: a node missing a receipt is exactly what failover
+// to the next client is for.
+func TestL1ClientsNodeAnswerNoCooldown(t *testing.T) {
+	ctx := context.Background()
+	want := &types.Receipt{Status: 1}
+	missing := &fakeL1{err: ethereum.NotFound}
+	good := &fakeL1{receipt: want}
+	c, _ := newCooldownClients(t, missing, good)
+	for i := 0; i < 3; i++ {
+		got, err := c.TransactionReceipt(ctx, common.Hash{})
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	require.Equal(t, 3, missing.calls)
+
+	revert := &fakeL1{err: &fakeRPCErr{"execution reverted"}}
+	c, _ = newCooldownClients(t, revert, &fakeL1{})
+	for i := 0; i < 3; i++ {
+		_, err := c.EstimateGas(ctx, ethereum.CallMsg{})
+		require.NoError(t, err)
+	}
+	require.Equal(t, 3, revert.calls)
+
+	// "notifications not supported" fails locally on HTTP clients.
+	require.False(t, isTransportErr(rpc.ErrNotificationsUnsupported))
+}
+
+// With every client cooling down they are all still tried, in configured
+// order, and the usual error selection applies.
+func TestL1ClientsAllCoolingStillTried(t *testing.T) {
+	ctx := context.Background()
+	a := &fakeL1{err: errors.New("a down")}
+	b := &fakeL1{err: errors.New("b down")}
+	c, _ := newCooldownClients(t, a, b)
+
+	_, err := c.BlockNumber(ctx)
+	require.EqualError(t, err, "b down")
+	_, err = c.BlockNumber(ctx)
+	require.EqualError(t, err, "b down")
+	require.Equal(t, 2, a.calls)
+	require.Equal(t, 2, b.calls)
+
+	// a recovers while still in cooldown: it is still reached and clears it,
+	// which puts it back in front of b (still cooling down).
+	a.err = nil
+	_, err = c.BlockNumber(ctx)
+	require.NoError(t, err)
+	require.Equal(t, clientHealth{}, c.health[0])
+	require.Equal(t, []int{0, 1}, c.order())
+	require.Equal(t, 2, b.calls)
+}
+
+// A failure caused by the caller's own context says nothing about the node.
+func TestL1ClientsCallerCancelNoCooldown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a := &fakeL1{err: context.Canceled}
+	b := &fakeL1{err: context.Canceled}
+	c, _ := newCooldownClients(t, a, b)
+	_, err := c.BlockNumber(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []int{0, 1}, c.order())
+	require.Equal(t, clientHealth{}, c.health[0])
+}
+
+// SendTransaction uses the same cooldown ordering.
+func TestL1ClientsSendTransactionCooldown(t *testing.T) {
+	ctx := context.Background()
+	bad := &fakeL1{err: errors.New("i/o timeout")}
+	good := &fakeL1{}
+	c, _ := newCooldownClients(t, bad, good)
+	for i := 0; i < 3; i++ {
+		require.NoError(t, c.SendTransaction(ctx, nil))
+	}
+	require.Equal(t, 1, bad.calls)
+	require.Equal(t, 3, good.calls)
+
+	// A rejection keeps the node preferred.
+	rej := &fakeL1{err: &fakeRPCErr{"replacement transaction underpriced"}}
+	c, _ = newCooldownClients(t, rej, &fakeL1{})
+	for i := 0; i < 3; i++ {
+		require.NoError(t, c.SendTransaction(ctx, nil))
+	}
+	require.Equal(t, 3, rej.calls)
 }

@@ -3,13 +3,17 @@ package iface
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/morph-l2/go-ethereum"
 	"github.com/morph-l2/go-ethereum/common"
 	"github.com/morph-l2/go-ethereum/core"
 	"github.com/morph-l2/go-ethereum/core/types"
+	"github.com/morph-l2/go-ethereum/log"
 	"github.com/morph-l2/go-ethereum/rpc"
 )
 
@@ -20,9 +24,34 @@ import (
 // wins over later transport errors: ethereum.NotFound for transaction/receipt
 // lookups, and a JSON-RPC error (e.g. execution reverted) for EstimateGas and
 // CallContract. SendTransaction has its own error selection, see its doc.
+//
+// A client whose call fails with a transport error (dial/timeout/HTTP status)
+// is put in cooldown and moved behind the healthy clients, so a node that hangs
+// until the request timeout is not waited on again by every following call.
+// The cooldown doubles on each consecutive transport failure, up to
+// maxClientCooldown, and is cleared once the client answers again (a result,
+// ethereum.NotFound or a JSON-RPC error all count as an answer). A client in
+// cooldown is still tried last, so when every client is cooling down they are
+// all tried in the configured order, as without cooldown.
 type L1Clients struct {
 	Clients []L1Client
+	// Names optionally labels Clients (same index) in logs, e.g. the RPC URL.
+	Names []string
+
+	mu     sync.Mutex
+	health []clientHealth
+	now    func() time.Time
 }
+
+type clientHealth struct {
+	fails     int       // consecutive transport failures
+	downUntil time.Time // cooldown end; zero when healthy
+}
+
+const (
+	baseClientCooldown = 30 * time.Second
+	maxClientCooldown  = 5 * time.Minute
+)
 
 var _ L1Client = (*L1Clients)(nil)
 
@@ -37,21 +66,106 @@ func NewL1Clients(clients []L1Client) (*L1Clients, error) {
 // Len returns the number of configured L1 clients.
 func (c *L1Clients) Len() int { return len(c.Clients) }
 
+func (c *L1Clients) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// healthLocked returns the per-client health slice, sized to Clients.
+// Caller must hold c.mu.
+func (c *L1Clients) healthLocked() []clientHealth {
+	if len(c.health) != len(c.Clients) {
+		c.health = make([]clientHealth, len(c.Clients))
+	}
+	return c.health
+}
+
+func (c *L1Clients) name(i int) string {
+	if i < len(c.Names) && c.Names[i] != "" {
+		return c.Names[i]
+	}
+	return fmt.Sprintf("#%d", i)
+}
+
+// order returns the client indexes to try: clients not in cooldown first, then
+// the ones in cooldown, each group in the configured order.
+func (c *L1Clients) order() []int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	health := c.healthLocked()
+	now := c.clock()
+	idx := make([]int, 0, len(c.Clients))
+	var cooling []int
+	for i := range c.Clients {
+		if now.Before(health[i].downUntil) {
+			cooling = append(cooling, i)
+		} else {
+			idx = append(idx, i)
+		}
+	}
+	return append(idx, cooling...)
+}
+
+// isTransportErr reports whether err means the client did not answer
+// (dial/timeout/HTTP status/broken response), as opposed to a node answer:
+// success, ethereum.NotFound or a JSON-RPC error. A subscription on an HTTP
+// client fails locally without reaching the node, so it is not a transport
+// error either.
+func isTransportErr(err error) bool {
+	return err != nil && !isNotFound(err) && !isRPCReject(err) &&
+		!errors.Is(err, rpc.ErrNotificationsUnsupported)
+}
+
+// mark records the outcome of a call to client i. A failure caused by the
+// caller's own context (cancelled or past its deadline) says nothing about the
+// node and is ignored.
+func (c *L1Clients) mark(ctx context.Context, i int, err error) {
+	transport := isTransportErr(err)
+	if transport && ctx.Err() != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h := &c.healthLocked()[i]
+	if !transport {
+		if h.fails > 0 {
+			log.Info("L1 RPC client recovered, cooldown cleared", "client", c.name(i), "failures", h.fails)
+		}
+		*h = clientHealth{}
+		return
+	}
+	now := c.clock()
+	wasCooling := now.Before(h.downUntil)
+	h.fails++
+	// 30s, 1m, 2m, 4m, then capped at 5m
+	cooldown := min(baseClientCooldown<<min(h.fails-1, 4), maxClientCooldown)
+	h.downUntil = now.Add(cooldown)
+	// Log on entering cooldown only: while every client is down, each call
+	// still reaches the cooling ones and would log on every failure.
+	if !wasCooling {
+		log.Warn("L1 RPC client failed, moved behind healthy clients",
+			"client", c.name(i), "consecutive_failures", h.fails, "cooldown", cooldown, "err", err)
+	}
+}
+
 // tryAll runs fn on each client in order until one succeeds.
-func (c *L1Clients) tryAll(fn func(L1Client) error) error {
-	return c.tryAllPrefer(fn, nil)
+func (c *L1Clients) tryAll(ctx context.Context, fn func(L1Client) error) error {
+	return c.tryAllPrefer(ctx, fn, nil)
 }
 
 // tryAllPrefer is tryAll, but when every client fails it returns the first
 // error matching prefer (if any) instead of the last one, so a node's verdict
 // is not masked by a later client's transport error.
-func (c *L1Clients) tryAllPrefer(fn func(L1Client) error, prefer func(error) bool) error {
+func (c *L1Clients) tryAllPrefer(ctx context.Context, fn func(L1Client) error, prefer func(error) bool) error {
 	if len(c.Clients) == 0 {
 		return errors.New("no L1 clients available")
 	}
 	var preferErr, lastErr error
-	for _, client := range c.Clients {
-		err := fn(client)
+	for _, i := range c.order() {
+		err := fn(c.Clients[i])
+		c.mark(ctx, i, err)
 		if err == nil {
 			return nil
 		}
@@ -77,41 +191,42 @@ func isRPCReject(err error) bool {
 }
 
 func (c *L1Clients) CodeAt(ctx context.Context, contract common.Address, blockNumber *big.Int) (res []byte, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.CodeAt(ctx, contract, blockNumber); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.CodeAt(ctx, contract, blockNumber); return })
 	return
 }
 
 func (c *L1Clients) CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) (res []byte, err error) {
-	err = c.tryAllPrefer(func(cl L1Client) (e error) { res, e = cl.CallContract(ctx, call, blockNumber); return }, isRPCReject)
+	err = c.tryAllPrefer(ctx, func(cl L1Client) (e error) { res, e = cl.CallContract(ctx, call, blockNumber); return }, isRPCReject)
 	return
 }
 
 func (c *L1Clients) PendingCodeAt(ctx context.Context, account common.Address) (res []byte, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.PendingCodeAt(ctx, account); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.PendingCodeAt(ctx, account); return })
 	return
 }
 
 func (c *L1Clients) PendingNonceAt(ctx context.Context, account common.Address) (res uint64, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.PendingNonceAt(ctx, account); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.PendingNonceAt(ctx, account); return })
 	return
 }
 
 func (c *L1Clients) SuggestGasPrice(ctx context.Context) (res *big.Int, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.SuggestGasPrice(ctx); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.SuggestGasPrice(ctx); return })
 	return
 }
 
 func (c *L1Clients) SuggestGasTipCap(ctx context.Context) (res *big.Int, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.SuggestGasTipCap(ctx); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.SuggestGasTipCap(ctx); return })
 	return
 }
 
 func (c *L1Clients) EstimateGas(ctx context.Context, call ethereum.CallMsg) (res uint64, err error) {
-	err = c.tryAllPrefer(func(cl L1Client) (e error) { res, e = cl.EstimateGas(ctx, call); return }, isRPCReject)
+	err = c.tryAllPrefer(ctx, func(cl L1Client) (e error) { res, e = cl.EstimateGas(ctx, call); return }, isRPCReject)
 	return
 }
 
-// SendTransaction broadcasts tx to the clients in order. Unlike tryAll it
+// SendTransaction broadcasts tx to the clients in order (clients in cooldown
+// last, see L1Clients). Unlike tryAll it
 // keeps the node's verdict from being masked by a later client's transport
 // error:
 //   - "already known": the tx is already in a node's pool, treated as success.
@@ -127,8 +242,9 @@ func (c *L1Clients) SendTransaction(ctx context.Context, tx *types.Transaction) 
 		return errors.New("no L1 clients available")
 	}
 	var rejectErr, lastErr error
-	for _, cl := range c.Clients {
-		err := cl.SendTransaction(ctx, tx)
+	for _, i := range c.order() {
+		err := c.Clients[i].SendTransaction(ctx, tx)
+		c.mark(ctx, i, err)
 		if err == nil || strings.Contains(err.Error(), core.ErrAlreadyKnown.Error()) {
 			return nil
 		}
@@ -148,22 +264,22 @@ func (c *L1Clients) SendTransaction(ctx context.Context, tx *types.Transaction) 
 }
 
 func (c *L1Clients) FilterLogs(ctx context.Context, query ethereum.FilterQuery) (res []types.Log, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.FilterLogs(ctx, query); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.FilterLogs(ctx, query); return })
 	return
 }
 
 func (c *L1Clients) SubscribeFilterLogs(ctx context.Context, query ethereum.FilterQuery, ch chan<- types.Log) (res ethereum.Subscription, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.SubscribeFilterLogs(ctx, query, ch); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.SubscribeFilterLogs(ctx, query, ch); return })
 	return
 }
 
 func (c *L1Clients) SubscribeNewHead(ctx context.Context, ch chan<- *types.Header) (res ethereum.Subscription, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.SubscribeNewHead(ctx, ch); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.SubscribeNewHead(ctx, ch); return })
 	return
 }
 
 func (c *L1Clients) TransactionByHash(ctx context.Context, hash common.Hash) (tx *types.Transaction, isPending bool, err error) {
-	err = c.tryAllPrefer(func(cl L1Client) (e error) {
+	err = c.tryAllPrefer(ctx, func(cl L1Client) (e error) {
 		tx, isPending, e = cl.TransactionByHash(ctx, hash)
 		if e == nil && tx == nil {
 			return ethereum.NotFound
@@ -174,7 +290,7 @@ func (c *L1Clients) TransactionByHash(ctx context.Context, hash common.Hash) (tx
 }
 
 func (c *L1Clients) TransactionReceipt(ctx context.Context, txHash common.Hash) (res *types.Receipt, err error) {
-	err = c.tryAllPrefer(func(cl L1Client) (e error) {
+	err = c.tryAllPrefer(ctx, func(cl L1Client) (e error) {
 		res, e = cl.TransactionReceipt(ctx, txHash)
 		if e == nil && res == nil {
 			return ethereum.NotFound
@@ -185,26 +301,26 @@ func (c *L1Clients) TransactionReceipt(ctx context.Context, txHash common.Hash) 
 }
 
 func (c *L1Clients) BlockByNumber(ctx context.Context, number *big.Int) (res *types.Block, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.BlockByNumber(ctx, number); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.BlockByNumber(ctx, number); return })
 	return
 }
 
 func (c *L1Clients) NonceAt(ctx context.Context, account common.Address, blockNumber *big.Int) (res uint64, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.NonceAt(ctx, account, blockNumber); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.NonceAt(ctx, account, blockNumber); return })
 	return
 }
 
 func (c *L1Clients) BalanceAt(ctx context.Context, account common.Address, blockNumber *big.Int) (res *big.Int, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.BalanceAt(ctx, account, blockNumber); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.BalanceAt(ctx, account, blockNumber); return })
 	return
 }
 
 func (c *L1Clients) HeaderByNumber(ctx context.Context, number *big.Int) (res *types.Header, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.HeaderByNumber(ctx, number); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.HeaderByNumber(ctx, number); return })
 	return
 }
 
 func (c *L1Clients) BlockNumber(ctx context.Context) (res uint64, err error) {
-	err = c.tryAll(func(cl L1Client) (e error) { res, e = cl.BlockNumber(ctx); return })
+	err = c.tryAll(ctx, func(cl L1Client) (e error) { res, e = cl.BlockNumber(ctx); return })
 	return
 }
