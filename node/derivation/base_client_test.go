@@ -17,49 +17,43 @@ import (
 )
 
 // The fallback verifies blob content, so accept-path stubs must serve a real
-// (blob, commitment) pair; the all-zero blob is the cheapest valid one.
+// blob; the all-zero blob is the cheapest valid one.
 var (
-	hex32 = "0x" + strings.Repeat("00", 32)
-	hex48 = "0x" + strings.Repeat("00", 48)
+	zeroBlobHex  = "0x" + strings.Repeat("00", BlobSize)
+	zeroBlobHash = mustBlobHash(zeroBlobHex)
 
-	zeroBlobHex        = "0x" + strings.Repeat("00", BlobSize)
-	zeroBlobCommitment = mustZeroBlobCommitment()
-	zeroBlobHash       = KZGToVersionedHash(zeroBlobCommitment)
-
-	// Valid blob bytes served under the zero blob's commitment: count and
-	// commitment lookup pass, only verifyBlob catches it.
-	corruptBlobHex = "0x01" + strings.Repeat("00", BlobSize-1)
+	// A valid blob that is not the requested one.
+	otherBlobHex  = "0x01" + strings.Repeat("00", BlobSize-1)
+	otherBlobHash = mustBlobHash(otherBlobHex)
 )
 
-func mustZeroBlobCommitment() kzg4844.Commitment {
-	var blob Blob
-	commitment, err := kzg4844.BlobToCommitment(blob.KZGBlob())
+func mustBlobHash(blobHex string) common.Hash {
+	var blob kzg4844.Blob
+	copy(blob[:], hexutil.MustDecode(blobHex))
+	commitment, err := kzg4844.BlobToCommitment(&blob)
 	if err != nil {
 		panic(err)
 	}
-	return commitment
+	return KZGToVersionedHash(commitment)
 }
 
-func sidecarJSON(index int, blobHex, commitmentHex string) string {
-	return fmt.Sprintf(`{"block_root":%q,"slot":"1","blob":%q,"index":"%d","kzg_commitment":%q,"kzg_proof":%q}`,
-		hex32, blobHex, index, commitmentHex, hex48)
-}
-
-// beaconBehavior controls what a stub beacon returns for blob_sidecars.
+// beaconBehavior controls what a stub beacon returns for blobs.
 type beaconBehavior int
 
 const (
-	beaconServesBlob            beaconBehavior = iota // 200 with one valid sidecar
-	beaconServesEmpty                                 // 200 with an empty list (pruned / not indexed)
-	beaconServerError                                 // 500
-	beaconServesCorruptBlob                           // 200, right count and commitment, blob bytes do not match
-	beaconServesWrongCommitment                       // 200, right count, commitment of some other blob
-	beaconServesNullSidecar                           // 200, JSON null entry in the sidecar list
+	beaconServesBlob      beaconBehavior = iota // 200 with the requested blob
+	beaconServesEmpty                           // 200 with an empty list (pruned / not indexed)
+	beaconServerError                           // 500
+	beaconServesOtherBlob                       // 200, right count, blob bytes hash to something else
+	beaconServesNullBlob                        // 200, JSON null entry in the blob list
+	beaconServesShortBlob                       // 200, entry of the wrong length
+	beaconRejectsFilter                         // 400 on versioned_hashes, whole slot otherwise
+	beaconServesWholeSlot                       // ignores the filter, serves both blobs in block order
 )
 
 // newStubBeacon serves the genesis + spec endpoints (needed for slot math) and
-// answers blob_sidecars according to behavior. It returns the base URL and a
-// counter of blob_sidecars requests received.
+// answers blobs according to behavior. It returns the base URL and a counter
+// of blobs requests received.
 func newStubBeacon(t *testing.T, behavior beaconBehavior) (string, *int32) {
 	t.Helper()
 	var blobHits int32
@@ -69,21 +63,29 @@ func newStubBeacon(t *testing.T, behavior beaconBehavior) (string, *int32) {
 			_, _ = w.Write([]byte(`{"data":{"genesis_time":"0"}}`))
 		case strings.Contains(r.URL.Path, specMethod):
 			_, _ = w.Write([]byte(`{"data":{"SECONDS_PER_SLOT":"12"}}`))
-		case strings.Contains(r.URL.Path, sidecarsMethodPrefix):
+		case strings.Contains(r.URL.Path, blobsMethodPrefix):
 			atomic.AddInt32(&blobHits, 1)
 			switch behavior {
 			case beaconServesBlob:
-				_, _ = w.Write([]byte(`{"data":[` + sidecarJSON(0, zeroBlobHex, hexutil.Encode(zeroBlobCommitment[:])) + `]}`))
+				_, _ = fmt.Fprintf(w, `{"data":[%q]}`, zeroBlobHex)
 			case beaconServesEmpty:
 				_, _ = w.Write([]byte(`{"data":[]}`))
 			case beaconServerError:
 				w.WriteHeader(http.StatusInternalServerError)
-			case beaconServesCorruptBlob:
-				_, _ = w.Write([]byte(`{"data":[` + sidecarJSON(0, corruptBlobHex, hexutil.Encode(zeroBlobCommitment[:])) + `]}`))
-			case beaconServesWrongCommitment:
-				_, _ = w.Write([]byte(`{"data":[` + sidecarJSON(0, zeroBlobHex, hex48) + `]}`))
-			case beaconServesNullSidecar:
+			case beaconServesOtherBlob:
+				_, _ = fmt.Fprintf(w, `{"data":[%q]}`, otherBlobHex)
+			case beaconServesNullBlob:
 				_, _ = w.Write([]byte(`{"data":[null]}`))
+			case beaconServesShortBlob:
+				_, _ = w.Write([]byte(`{"data":["0x00"]}`))
+			case beaconRejectsFilter:
+				if r.URL.Query().Has("versioned_hashes") {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"data":[%q,%q]}`, otherBlobHex, zeroBlobHex)
+			case beaconServesWholeSlot:
+				_, _ = fmt.Fprintf(w, `{"data":[%q,%q]}`, otherBlobHex, zeroBlobHex)
 			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -93,12 +95,7 @@ func newStubBeacon(t *testing.T, behavior beaconBehavior) (string, *int32) {
 	return srv.URL, &blobHits
 }
 
-func oneHash() []IndexedBlobHash {
-	return []IndexedBlobHash{{Index: 0, Hash: zeroBlobHash}}
-}
-
-// wantHashes is the verification set the caller always has (tx.BlobHashes()),
-// independent of whether index hints could be built.
+// wantHashes is the verification set the caller has (tx.BlobHashes()).
 func wantHashes() []common.Hash {
 	return []common.Hash{zeroBlobHash}
 }
@@ -114,7 +111,7 @@ func (h canceledHTTP) Get(ctx context.Context, _ string, _ http.Header) (*http.R
 
 func fetch(t *testing.T, c *FallbackBeaconClient) (types.BlobTxSidecar, error) {
 	t.Helper()
-	return c.GetVerifiedBlobSidecar(context.Background(), L1BlockRef{Time: 12}, wantHashes(), oneHash())
+	return c.GetVerifiedBlobSidecar(context.Background(), L1BlockRef{Time: 12}, wantHashes())
 }
 
 // The primary serves the blob and the fallback is never queried.
@@ -167,81 +164,61 @@ func TestFallbackBeacon_FallsBackOnTransportError(t *testing.T) {
 	require.Positive(t, atomic.LoadInt32(fallbackHits))
 }
 
-// 200 with the right count and commitment but corrupted blob bytes must
+// 200 with the right count but blob bytes that do not hash to the requested
+// versioned hash (corruption, or another fork's blobs at the same slot) must
 // trigger fallback instead of handing bad bytes downstream.
-func TestFallbackBeacon_FallsBackOnCorruptBlobContent(t *testing.T) {
-	primary, primaryHits := newStubBeacon(t, beaconServesCorruptBlob)
-	fallback, fallbackHits := newStubBeacon(t, beaconServesBlob)
+func TestFallbackBeacon_FallsBackOnUnverifiableBlob(t *testing.T) {
+	for name, behavior := range map[string]beaconBehavior{
+		"other blob": beaconServesOtherBlob,
+		"null entry": beaconServesNullBlob,
+		"bad length": beaconServesShortBlob,
+	} {
+		t.Run(name, func(t *testing.T) {
+			primary, primaryHits := newStubBeacon(t, behavior)
+			fallback, fallbackHits := newStubBeacon(t, beaconServesBlob)
 
-	c := NewFallbackBeaconClient([]string{primary, fallback}, nil, nil)
-	sidecars, err := fetch(t, c)
-	require.NoError(t, err)
-	require.Len(t, sidecars.Blobs, 1)
-	require.Positive(t, atomic.LoadInt32(primaryHits))
-	require.Positive(t, atomic.LoadInt32(fallbackHits), "corrupt blob content must trigger fallback")
+			c := NewFallbackBeaconClient([]string{primary, fallback}, nil, nil)
+			sidecars, err := fetch(t, c)
+			require.NoError(t, err)
+			require.Len(t, sidecars.Blobs, 1)
+			require.Positive(t, atomic.LoadInt32(primaryHits))
+			require.Positive(t, atomic.LoadInt32(fallbackHits))
+		})
+	}
 }
 
-// 200 with the right count but none of the sidecars carries the requested
-// hash (e.g. another fork's sidecars at the same slot) must trigger fallback.
-func TestFallbackBeacon_FallsBackOnMissingRequestedHash(t *testing.T) {
-	primary, primaryHits := newStubBeacon(t, beaconServesWrongCommitment)
-	fallback, fallbackHits := newStubBeacon(t, beaconServesBlob)
-
-	c := NewFallbackBeaconClient([]string{primary, fallback}, nil, nil)
-	sidecars, err := fetch(t, c)
-	require.NoError(t, err)
-	require.Len(t, sidecars.Blobs, 1)
-	require.Positive(t, atomic.LoadInt32(primaryHits))
-	require.Positive(t, atomic.LoadInt32(fallbackHits), "missing requested hash must trigger fallback")
-}
-
-// A JSON null in the sidecar list decodes to a nil pointer; it must count as
-// a verification failure and trigger fallback, not panic.
-func TestFallbackBeacon_FallsBackOnNullSidecar(t *testing.T) {
-	primary, primaryHits := newStubBeacon(t, beaconServesNullSidecar)
-	fallback, fallbackHits := newStubBeacon(t, beaconServesBlob)
-
-	c := NewFallbackBeaconClient([]string{primary, fallback}, nil, nil)
-	sidecars, err := fetch(t, c)
-	require.NoError(t, err)
-	require.Len(t, sidecars.Blobs, 1)
-	require.Positive(t, atomic.LoadInt32(primaryHits))
-	require.Positive(t, atomic.LoadInt32(fallbackHits), "null sidecar must trigger fallback")
-}
-
-// The #745 self-heal: when the caller cannot build index hints (the L1 block
-// body was unavailable), it passes nil hints. The client must still fetch all
-// sidecars at the slot and authenticate them by hash — a nil hint is NOT a
-// failure and must not become a hard error.
-func TestFallbackBeacon_VerifiesWithoutIndexHints(t *testing.T) {
-	primary, primaryHits := newStubBeacon(t, beaconServesBlob)
+// A beacon that rejects the versioned_hashes filter is retried without it and
+// the wanted blob is picked out of the whole slot by hash.
+func TestFallbackBeacon_FetchesWholeSlotWhenFilterRejected(t *testing.T) {
+	primary, primaryHits := newStubBeacon(t, beaconRejectsFilter)
 
 	c := NewFallbackBeaconClient([]string{primary}, nil, nil)
-	sidecar, err := c.GetVerifiedBlobSidecar(context.Background(), L1BlockRef{Time: 12}, wantHashes(), nil)
+	sidecar, err := fetch(t, c)
 	require.NoError(t, err)
 	require.Len(t, sidecar.Blobs, 1)
-	require.Positive(t, atomic.LoadInt32(primaryHits))
+	require.EqualValues(t, 2, atomic.LoadInt32(primaryHits))
 }
 
-// Verification stays active on the no-index fetch-all path: a corrupt primary
-// must still rotate to a healthy fallback even without index hints.
-func TestFallbackBeacon_FallsBackWithoutIndexHintsOnCorruptContent(t *testing.T) {
-	primary, primaryHits := newStubBeacon(t, beaconServesCorruptBlob)
-	fallback, fallbackHits := newStubBeacon(t, beaconServesBlob)
+// The result follows the tx's hash order, not the beacon's block order.
+func TestFallbackBeacon_ReturnsBlobsInWantedOrder(t *testing.T) {
+	primary, _ := newStubBeacon(t, beaconServesWholeSlot)
 
-	c := NewFallbackBeaconClient([]string{primary, fallback}, nil, nil)
-	sidecar, err := c.GetVerifiedBlobSidecar(context.Background(), L1BlockRef{Time: 12}, wantHashes(), nil)
+	c := NewFallbackBeaconClient([]string{primary}, nil, nil)
+	want := []common.Hash{zeroBlobHash, otherBlobHash}
+	sidecar, err := c.GetVerifiedBlobSidecar(context.Background(), L1BlockRef{Time: 12}, want)
 	require.NoError(t, err)
-	require.Len(t, sidecar.Blobs, 1)
-	require.Positive(t, atomic.LoadInt32(primaryHits))
-	require.Positive(t, atomic.LoadInt32(fallbackHits), "corrupt content must trigger fallback even without index hints")
+	require.Len(t, sidecar.Blobs, 2)
+	for i, commitment := range sidecar.Commitments {
+		require.Equal(t, want[i], KZGToVersionedHash(commitment))
+	}
+	require.Equal(t, hexutil.MustDecode(zeroBlobHex), sidecar.Blobs[0][:])
 }
 
 // A client constructed with no endpoints must error instead of silently
 // returning an empty sidecar as success.
 func TestFallbackBeacon_NoEndpointsReturnsError(t *testing.T) {
 	c := NewFallbackBeaconClient(nil, nil, nil)
-	sidecar, err := c.GetVerifiedBlobSidecar(context.Background(), L1BlockRef{Time: 12}, wantHashes(), nil)
+	sidecar, err := c.GetVerifiedBlobSidecar(context.Background(), L1BlockRef{Time: 12}, wantHashes())
 	require.Error(t, err)
 	require.Empty(t, sidecar.Blobs)
 }
@@ -258,7 +235,7 @@ func TestFallbackBeacon_StopsOnContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	sidecars, err := c.GetVerifiedBlobSidecar(ctx, L1BlockRef{Time: 12}, wantHashes(), oneHash())
+	sidecars, err := c.GetVerifiedBlobSidecar(ctx, L1BlockRef{Time: 12}, wantHashes())
 
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, sidecars.Blobs)
@@ -266,7 +243,7 @@ func TestFallbackBeacon_StopsOnContextCancellation(t *testing.T) {
 	require.Zero(t, atomic.LoadInt32(&fallbackCalls))
 }
 
-// Every configured beacon answers 200 with an empty sidecar list (blob
+// Every configured beacon answers 200 with an empty blob list (blob
 // pruned everywhere / not yet indexed): the caller must get an error, never
 // an empty sidecar as success.
 func TestFallbackBeacon_AllEmptyReturnsError(t *testing.T) {
@@ -276,7 +253,7 @@ func TestFallbackBeacon_AllEmptyReturnsError(t *testing.T) {
 	c := NewFallbackBeaconClient([]string{primary, fallback}, nil, nil)
 	sidecar, err := fetch(t, c)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "no sidecars")
+	require.Contains(t, err.Error(), "no blobs")
 	require.Empty(t, sidecar.Blobs)
 	require.Positive(t, atomic.LoadInt32(primaryHits))
 	require.Positive(t, atomic.LoadInt32(fallbackHits))
@@ -286,7 +263,7 @@ func TestFallbackBeacon_AllEmptyReturnsError(t *testing.T) {
 // every endpoint's failure is recorded in metrics.
 func TestFallbackBeacon_AllFailReturnsError(t *testing.T) {
 	primary, primaryHits := newStubBeacon(t, beaconServesEmpty)
-	fallback, fallbackHits := newStubBeacon(t, beaconServesCorruptBlob)
+	fallback, fallbackHits := newStubBeacon(t, beaconServesOtherBlob)
 
 	m := PrometheusMetrics("morphnode_test_" + t.Name())
 	c := NewFallbackBeaconClient([]string{primary, fallback}, nil, m)
