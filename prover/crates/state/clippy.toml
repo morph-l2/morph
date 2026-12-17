@@ -1,0 +1,6 @@
+# The non-`try_*` trie accessors unwrap internally and panic on unresolved (witness-omitted) nodes.
+disallowed-methods = [
+    { path = "stateless_mpt::CachedTrie::get", reason = "panics on unresolved nodes, use try_get" },
+    { path = "stateless_mpt::CachedTrie::remove", reason = "panics on unresolved nodes, use try_remove" },
+    { path = "stateless_mpt::CachedTrie::insert", reason = "panics on unresolved nodes, use try_insert" },
+]
