@@ -122,7 +122,7 @@ func isTransportErr(err error) bool {
 }
 
 // mark records the outcome of a call to client i. A failure caused by the
-// caller's own context (cancelled or past its deadline) says nothing about the
+// caller's own context (canceled or past its deadline) says nothing about the
 // node and is ignored.
 func (c *L1Clients) mark(ctx context.Context, i int, err error) {
 	transport := isTransportErr(err)
