@@ -4,7 +4,7 @@ use ethers::{
 };
 use eyre::anyhow;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::collections::HashMap;
 
 use super::{
     blob::{decompress_batch, kzg_to_versioned_hash, Blob},
@@ -13,86 +13,104 @@ use super::{
     MAX_BLOB_TX_PAYLOAD_SIZE,
 };
 
+/// Compute the EIP-4844 versioned hash of a blob: the beacon blobs endpoint
+/// serves no commitment, so it is derived from the blob itself. This binds the
+/// blob bytes to the hash, a stronger check than trusting a served commitment.
+pub(super) fn blob_versioned_hash(blob: &[u8]) -> Result<H256, ScalarError> {
+    let kzg_blob = c_kzg::Blob::from_bytes(blob)
+        .map_err(|e| ScalarError::CalculateError(anyhow!("invalid blob: {:?}", e)))?;
+    let commitment =
+        c_kzg::KzgCommitment::blob_to_kzg_commitment(&kzg_blob, c_kzg::ethereum_kzg_settings())
+            .map_err(|e| {
+                ScalarError::CalculateError(anyhow!("failed to compute kzg commitment: {:?}", e))
+            })?;
+    Ok(kzg_to_versioned_hash(commitment.as_slice()))
+}
+
 /// Extract the full batch data from multiple blobs.
 /// All blobs belong to the same batch: the batch is compressed as a whole, split into
 /// multiple segments (each at most 4096 * 31 bytes), and then encoded into BLS12-381
 /// field elements stored in the blobs.
 /// This function remains compatible with the single-blob case.
+///
+/// `blobs` is the hex-encoded data served by the beacon blobs endpoint. Blobs are
+/// matched to `indexed_hashes` by their recomputed versioned hash, so the result
+/// does not depend on the order or count the beacon returned (e.g. a node that
+/// ignores the versioned_hashes filter, or blobs of another fork at the slot).
 pub(super) fn extract_tx_payload(
     indexed_hashes: Vec<IndexedBlobHash>,
-    sidecars: &[Value],
+    blobs: &[Option<String>],
 ) -> Result<Vec<u8>, ScalarError> {
     let num_blobs = indexed_hashes.len();
+
+    let mut by_hash: HashMap<H256, Vec<u8>> = HashMap::with_capacity(blobs.len());
+    for (i, encoded_blob) in blobs.iter().enumerate() {
+        // A null entry or undecodable blob cannot match any hash; skip it and let the
+        // missing-hash check below report the failure.
+        let Some(encoded_blob) = encoded_blob else {
+            log::warn!("beacon returned a null blob at position {}", i);
+            continue;
+        };
+        let decoded_blob = match hex::decode(encoded_blob) {
+            Ok(b) if b.len() == MAX_BLOB_TX_PAYLOAD_SIZE => b,
+            Ok(b) => {
+                log::warn!(
+                    "beacon returned a blob of invalid length {} at position {}",
+                    b.len(),
+                    i
+                );
+                continue;
+            }
+            Err(e) => {
+                log::warn!("failed to decode blob at position {}: {}", i, e);
+                continue;
+            }
+        };
+        match blob_versioned_hash(&decoded_blob) {
+            Ok(hash) => {
+                by_hash.insert(hash, decoded_blob);
+            }
+            Err(e) => log::warn!("failed to verify blob at position {}: {}", i, e),
+        }
+    }
+
     let mut combined_payload = Vec::<u8>::new();
     for i_h in indexed_hashes {
-        if let Some(sidecar) = sidecars.iter().find(|sidecar| {
-            sidecar["index"].as_str().unwrap_or("1000").parse::<u64>().unwrap_or(1000) == i_h.index
-        }) {
-            let kzg_commitment = sidecar["kzg_commitment"].as_str().ok_or_else(|| {
-                ScalarError::CalculateError(anyhow!("Failed to fetch kzg commitment from blob"))
-            })?;
-            let decoded_commitment: Vec<u8> =
-                hex::decode(kzg_commitment).map_err(|e| ScalarError::CalculateError(e.into()))?;
-            let actual_versioned_hash = kzg_to_versioned_hash(&decoded_commitment);
-
-            if i_h.hash != actual_versioned_hash {
-                log::error!(
-                    "expected hash {:?} for blob at index {:?} but got {:?}",
-                    i_h.hash,
-                    i_h.index,
-                    actual_versioned_hash
-                );
-
-                return Err(ScalarError::CalculateError(anyhow!(format!(
-                    "Invalid versionedHash for Blob, expected hash {:?} for blob at index {:?} but got {:?}",
-                    i_h.hash, i_h.index, actual_versioned_hash
-                ))));
-            }
-
-            let encoded_blob = sidecar["blob"].as_str().ok_or_else(|| {
-                ScalarError::CalculateError(anyhow!(format!(
-                    "Missing blob value in blob_hash: {:?}",
-                    i_h.hash
-                )))
-            })?;
-            let decoded_blob = hex::decode(encoded_blob).map_err(|e| {
-                ScalarError::CalculateError(anyhow!(format!(
-                    "Failed to decode blob, blob_hash: {:?}, err: {}",
-                    i_h.hash, e
-                )))
-            })?;
-
-            if decoded_blob.len() != MAX_BLOB_TX_PAYLOAD_SIZE {
-                return Err(ScalarError::CalculateError(anyhow!("Invalid length for Blob")));
-            }
-
-            let blob_array: [u8; MAX_BLOB_TX_PAYLOAD_SIZE] = decoded_blob.try_into().unwrap();
-            let blob_struct = Blob(blob_array);
-            // Extract the raw payload segment by removing only the BLS12-381 encoding,
-            // without zstd decompression.
-            let payload_bytes = blob_struct.get_payload_bytes().map_err(|e| {
-                ScalarError::CalculateError(anyhow!(format!(
-                    "Failed to get payload bytes from blob, blob_hash: {:?}, err: {}",
-                    i_h.hash, e
-                )))
-            })?;
-            combined_payload.extend_from_slice(&payload_bytes);
-        } else {
-            return Err(ScalarError::CalculateError(anyhow!(format!(
-                "no blob in response matches desired index: {}",
+        let decoded_blob = by_hash.get(&i_h.hash).ok_or_else(|| {
+            log::error!(
+                "no blob in response matches versioned hash {:?} (index {})",
+                i_h.hash,
                 i_h.index
-            ))));
-        }
+            );
+            ScalarError::CalculateError(anyhow!(format!(
+                "no blob in response matches versioned hash {:?} (index {})",
+                i_h.hash, i_h.index
+            )))
+        })?;
+
+        let blob_array: [u8; MAX_BLOB_TX_PAYLOAD_SIZE] =
+            decoded_blob.as_slice().try_into().expect("length checked above");
+        let blob_struct = Blob(blob_array);
+        // Extract the raw payload segment by removing only the BLS12-381 encoding,
+        // without zstd decompression.
+        let payload_bytes = blob_struct.get_payload_bytes().map_err(|e| {
+            ScalarError::CalculateError(anyhow!(format!(
+                "Failed to get payload bytes from blob, blob_hash: {:?}, err: {}",
+                i_h.hash, e
+            )))
+        })?;
+        combined_payload.extend_from_slice(&payload_bytes);
     }
 
     // After concatenation, use detect_zstd_compressed to trim the valid compressed payload
     // (excluding trailing zero padding), then decompress the batch as a whole.
-    let compressed_data = Blob::detect_zstd_compressed(combined_payload, num_blobs).map_err(|e| {
-        ScalarError::CalculateError(anyhow!(format!(
-            "Failed to detect zstd compressed data from combined blob payload: {}",
-            e
-        )))
-    })?;
+    let compressed_data =
+        Blob::detect_zstd_compressed(combined_payload, num_blobs).map_err(|e| {
+            ScalarError::CalculateError(anyhow!(format!(
+                "Failed to detect zstd compressed data from combined blob payload: {}",
+                e
+            )))
+        })?;
     decompress_batch(&compressed_data).map_err(|e| {
         ScalarError::CalculateError(anyhow!(format!(
             "Failed to decompress combined blob payload: {}",
@@ -202,6 +220,80 @@ pub(super) fn decode_transactions_from_blob(bs: &[u8]) -> Vec<TypedTransaction> 
         offset += tx_len_size + tx_len + 1
     }
     txs_decoded
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+    use std::{fs, path::Path};
+
+    fn load_blob_hex() -> String {
+        let data = fs::read_to_string(Path::new("data/blob_with_zstd_batch.data")).unwrap();
+        let data = data.trim();
+        if data.starts_with("0x") {
+            data.to_string()
+        } else {
+            format!("0x{}", data)
+        }
+    }
+
+    fn zero_blob_hex() -> String {
+        format!("0x{}", "00".repeat(MAX_BLOB_TX_PAYLOAD_SIZE))
+    }
+
+    fn hash_of(blob_hex: &str) -> H256 {
+        blob_versioned_hash(&hex::decode(blob_hex).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_zero_blob_versioned_hash() {
+        // The all-zero blob commits to the G1 point at infinity (0xc0 || 0^47).
+        let mut infinity = [0u8; 48];
+        infinity[0] = 0xc0;
+        assert_eq!(hash_of(&zero_blob_hex()), kzg_to_versioned_hash(&infinity));
+    }
+
+    #[test]
+    fn test_extract_tx_payload_matches_by_hash() {
+        let blob = load_blob_hex();
+        let hash = hash_of(&blob);
+        let want = vec![IndexedBlobHash { index: 1, hash }];
+
+        // A node that ignores the filter serves every blob of the block, in any order,
+        // possibly with null or garbage entries; only the hash decides the match.
+        let served = vec![
+            Some(zero_blob_hex()),
+            None,
+            Some("0xzz".to_string()),
+            Some("0x00".to_string()),
+            Some(blob.clone()),
+        ];
+        let payload = extract_tx_payload(want.clone(), &served).unwrap();
+        assert_eq!(payload.len(), 125091);
+        assert_eq!(payload, extract_tx_payload(want, &[Some(blob)]).unwrap());
+    }
+
+    #[test]
+    fn test_extract_tx_payload_rejects_blob_not_matching_hash() {
+        // Right count, wrong bytes (corruption, or another fork's blob at the slot).
+        let want = vec![IndexedBlobHash { index: 0, hash: hash_of(&load_blob_hex()) }];
+        let err = extract_tx_payload(want, &[Some(zero_blob_hex())]).unwrap_err();
+        assert!(err.to_string().contains("no blob in response matches versioned hash"));
+    }
+
+    #[test]
+    fn test_extract_tx_payload_rejects_empty_and_null() {
+        let want = vec![IndexedBlobHash { index: 0, hash: hash_of(&load_blob_hex()) }];
+        assert!(extract_tx_payload(want.clone(), &[]).is_err());
+        assert!(extract_tx_payload(want, &[None]).is_err());
+    }
+
+    #[test]
+    fn test_blob_versioned_hash_rejects_non_canonical_field_element() {
+        // 0xff.. exceeds the BLS12-381 modulus, so c-kzg must refuse it.
+        let blob = vec![0xffu8; MAX_BLOB_TX_PAYLOAD_SIZE];
+        assert!(blob_versioned_hash(&blob).is_err());
+    }
 }
 
 #[tokio::test]
