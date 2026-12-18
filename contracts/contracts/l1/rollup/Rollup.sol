@@ -24,6 +24,10 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @notice The zero versioned hash.
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
 
+    /// @dev Bit offsets above the original uint64 height in BatchData.packedMetadata.
+    uint256 private constant MESSAGE_COUNT_SHIFT = 64;
+    uint256 private constant VERSION_TAG_SHIFT = 128;
+
     /// @notice EIP-1967 storage slot containing the current proxy admin.
     bytes32 private constant EIP1967_PROXY_ADMIN_SLOT =
         0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
@@ -69,8 +73,9 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @notice Store committed batch hash.
     mapping(uint256 batchIndex => bytes32 batchHash) public override committedBatches;
 
-    /// @notice Store committed batch base.
-    mapping(uint256 batchIndex => BatchData) public batchDataStore;
+    /// @dev The original four-slot entries. Expose only the height through batchDataStore.
+    /// @custom:oz-renamed-from batchDataStore
+    mapping(uint256 batchIndex => BatchData) private _batchDataStore;
 
     /// @notice Store the withdrawalRoot.
     mapping(bytes32 withdrawalRoot => bool exist) public withdrawalRoots;
@@ -239,7 +244,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(BatchHeaderCodecV0.getBlobVersionedHash(memPtr) == ZERO_VERSIONED_HASH, "invalid versioned hash");
 
         committedBatches[_batchIndex] = _batchHash;
-        batchDataStore[_batchIndex] = BatchData(block.timestamp, block.timestamp, 0, address(0));
+        _batchDataStore[_batchIndex] = BatchData(block.timestamp, block.timestamp, 0, address(0));
         batchBlobVersionedHashes[_batchIndex] = BatchHeaderCodecV0.getBlobVersionedHash(memPtr);
 
         committedStateRoots[_batchIndex] = _postStateRoot;
@@ -255,9 +260,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     function commitBatch(
         BatchDataInput calldata batchDataInput
     ) external payable override onlyActiveSubmitter nonReqRevert whenNotPaused {
-        // check if the next batch has a stored blob hash
-        (uint256 _batchPtr, ) = _loadBatchHeader(batchDataInput.parentBatchHeader);
-        uint256 _nextBatchIndex = BatchHeaderCodecV0.getBatchIndex(_batchPtr) + 1;
+        uint256 _nextBatchIndex = _getNextBatchIndex(batchDataInput);
         require(batchBlobVersionedHashes[_nextBatchIndex] == bytes32(0), "commitBatch requires no stored blob hash");
         if (
             IL1MessageQueue(messageQueue).getFirstUnfinalizedMessageEnqueueTime() + rollupDelayPeriod < block.timestamp
@@ -274,15 +277,13 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         BatchDataInput calldata batchDataInput
     ) external override onlyActiveSubmitter nonReqRevert whenNotPaused {
         require(blobhash(0) == bytes32(0), "commitState must not carry blob");
-        (uint256 _batchPtr, ) = _loadBatchHeader(batchDataInput.parentBatchHeader);
-        uint256 _nextBatchIndex = BatchHeaderCodecV0.getBatchIndex(_batchPtr) + 1;
-        require(batchBlobVersionedHashes[_nextBatchIndex] != bytes32(0), "no stored blob hash for this batch");
-        if (
-            IL1MessageQueue(messageQueue).getFirstUnfinalizedMessageEnqueueTime() + rollupDelayPeriod < block.timestamp
-        ) {
-            require(batchDataInput.numL1Messages > 0, "l1msg delay");
-        }
-        _commitBatchWithBatchData(batchDataInput, _msgSender(), batchBlobVersionedHashes[_nextBatchIndex]);
+        uint256 _nextBatchIndex = _getNextBatchIndex(batchDataInput);
+        bytes32 _blobVersionedHash = batchBlobVersionedHashes[_nextBatchIndex];
+        require(_blobVersionedHash != bytes32(0), "no stored blob hash for this batch");
+        // A pinned zero-message batch cannot take messages that became overdue after its original commit.
+        // Restore it first; commitBatch still enforces the queue delay on new content.
+        _checkRecommitMetadata(_nextBatchIndex, batchDataInput, false);
+        _commitBatchWithBatchData(batchDataInput, _msgSender(), _blobVersionedHash);
     }
 
     function _commitBatchWithBatchData(
@@ -363,10 +364,10 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
                 proveRemainingTime = proofWindow + challenges[batchChallenged].startTime - block.timestamp;
             }
             // storage batch data for challenge status check
-            batchDataStore[_batchIndex] = BatchData(
+            _batchDataStore[_batchIndex] = BatchData(
                 block.timestamp,
                 block.timestamp + finalizationPeriodSeconds + proveRemainingTime,
-                batchDataInput.lastBlockNumber,
+                _packBatchMetadata(batchDataInput.lastBlockNumber, _batchPtr),
                 submitter
             );
 
@@ -386,7 +387,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     ) external override nonReqRevert whenNotPaused {
         // check delay timing - allow if EITHER batch submission OR L1 message processing is stalled
         // This enables permissionless batch submission when sequencers are offline or censoring
-        bool rollupDelay = batchDataStore[lastCommittedBatchIndex].originTimestamp + rollupDelayPeriod <
+        bool rollupDelay = _batchDataStore[lastCommittedBatchIndex].originTimestamp + rollupDelayPeriod <
             block.timestamp;
 
         // Check if L1 message queue is delayed
@@ -398,13 +399,11 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
             require(batchDataInput.numL1Messages > 0, "l1msg delay");
         }
         require(rollupDelay || l1MsgQueueDelayed, "invalid timing");
-        // check if the next batch has a stored blob hash
-        (uint256 _batchPtr, ) = _loadBatchHeader(batchDataInput.parentBatchHeader);
-        uint256 _nextBatchIndex = BatchHeaderCodecV0.getBatchIndex(_batchPtr) + 1;
-        bytes32 _blobVersionedHash;
-        if (batchBlobVersionedHashes[_nextBatchIndex] != bytes32(0)) {
+        uint256 _nextBatchIndex = _getNextBatchIndex(batchDataInput);
+        bytes32 _blobVersionedHash = batchBlobVersionedHashes[_nextBatchIndex];
+        if (_blobVersionedHash != bytes32(0)) {
             require(blobhash(0) == bytes32(0), "must not carry blob when using stored blob hash");
-            _blobVersionedHash = batchBlobVersionedHashes[_nextBatchIndex];
+            _checkRecommitMetadata(_nextBatchIndex, batchDataInput, true);
         } else {
             _blobVersionedHash = _computeBlobVersionedHash(batchDataInput.version);
         }
@@ -418,7 +417,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(committedBatches[_batchIndex] == _batchHash, "incorrect batch hash");
 
         // Override finalizeTimestamp for ZKP-backed immediate finality
-        batchDataStore[_batchIndex].finalizeTimestamp = block.timestamp;
+        _batchDataStore[_batchIndex].finalizeTimestamp = block.timestamp;
 
         // verify proof
         _verifyProof(memPtr, _batchProof);
@@ -442,6 +441,14 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
 
         lastCommittedBatchIndex = _batchIndex - 1;
         while (_count > 0) {
+            // Only the first header is authenticated. Never erase a legacy child's batch hash
+            // before its own header can be used to recover its message count and version.
+            BatchData storage _data = _batchDataStore[_batchIndex];
+            if (_data.packedMetadata >> VERSION_TAG_SHIFT == 0 && batchBlobVersionedHashes[_batchIndex] != bytes32(0)) {
+                require(_batchIndex == BatchHeaderCodecV0.getBatchIndex(memPtr), "revert legacy batch separately");
+                _data.packedMetadata = _packBatchMetadata(uint64(_data.packedMetadata), memPtr);
+            }
+
             emit RevertBatch(_batchIndex, _batchHash);
 
             committedBatches[_batchIndex] = bytes32(0);
@@ -488,7 +495,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
 
         for (uint256 i = lastFinalizedBatchIndex + 1; i <= lastCommittedBatchIndex; i++) {
             if (i != batchIndex) {
-                batchDataStore[i].finalizeTimestamp += proofWindow;
+                _batchDataStore[i].finalizeTimestamp += proofWindow;
             }
         }
 
@@ -613,7 +620,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         if (challenges[_batchIndex].startTime + proofWindow <= block.timestamp) {
             // set status
             challenges[_batchIndex].challengeSuccess = true;
-            _challengerWin(_batchIndex, batchDataStore[_batchIndex].submitter, "Timeout");
+            _challengerWin(_batchIndex, _batchDataStore[_batchIndex].submitter, "Timeout");
         } else {
             _verifyProof(memPtr, _batchProof);
             // Record defender win
@@ -654,7 +661,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
             BatchHeaderCodecV0.getL1MessagePopped(memPtr)
         );
 
-        delete batchDataStore[_batchIndex - 1];
+        delete _batchDataStore[_batchIndex - 1];
         delete committedStateRoots[_batchIndex - 1];
         delete batchBlobVersionedHashes[_batchIndex - 1];
         delete challenges[_batchIndex - 1];
@@ -686,6 +693,23 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         return _batchIndex <= lastFinalizedBatchIndex;
     }
 
+    /// @notice Returns the same four fields as the original public mapping, including for reverted batches.
+    /// @param batchIndex The batch to look up.
+    /// @return originTimestamp Time the batch was committed.
+    /// @return finalizeTimestamp Time the batch can be finalized.
+    /// @return blockNumber Last L2 block number, without the recommit metadata.
+    /// @return submitter Account responsible for the batch, or zero for permissionless submissions.
+    function batchDataStore(
+        uint256 batchIndex
+    )
+        external
+        view
+        returns (uint256 originTimestamp, uint256 finalizeTimestamp, uint256 blockNumber, address submitter)
+    {
+        BatchData storage _data = _batchDataStore[batchIndex];
+        return (_data.originTimestamp, _data.finalizeTimestamp, uint64(_data.packedMetadata), _data.submitter);
+    }
+
     /// @dev Public function to checks whether the batch is in challenge.
     /// @param batchIndex The index of the batch to be checked.
     function batchInChallenge(uint256 batchIndex) public view returns (bool) {
@@ -701,13 +725,13 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev Public function to checks whether batch exists.
     /// @param batchIndex The index of the batch to be checked.
     function batchExist(uint256 batchIndex) public view returns (bool) {
-        return batchDataStore[batchIndex].originTimestamp > 0 && committedBatches[batchIndex] != bytes32(0);
+        return _batchDataStore[batchIndex].originTimestamp > 0 && committedBatches[batchIndex] != bytes32(0);
     }
 
     /// @dev Public function to checks whether the batch is in challengeWindow.
     /// @param batchIndex The index of the batch to be checked.
     function batchInsideChallengeWindow(uint256 batchIndex) public view returns (bool) {
-        return batchDataStore[batchIndex].finalizeTimestamp > block.timestamp;
+        return _batchDataStore[batchIndex].finalizeTimestamp > block.timestamp;
     }
 
     /// @dev proveCommittedBatchState verifies the ZK proof for a committed batch.
@@ -731,6 +755,39 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         assembly {
             admin := sload(slot)
         }
+    }
+
+    function _getNextBatchIndex(BatchDataInput calldata _input) private pure returns (uint256) {
+        (uint256 _parentPtr, ) = _loadBatchHeader(_input.parentBatchHeader);
+        // V0 cannot expose the last block number to the next batch.
+        require(_input.version != 0 || BatchHeaderCodecV0.getVersion(_parentPtr) == 0, "v0 batch after v1+ parent");
+        return BatchHeaderCodecV0.getBatchIndex(_parentPtr) + 1;
+    }
+
+    /// @dev The old uint256 blockNumber slot was only ever written with a uint64 height. Keep that in
+    ///      bits 0..63, the header's uint64 L1 message count in bits 64..127 and version + 1 above it.
+    ///      This distinguishes a V0 batch with zero messages from an entry written before the upgrade.
+    function _packBatchMetadata(uint64 _lastBlockNumber, uint256 _batchPtr) private pure returns (uint256) {
+        return
+            uint256(_lastBlockNumber) |
+            (BatchHeaderCodecV0.getL1MessagePopped(_batchPtr) << MESSAGE_COUNT_SHIFT) |
+            ((BatchHeaderCodecV0.getVersion(_batchPtr) + 1) << VERSION_TAG_SHIFT);
+    }
+
+    /// @dev Reusing the blob allows correcting roots, not changing its block range, L1 queue consumption
+    ///      or blob hash interpretation. Metadata survives revertBatch and is deleted with the blob hash.
+    function _checkRecommitMetadata(uint256 _batchIndex, BatchDataInput calldata _input, bool _withProof) private view {
+        uint256 _metadata = _batchDataStore[_batchIndex].packedMetadata;
+        require(uint64(_metadata) == _input.lastBlockNumber, "recommit must keep last block number");
+        uint256 _versionTag = _metadata >> VERSION_TAG_SHIFT;
+        if (_versionTag == 0) {
+            // This batch was already reverted at upgrade time. Only a validity proof binds the
+            // recomputed data hash and the surviving blob commitment to the submitted roots.
+            require(_withProof, "legacy recommit requires proof");
+            return;
+        }
+        require(uint64(_metadata >> MESSAGE_COUNT_SHIFT) == _input.numL1Messages, "recommit must keep L1 msg count");
+        require(_versionTag == uint256(_input.version) + 1, "recommit must keep batch version");
     }
 
     /// @dev Internal function to pop finalized l1 messages.
