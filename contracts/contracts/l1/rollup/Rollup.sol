@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity =0.8.24;
 
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {PausableUpgradeable} from "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
 import {BatchHeaderCodecV0} from "../../libraries/codec/BatchHeaderCodecV0.sol";
@@ -28,8 +29,31 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     bytes32 private constant EIP1967_PROXY_ADMIN_SLOT =
         0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
 
+    /// @notice Hard capacity including the last finalized parent. See currentRingSize for the active size.
+    uint256 public constant BATCH_RING_SIZE = 16384;
+    uint16 private constant INITIAL_RING_SIZE = 1024;
+
+    /// @dev Bound both absolute deadlines at commit and lifetime challenge delay. Their sum then
+    ///      fits in 129 bits, even for a non-target batch whose deadline is decoded only later.
+    uint256 private constant MAX_TIME = type(uint128).max;
+
     /// @notice The chain id of the corresponding layer 2 chain.
     uint64 public immutable LAYER_2_CHAIN_ID;
+
+    /***********
+     * Structs *
+     ***********/
+
+    /// @dev The data of a batch that is only needed until the batch is finalized.
+    /// @param data                 The batch data used by the challenge and finalization logic.
+    /// @param committedStateRoot   The post state root of the batch.
+    /// @param blobVersionedHash    The blob versioned hash of the batch, kept so a reverted batch can be
+    ///                             committed again without carrying the blob.
+    struct BatchRingEntry {
+        BatchData data;
+        bytes32 committedStateRoot;
+        bytes32 blobVersionedHash;
+    }
 
     /*************
      * Variables *
@@ -69,8 +93,9 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @notice Store committed batch hash.
     mapping(uint256 batchIndex => bytes32 batchHash) public override committedBatches;
 
-    /// @notice Store committed batch base.
-    mapping(uint256 batchIndex => BatchData) public batchDataStore;
+    /// @dev Batch data of the batches below `batchRingStartIndex`, keyed by batch index and cleared on
+    ///      finalization. Read the data of any batch through `batchDataStore(uint256)`.
+    mapping(uint256 batchIndex => BatchData) private _legacyBatchDataStore;
 
     /// @notice Store the withdrawalRoot.
     mapping(bytes32 withdrawalRoot => bool exist) public withdrawalRoots;
@@ -96,20 +121,44 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @notice prove remaining
     uint256 public proveRemaining;
 
-    /// @notice committedStateRoots
-    mapping(uint256 batchIndex => bytes32 stateRoot) public committedStateRoots;
+    /// @dev Committed state roots of the batches below `batchRingStartIndex`, keyed by batch index and
+    ///      cleared on finalization. Read the root of any batch through `committedStateRoots(uint256)`.
+    mapping(uint256 batchIndex => bytes32 stateRoot) private _legacyCommittedStateRoots;
 
     /// @notice The delay period for permissionless batch submission.
     /// @dev After this period, anyone can submit batches if sequencers are offline or censoring.
     uint256 public rollupDelayPeriod;
 
-    /// @notice Store blob versioned hash per batch index. Preserved across revertBatch so recommit can reuse.
+    /// @dev Blob versioned hashes of the batches below `batchRingStartIndex`, keyed by batch index and
+    ///      cleared on finalization. Preserved across revertBatch so recommit can reuse.
+    ///      Read the hash of any batch through `batchBlobVersionedHashes(uint256)`.
     /// @dev Placed after rollupDelayPeriod for upgrade-safe storage layout (forward compatibility).
-    mapping(uint256 batchIndex => bytes32 blobVersionedHash) public batchBlobVersionedHashes;
+    mapping(uint256 batchIndex => bytes32 blobVersionedHash) private _legacyBatchBlobVersionedHashes;
 
     /// @inheritdoc IRollup
     /// @dev Appended to Rollup's own storage layout. This is an audit marker; transition safety relies on the cutover runbook.
     uint256 public override legacyCutoverBatchIndex;
+
+    /// @notice The first batch index whose per-batch data is kept in the storage ring.
+    /// @dev Zero until the ring is started. Batches below this index keep using the legacy mappings.
+    uint64 public batchRingStartIndex;
+
+    /// @notice The highest batch index that has ever been reverted.
+    /// @dev A reverted batch keeps its blob versioned hash in storage until it is committed again.
+    uint64 public highestRevertedBatchIndex;
+
+    /// @notice Zero before activation, then doubles from 1024 to 16384. Never shrinks on rollback.
+    uint16 public currentRingSize;
+
+    /// @dev Four 16-bit growth phases, newest in the low bits. Packed with the indices in slot 175.
+    uint64 private _ringPhases;
+
+    /// @dev Per-batch data from `batchRingStartIndex` on, keyed by `_ringIndex`.
+    mapping(uint256 ringIndex => BatchRingEntry) private _batchRing;
+
+    /// @dev Sum of proof windows at challenge start, including cancelled challenges. Starts at zero
+    ///      so existing absolute deadlines need no migration, even during an active challenge.
+    int256 private _cumulativeChallengeDelay;
 
     /**********************
      * Function Modifiers *
@@ -179,6 +228,9 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         finalizationPeriodSeconds = _finalizationPeriodSeconds;
         proofWindow = _proofWindow;
         proofRewardPercent = _proofRewardPercent;
+        // A new deployment keeps per-batch data in the ring from the first batch on.
+        // The genesis batch (index 0) uses the legacy mappings.
+        _startBatchRing(1);
         emit UpdateVerifier(address(0), _verifier);
         emit UpdateFinalizationPeriodSeconds(0, _finalizationPeriodSeconds);
         emit UpdateProofWindow(0, _proofWindow);
@@ -189,8 +241,13 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(_getInitializedVersion() == 2, "must have initialized!");
         require(_prevStateRoot != bytes32(0), "can not set state root with bytes32(0)!");
 
-        if (committedStateRoots[lastCommittedBatchIndex] == bytes32(0)) {
-            committedStateRoots[lastCommittedBatchIndex] = _prevStateRoot;
+        // A batch kept in the storage ring always has its state root stored when it is committed.
+        uint256 _lastCommitted = lastCommittedBatchIndex;
+        if (
+            !_inBatchRing(_lastCommitted, batchRingStartIndex) &&
+            _legacyCommittedStateRoots[_lastCommitted] == bytes32(0)
+        ) {
+            _legacyCommittedStateRoots[_lastCommitted] = _prevStateRoot;
         }
     }
 
@@ -218,6 +275,33 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         submitterContract = _newSubmitter;
     }
 
+    /// @notice One-time switch of an existing deployment to the per-batch storage ring.
+    /// @dev Called atomically through the existing ProxyAdmin upgradeAndCall flow.
+    ///      Batches committed before the call keep their data in the legacy mappings until they are
+    ///      finalized. Every later batch uses the ring.
+    function initialize5() external reinitializer(5) {
+        require(_msgSender() == _getProxyAdmin(), "only proxy admin");
+        require(batchRingStartIndex == 0, "batch ring already started");
+
+        // This initializer makes initialize4 unusable. A deployment that still depends on the legacy
+        // staking contract, which does not answer the Submitter interface, must run initialize4 first.
+        try ISubmitter(submitterContract).isActive(address(0)) returns (bool) {} catch {
+            revert("submitter cutover required");
+        }
+
+        // A reverted batch that has not been committed again would move to the ring while the blob
+        // versioned hash needed to commit it again stays in the legacy mapping.
+        uint256 _startBatchIndex = lastCommittedBatchIndex + 1;
+        require(_legacyBatchBlobVersionedHashes[_startBatchIndex] == bytes32(0), "reverted batch awaits recommit");
+
+        // The first batch in the ring can only be committed while fewer than BATCH_RING_SIZE - 1 batches
+        // await finalization. Starting the ring with more would stop every commit until enough of them
+        // are finalized.
+        require(_startBatchIndex - lastFinalizedBatchIndex < BATCH_RING_SIZE, "too many unfinalized batches");
+
+        _startBatchRing(_startBatchIndex);
+    }
+
     /************************
      * Restricted Functions *
      ************************/
@@ -239,10 +323,13 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(BatchHeaderCodecV0.getBlobVersionedHash(memPtr) == ZERO_VERSIONED_HASH, "invalid versioned hash");
 
         committedBatches[_batchIndex] = _batchHash;
-        batchDataStore[_batchIndex] = BatchData(block.timestamp, block.timestamp, 0, address(0));
-        batchBlobVersionedHashes[_batchIndex] = BatchHeaderCodecV0.getBlobVersionedHash(memPtr);
+        _storeBatch(
+            _batchIndex,
+            _postStateRoot,
+            BatchHeaderCodecV0.getBlobVersionedHash(memPtr),
+            BatchData(block.timestamp, block.timestamp, 0, address(0))
+        );
 
-        committedStateRoots[_batchIndex] = _postStateRoot;
         finalizedStateRoots[_batchIndex] = _postStateRoot;
         lastCommittedBatchIndex = _batchIndex;
         lastFinalizedBatchIndex = _batchIndex;
@@ -258,7 +345,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         // check if the next batch has a stored blob hash
         (uint256 _batchPtr, ) = _loadBatchHeader(batchDataInput.parentBatchHeader);
         uint256 _nextBatchIndex = BatchHeaderCodecV0.getBatchIndex(_batchPtr) + 1;
-        require(batchBlobVersionedHashes[_nextBatchIndex] == bytes32(0), "commitBatch requires no stored blob hash");
+        require(_storedBlobVersionedHash(_nextBatchIndex) == bytes32(0), "commitBatch requires no stored blob hash");
         if (
             IL1MessageQueue(messageQueue).getFirstUnfinalizedMessageEnqueueTime() + rollupDelayPeriod < block.timestamp
         ) {
@@ -276,13 +363,14 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(blobhash(0) == bytes32(0), "commitState must not carry blob");
         (uint256 _batchPtr, ) = _loadBatchHeader(batchDataInput.parentBatchHeader);
         uint256 _nextBatchIndex = BatchHeaderCodecV0.getBatchIndex(_batchPtr) + 1;
-        require(batchBlobVersionedHashes[_nextBatchIndex] != bytes32(0), "no stored blob hash for this batch");
+        bytes32 _blobVersionedHash = _storedBlobVersionedHash(_nextBatchIndex);
+        require(_blobVersionedHash != bytes32(0), "no stored blob hash for this batch");
         if (
             IL1MessageQueue(messageQueue).getFirstUnfinalizedMessageEnqueueTime() + rollupDelayPeriod < block.timestamp
         ) {
             require(batchDataInput.numL1Messages > 0, "l1msg delay");
         }
-        _commitBatchWithBatchData(batchDataInput, _msgSender(), batchBlobVersionedHashes[_nextBatchIndex]);
+        _commitBatchWithBatchData(batchDataInput, _msgSender(), _blobVersionedHash);
     }
 
     function _commitBatchWithBatchData(
@@ -311,7 +399,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(committedBatches[_batchIndex + 1] == bytes32(0), "batch already committed");
         require(_batchIndex == lastCommittedBatchIndex, "incorrect batch index");
         require(committedBatches[_batchIndex] == _parentBatchHash, "incorrect parent batch hash");
-        require(committedStateRoots[_batchIndex] == batchDataInput.prevStateRoot, "incorrect previous state root");
+        require(_committedStateRoot(_batchIndex) == batchDataInput.prevStateRoot, "incorrect previous state root");
 
         uint256 _totalL1MessagesPoppedOverall = BatchHeaderCodecV0.getTotalL1MessagePopped(_batchPtr);
         // compute the data hash for batch
@@ -355,19 +443,22 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
             }
 
             committedBatches[_batchIndex] = BatchHeaderCodecV0.computeBatchHash(_batchPtr, _headerLength);
-            committedStateRoots[_batchIndex] = batchDataInput.postStateRoot;
-            batchBlobVersionedHashes[_batchIndex] = blobVersionedHash;
             uint256 proveRemainingTime = 0;
             if (inChallenge) {
                 // Make the batch finalize time longer than the time required for the current challenge
                 proveRemainingTime = proofWindow + challenges[batchChallenged].startTime - block.timestamp;
             }
             // storage batch data for challenge status check
-            batchDataStore[_batchIndex] = BatchData(
-                block.timestamp,
-                block.timestamp + finalizationPeriodSeconds + proveRemainingTime,
-                batchDataInput.lastBlockNumber,
-                submitter
+            _storeBatch(
+                _batchIndex,
+                batchDataInput.postStateRoot,
+                blobVersionedHash,
+                BatchData(
+                    block.timestamp,
+                    _relativeDeadline(block.timestamp + finalizationPeriodSeconds + proveRemainingTime),
+                    batchDataInput.lastBlockNumber,
+                    submitter
+                )
             );
 
             lastCommittedBatchIndex = _batchIndex;
@@ -386,8 +477,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     ) external override nonReqRevert whenNotPaused {
         // check delay timing - allow if EITHER batch submission OR L1 message processing is stalled
         // This enables permissionless batch submission when sequencers are offline or censoring
-        bool rollupDelay = batchDataStore[lastCommittedBatchIndex].originTimestamp + rollupDelayPeriod <
-            block.timestamp;
+        bool rollupDelay = _batchData(lastCommittedBatchIndex).originTimestamp + rollupDelayPeriod < block.timestamp;
 
         // Check if L1 message queue is delayed
         bool l1MsgQueueDelayed = IL1MessageQueue(messageQueue).getFirstUnfinalizedMessageEnqueueTime() +
@@ -401,13 +491,14 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         // check if the next batch has a stored blob hash
         (uint256 _batchPtr, ) = _loadBatchHeader(batchDataInput.parentBatchHeader);
         uint256 _nextBatchIndex = BatchHeaderCodecV0.getBatchIndex(_batchPtr) + 1;
-        bytes32 _blobVersionedHash;
-        if (batchBlobVersionedHashes[_nextBatchIndex] != bytes32(0)) {
+        bytes32 _blobVersionedHash = _storedBlobVersionedHash(_nextBatchIndex);
+        if (_blobVersionedHash != bytes32(0)) {
             require(blobhash(0) == bytes32(0), "must not carry blob when using stored blob hash");
-            _blobVersionedHash = batchBlobVersionedHashes[_nextBatchIndex];
         } else {
             _blobVersionedHash = _computeBlobVersionedHash(batchDataInput.version);
         }
+        // A batch committed here has no submitter. In the storage ring the zero address clears the
+        // submitter slot of the entry, so the next batch that reuses the entry creates that slot again.
         _commitBatchWithBatchData(batchDataInput, address(0), _blobVersionedHash);
 
         // get batch data from batch header
@@ -418,7 +509,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         require(committedBatches[_batchIndex] == _batchHash, "incorrect batch hash");
 
         // Override finalizeTimestamp for ZKP-backed immediate finality
-        batchDataStore[_batchIndex].finalizeTimestamp = block.timestamp;
+        _batchData(_batchIndex).finalizeTimestamp = _relativeDeadline(block.timestamp);
 
         // verify proof
         _verifyProof(memPtr, _batchProof);
@@ -440,10 +531,21 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         // check finalization
         require(_batchIndex > lastFinalizedBatchIndex, "can only revert unFinalized batch");
 
-        lastCommittedBatchIndex = _batchIndex - 1;
+        // The reverted batches keep their blob versioned hashes so they can be committed again.
+        // Record how far those hashes reach: nothing else tells them apart from older ring entries.
+        uint256 _lastCommitted = lastCommittedBatchIndex;
+        if (_lastCommitted > highestRevertedBatchIndex) {
+            highestRevertedBatchIndex = uint64(_lastCommitted);
+        }
+
+        uint256 _newLastCommitted = _batchIndex - 1;
         while (_count > 0) {
             emit RevertBatch(_batchIndex, _batchHash);
 
+            // Unlike hidden ring entries, reverted legacy data stays visible until recommit.
+            if (!_inBatchRing(_batchIndex, batchRingStartIndex)) {
+                _freezeDeadline(_batchIndex);
+            }
             committedBatches[_batchIndex] = bytes32(0);
             // if challenge exist and not finished yet, return challenge deposit to challenger
             if (batchInChallenge(_batchIndex)) {
@@ -465,6 +567,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
                 break;
             }
         }
+        lastCommittedBatchIndex = _newLastCommitted;
     }
 
     /// @dev challengeState challenges a batch by submitting a deposit.
@@ -486,11 +589,12 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         challenges[batchIndex] = BatchChallenge(batchIndex, _msgSender(), msg.value, block.timestamp, false, false);
         emit ChallengeState(batchIndex, _msgSender(), msg.value);
 
-        for (uint256 i = lastFinalizedBatchIndex + 1; i <= lastCommittedBatchIndex; i++) {
-            if (i != batchIndex) {
-                batchDataStore[i].finalizeTimestamp += proofWindow;
-            }
-        }
+        // Extend all live deadlines at once, cancelling this increment only for the target.
+        int256 _increment = SafeCast.toInt256(proofWindow);
+        require(_increment <= int256(MAX_TIME) - _cumulativeChallengeDelay, "time overflow");
+        _cumulativeChallengeDelay += _increment;
+        BatchData storage _target = _batchData(batchIndex);
+        _target.finalizeTimestamp = uint256(int256(_target.finalizeTimestamp) - _increment);
 
         inChallenge = true;
     }
@@ -613,7 +717,7 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         if (challenges[_batchIndex].startTime + proofWindow <= block.timestamp) {
             // set status
             challenges[_batchIndex].challengeSuccess = true;
-            _challengerWin(_batchIndex, batchDataStore[_batchIndex].submitter, "Timeout");
+            _challengerWin(_batchIndex, _batchData(_batchIndex).submitter, "Timeout");
         } else {
             _verifyProof(memPtr, _batchProof);
             // Record defender win
@@ -638,6 +742,8 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         );
         // avoid duplicated verification
         require(finalizedStateRoots[_batchIndex] == bytes32(0), "batch already verified");
+        // The last finalized parent remains visible, but no longer accrues challenge delays.
+        _freezeDeadline(_batchIndex);
         // check and update lastFinalizedBatchIndex
         unchecked {
             require(lastFinalizedBatchIndex + 1 == _batchIndex, "incorrect batch index");
@@ -654,9 +760,13 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
             BatchHeaderCodecV0.getL1MessagePopped(memPtr)
         );
 
-        delete batchDataStore[_batchIndex - 1];
-        delete committedStateRoots[_batchIndex - 1];
-        delete batchBlobVersionedHashes[_batchIndex - 1];
+        // Per-batch data in the ring stays in place so that a later batch can overwrite it.
+        // Only data in the legacy mappings is cleared.
+        if (!_inBatchRing(_batchIndex - 1, batchRingStartIndex)) {
+            delete _legacyBatchDataStore[_batchIndex - 1];
+            delete _legacyCommittedStateRoots[_batchIndex - 1];
+            delete _legacyBatchBlobVersionedHashes[_batchIndex - 1];
+        }
         delete challenges[_batchIndex - 1];
 
         emit FinalizeBatch(
@@ -701,13 +811,61 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
     /// @dev Public function to checks whether batch exists.
     /// @param batchIndex The index of the batch to be checked.
     function batchExist(uint256 batchIndex) public view returns (bool) {
-        return batchDataStore[batchIndex].originTimestamp > 0 && committedBatches[batchIndex] != bytes32(0);
+        uint256 _ringStart = batchRingStartIndex;
+        return
+            _hasBatchData(batchIndex, _ringStart) &&
+            _batchData(batchIndex, _ringStart).originTimestamp > 0 &&
+            committedBatches[batchIndex] != bytes32(0);
     }
 
     /// @dev Public function to checks whether the batch is in challengeWindow.
     /// @param batchIndex The index of the batch to be checked.
     function batchInsideChallengeWindow(uint256 batchIndex) public view returns (bool) {
-        return batchDataStore[batchIndex].finalizeTimestamp > block.timestamp;
+        uint256 _ringStart = batchRingStartIndex;
+        return
+            _hasBatchData(batchIndex, _ringStart) &&
+            _deadline(batchIndex, _batchData(batchIndex, _ringStart).finalizeTimestamp) > block.timestamp;
+    }
+
+    /// @notice Return the data stored for a batch.
+    /// @dev For a batch in the storage ring, all values are zero unless the batch is committed and not
+    ///      older than the last finalized batch. A batch in the legacy mappings behaves as before the
+    ///      ring: its data is deleted when the next batch is finalized, and the data of a reverted
+    ///      batch is returned until the batch is committed again.
+    /// @param batchIndex The index of the batch.
+    function batchDataStore(
+        uint256 batchIndex
+    )
+        external
+        view
+        returns (uint256 originTimestamp, uint256 finalizeTimestamp, uint256 blockNumber, address submitter)
+    {
+        uint256 _ringStart = batchRingStartIndex;
+        if (_hasBatchData(batchIndex, _ringStart)) {
+            BatchData storage _data = _batchData(batchIndex, _ringStart);
+            return (
+                _data.originTimestamp,
+                _deadline(batchIndex, _data.finalizeTimestamp),
+                _data.blockNumber,
+                _data.submitter
+            );
+        }
+    }
+
+    /// @notice Return the post state root stored for a batch.
+    /// @dev Zero in the same cases in which `batchDataStore` returns zero values.
+    /// @param batchIndex The index of the batch.
+    function committedStateRoots(uint256 batchIndex) external view returns (bytes32 stateRoot) {
+        if (_hasBatchData(batchIndex, batchRingStartIndex)) {
+            return _committedStateRoot(batchIndex);
+        }
+    }
+
+    /// @notice Return the blob versioned hash stored for a batch, or zero when there is none.
+    /// @dev The hash of a reverted batch stays stored until the batch is committed again.
+    /// @param batchIndex The index of the batch.
+    function batchBlobVersionedHashes(uint256 batchIndex) external view returns (bytes32 blobVersionedHash) {
+        return _storedBlobVersionedHash(batchIndex);
     }
 
     /// @dev proveCommittedBatchState verifies the ZK proof for a committed batch.
@@ -730,6 +888,154 @@ contract Rollup is IRollup, OwnableUpgradeable, PausableUpgradeable {
         bytes32 slot = EIP1967_PROXY_ADMIN_SLOT;
         assembly {
             admin := sload(slot)
+        }
+    }
+
+    /// @dev Keeps the per-batch data of every batch from `startBatchIndex` on in the storage ring.
+    function _startBatchRing(uint256 startBatchIndex) private {
+        batchRingStartIndex = uint64(startBatchIndex);
+        currentRingSize = INITIAL_RING_SIZE;
+        emit BatchRingStarted(startBatchIndex);
+    }
+
+    /// @dev Each doubling at K preserves [K-N,K) and routes [K,K+N) to the new N slots.
+    ///      Store K modulo 2N; even if K itself is reverted, its phase remains in force.
+    ///      Only the first ring commit after a large legacy backlog can skip several levels.
+    function _ensureRingCapacity(uint256 batchIndex) private {
+        uint256 pending = batchIndex - lastFinalizedBatchIndex;
+        require(pending < BATCH_RING_SIZE, "batch ring full");
+        uint256 size = currentRingSize;
+        if (pending < size) return;
+        require(size != 0, "ring not initialized");
+        uint64 phases = _ringPhases;
+        while (pending >= size) {
+            uint256 next = size << 1;
+            phases = (phases << 16) | uint64(batchIndex % next);
+            emit BatchRingExpanded(size, next, batchIndex);
+            size = next;
+        }
+        _ringPhases = phases;
+        currentRingSize = uint16(size);
+    }
+
+    /// @dev Resolve at most four levels, newest first. At each level the low half of the
+    ///      phase-relative period selects the newly allocated bank; the rest use the old routing.
+    function _ringIndex(uint256 batchIndex) private view returns (uint256) {
+        uint256 phases = _ringPhases;
+        for (uint256 n = currentRingSize >> 1; n >= INITIAL_RING_SIZE; n >>= 1) {
+            // N is a power of two dividing 2^256. Wrapping subtraction followed by the N bit
+            // test is equivalent to (batchIndex - phase) mod (2*N) < N, including before K.
+            unchecked {
+                if (((batchIndex - uint16(phases)) & n) == 0) return n + (batchIndex % n);
+            }
+            phases >>= 16;
+        }
+        return batchIndex % INITIAL_RING_SIZE;
+    }
+
+    /// @dev Whether the per-batch data of `batchIndex` is kept in the storage ring rather than in the
+    ///      legacy mappings.
+    /// @param batchIndex The index of the batch.
+    /// @param ringStart  The value of `batchRingStartIndex`.
+    function _inBatchRing(uint256 batchIndex, uint256 ringStart) private pure returns (bool) {
+        return ringStart != 0 && batchIndex >= ringStart;
+    }
+
+    /// @dev Whether the stored batch data and state root of `batchIndex` may be reported.
+    ///      Ring entries are never cleared, so an entry describes `batchIndex` only while that batch is
+    ///      committed and not older than the last finalized batch. Data in the legacy mappings is
+    ///      reported as it was before the ring: it is cleared on finalization, and the data of a
+    ///      reverted batch stays in place until the batch is committed again.
+    /// @param batchIndex The index of the batch.
+    /// @param ringStart  The value of `batchRingStartIndex`.
+    function _hasBatchData(uint256 batchIndex, uint256 ringStart) private view returns (bool) {
+        return
+            !_inBatchRing(batchIndex, ringStart) ||
+            (batchIndex >= lastFinalizedBatchIndex && batchIndex <= lastCommittedBatchIndex);
+    }
+
+    /// @dev A live batch stores its deadline minus the delay at commit, in the existing uint256
+    ///      field. The signed difference can be negative; casts of the stored word preserve its bits.
+    function _relativeDeadline(uint256 timestamp) private view returns (uint256) {
+        require(timestamp <= MAX_TIME, "time overflow");
+        return uint256(SafeCast.toInt256(timestamp) - _cumulativeChallengeDelay);
+    }
+
+    /// @dev Only the contiguous unfinalized range uses relative time. Missing, finalized and
+    ///      reverted legacy entries retain their absolute values, including zero.
+    function _deadline(uint256 batchIndex, uint256 stored) private view returns (uint256) {
+        if (batchIndex > lastFinalizedBatchIndex && batchIndex <= lastCommittedBatchIndex) {
+            return uint256(int256(stored) + _cumulativeChallengeDelay);
+        }
+        return stored;
+    }
+
+    /// @dev Materialize the absolute deadline before moving either end of the live range.
+    function _freezeDeadline(uint256 batchIndex) private {
+        if (_cumulativeChallengeDelay == 0) return;
+        BatchData storage _data = _batchData(batchIndex);
+        _data.finalizeTimestamp = _deadline(batchIndex, _data.finalizeTimestamp);
+    }
+
+    /// @dev The storage location of the batch data of `batchIndex`.
+    function _batchData(uint256 batchIndex) private view returns (BatchData storage) {
+        return _batchData(batchIndex, batchRingStartIndex);
+    }
+
+    /// @dev Same as `_batchData(uint256)` for callers that have already loaded `batchRingStartIndex`.
+    function _batchData(uint256 batchIndex, uint256 ringStart) private view returns (BatchData storage) {
+        if (_inBatchRing(batchIndex, ringStart)) {
+            return _batchRing[_ringIndex(batchIndex)].data;
+        }
+        return _legacyBatchDataStore[batchIndex];
+    }
+
+    /// @dev The post state root stored for `batchIndex`.
+    function _committedStateRoot(uint256 batchIndex) private view returns (bytes32) {
+        if (_inBatchRing(batchIndex, batchRingStartIndex)) {
+            return _batchRing[_ringIndex(batchIndex)].committedStateRoot;
+        }
+        return _legacyCommittedStateRoots[batchIndex];
+    }
+
+    /// @dev The blob versioned hash stored for `batchIndex`, or zero when there is none.
+    ///      A hash is stored when a batch is committed and stays stored after the batch is reverted, so
+    ///      that the batch can be committed again without carrying the blob.
+    function _storedBlobVersionedHash(uint256 batchIndex) private view returns (bytes32) {
+        if (!_inBatchRing(batchIndex, batchRingStartIndex)) {
+            return _legacyBatchBlobVersionedHashes[batchIndex];
+        }
+        // Ring entries are never cleared, so the entry may still hold the hash of an older batch.
+        // It holds the hash of `batchIndex` only if that batch has been committed (it may have been
+        // reverted since) and is not older than the last finalized batch.
+        uint256 _lastStored = lastCommittedBatchIndex;
+        uint256 _highestReverted = highestRevertedBatchIndex;
+        if (_highestReverted > _lastStored) {
+            _lastStored = _highestReverted;
+        }
+        if (batchIndex > _lastStored || batchIndex < lastFinalizedBatchIndex) {
+            return bytes32(0);
+        }
+        return _batchRing[_ringIndex(batchIndex)].blobVersionedHash;
+    }
+
+    /// @dev Stores the per-batch data of a newly committed batch.
+    function _storeBatch(
+        uint256 batchIndex,
+        bytes32 stateRoot,
+        bytes32 blobVersionedHash,
+        BatchData memory data
+    ) private {
+        if (_inBatchRing(batchIndex, batchRingStartIndex)) {
+            _ensureRingCapacity(batchIndex);
+            BatchRingEntry storage _entry = _batchRing[_ringIndex(batchIndex)];
+            _entry.data = data;
+            _entry.committedStateRoot = stateRoot;
+            _entry.blobVersionedHash = blobVersionedHash;
+        } else {
+            _legacyBatchDataStore[batchIndex] = data;
+            _legacyCommittedStateRoots[batchIndex] = stateRoot;
+            _legacyBatchBlobVersionedHashes[batchIndex] = blobVersionedHash;
         }
     }
 

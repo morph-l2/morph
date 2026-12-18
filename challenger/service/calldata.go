@@ -11,8 +11,8 @@ import (
 )
 
 // commitInput is the batch data carried by the commit transaction.
-// The contract deletes committedStateRoots and batchDataStore when the next batch
-// finalizes, so this is the record that remains for an older batch.
+// The contract stops reporting committedStateRoots and batchDataStore of a batch
+// once the next batch finalizes, so this is the record that remains for an older batch.
 type commitInput struct {
 	BlockNumber  uint64
 	StateRoot    common.Hash
