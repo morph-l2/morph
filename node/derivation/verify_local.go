@@ -62,6 +62,9 @@ func (d *Derivation) fetchBatchInfoOutline(ctx context.Context, txHash common.Ha
 	if err != nil {
 		return nil, err
 	}
+	if err := d.skipBloblessCommit(tx); err != nil {
+		return nil, err
+	}
 
 	parentHeader := commonbatch.BatchHeaderBytes(batch.ParentBatchHeader)
 	parentBatchIndex, err := parentHeader.BatchIndex()
