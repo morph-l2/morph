@@ -10,24 +10,19 @@ import (
 	"testing"
 
 	"github.com/morph-l2/go-ethereum/common"
-	"github.com/morph-l2/go-ethereum/common/hexutil"
 	"github.com/morph-l2/go-ethereum/core/types"
 	"github.com/morph-l2/go-ethereum/crypto/kzg4844"
 	"github.com/stretchr/testify/require"
 )
 
 // The fallback verifies blob content, so accept-path stubs must serve a real
-// (blob, commitment) pair; the all-zero blob is the cheapest valid one.
+// blob; the all-zero blob is the cheapest valid one.
 var (
-	hex32 = "0x" + strings.Repeat("00", 32)
-	hex48 = "0x" + strings.Repeat("00", 48)
-
 	zeroBlobHex        = "0x" + strings.Repeat("00", BlobSize)
 	zeroBlobCommitment = mustZeroBlobCommitment()
 	zeroBlobHash       = KZGToVersionedHash(zeroBlobCommitment)
 
-	// Valid blob bytes served under the zero blob's commitment: count and
-	// commitment lookup pass, only verifyBlob catches it.
+	// Valid blob bytes that do not hash to the requested versioned hash.
 	corruptBlobHex = "0x01" + strings.Repeat("00", BlobSize-1)
 )
 
@@ -40,26 +35,24 @@ func mustZeroBlobCommitment() kzg4844.Commitment {
 	return commitment
 }
 
-func sidecarJSON(index int, blobHex, commitmentHex string) string {
-	return fmt.Sprintf(`{"block_root":%q,"slot":"1","blob":%q,"index":"%d","kzg_commitment":%q,"kzg_proof":%q}`,
-		hex32, blobHex, index, commitmentHex, hex48)
+func blobsJSON(blobHex string) string {
+	return fmt.Sprintf(`{"data":[%q]}`, blobHex)
 }
 
-// beaconBehavior controls what a stub beacon returns for blob_sidecars.
+// beaconBehavior controls what a stub beacon returns for blobs.
 type beaconBehavior int
 
 const (
-	beaconServesBlob            beaconBehavior = iota // 200 with one valid sidecar
-	beaconServesEmpty                                 // 200 with an empty list (pruned / not indexed)
-	beaconServerError                                 // 500
-	beaconServesCorruptBlob                           // 200, right count and commitment, blob bytes do not match
-	beaconServesWrongCommitment                       // 200, right count, commitment of some other blob
-	beaconServesNullSidecar                           // 200, JSON null entry in the sidecar list
+	beaconServesBlob        beaconBehavior = iota // 200 with the requested blob
+	beaconServesEmpty                             // 200 with an empty list (pruned / not indexed)
+	beaconServerError                             // 500
+	beaconServesCorruptBlob                       // 200, right count, blob bytes do not match the requested hash
+	beaconServesNullSidecar                       // 200, JSON null entry in the blob list
 )
 
 // newStubBeacon serves the genesis + spec endpoints (needed for slot math) and
-// answers blob_sidecars according to behavior. It returns the base URL and a
-// counter of blob_sidecars requests received.
+// answers blobs according to behavior. It returns the base URL and a
+// counter of blobs requests received.
 func newStubBeacon(t *testing.T, behavior beaconBehavior) (string, *int32) {
 	t.Helper()
 	var blobHits int32
@@ -69,19 +62,17 @@ func newStubBeacon(t *testing.T, behavior beaconBehavior) (string, *int32) {
 			_, _ = w.Write([]byte(`{"data":{"genesis_time":"0"}}`))
 		case strings.Contains(r.URL.Path, specMethod):
 			_, _ = w.Write([]byte(`{"data":{"SECONDS_PER_SLOT":"12"}}`))
-		case strings.Contains(r.URL.Path, sidecarsMethodPrefix):
+		case strings.Contains(r.URL.Path, blobsMethodPrefix):
 			atomic.AddInt32(&blobHits, 1)
 			switch behavior {
 			case beaconServesBlob:
-				_, _ = w.Write([]byte(`{"data":[` + sidecarJSON(0, zeroBlobHex, hexutil.Encode(zeroBlobCommitment[:])) + `]}`))
+				_, _ = w.Write([]byte(blobsJSON(zeroBlobHex)))
 			case beaconServesEmpty:
 				_, _ = w.Write([]byte(`{"data":[]}`))
 			case beaconServerError:
 				w.WriteHeader(http.StatusInternalServerError)
 			case beaconServesCorruptBlob:
-				_, _ = w.Write([]byte(`{"data":[` + sidecarJSON(0, corruptBlobHex, hexutil.Encode(zeroBlobCommitment[:])) + `]}`))
-			case beaconServesWrongCommitment:
-				_, _ = w.Write([]byte(`{"data":[` + sidecarJSON(0, zeroBlobHex, hex48) + `]}`))
+				_, _ = w.Write([]byte(blobsJSON(corruptBlobHex)))
 			case beaconServesNullSidecar:
 				_, _ = w.Write([]byte(`{"data":[null]}`))
 			}
@@ -167,7 +158,8 @@ func TestFallbackBeacon_FallsBackOnTransportError(t *testing.T) {
 	require.Positive(t, atomic.LoadInt32(fallbackHits))
 }
 
-// 200 with the right count and commitment but corrupted blob bytes must
+// 200 with the right count but blob bytes that do not hash to the requested
+// versioned hash (corruption, or another fork's blobs at the same slot) must
 // trigger fallback instead of handing bad bytes downstream.
 func TestFallbackBeacon_FallsBackOnCorruptBlobContent(t *testing.T) {
 	primary, primaryHits := newStubBeacon(t, beaconServesCorruptBlob)
@@ -179,20 +171,6 @@ func TestFallbackBeacon_FallsBackOnCorruptBlobContent(t *testing.T) {
 	require.Len(t, sidecars.Blobs, 1)
 	require.Positive(t, atomic.LoadInt32(primaryHits))
 	require.Positive(t, atomic.LoadInt32(fallbackHits), "corrupt blob content must trigger fallback")
-}
-
-// 200 with the right count but none of the sidecars carries the requested
-// hash (e.g. another fork's sidecars at the same slot) must trigger fallback.
-func TestFallbackBeacon_FallsBackOnMissingRequestedHash(t *testing.T) {
-	primary, primaryHits := newStubBeacon(t, beaconServesWrongCommitment)
-	fallback, fallbackHits := newStubBeacon(t, beaconServesBlob)
-
-	c := NewFallbackBeaconClient([]string{primary, fallback}, nil, nil)
-	sidecars, err := fetch(t, c)
-	require.NoError(t, err)
-	require.Len(t, sidecars.Blobs, 1)
-	require.Positive(t, atomic.LoadInt32(primaryHits))
-	require.Positive(t, atomic.LoadInt32(fallbackHits), "missing requested hash must trigger fallback")
 }
 
 // A JSON null in the sidecar list decodes to a nil pointer; it must count as
