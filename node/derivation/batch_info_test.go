@@ -477,6 +477,19 @@ func TestParseBatchBlockCountBounds(t *testing.T) {
 		require.ErrorContains(t, bi.ParseBatch(batch), "zero block count")
 	})
 
+	// A V0 batch declares no range and the current ABI carries no block
+	// contexts in calldata, so it has no blocks.
+	t.Run("v0 batch without calldata block contexts is rejected", func(t *testing.T) {
+		batch := geth.RPCRollupBatch{
+			Version:           0,
+			ParentBatchHeader: parentHeader,
+			LastBlockNumber:   startBlock,
+			Sidecar:           eth.BlobTxSidecar{Blobs: blobs},
+		}
+		var bi BatchInfo
+		require.ErrorContains(t, bi.ParseBatch(batch), "zero block count")
+	})
+
 	t.Run("overflowing block count is rejected", func(t *testing.T) {
 		batch := geth.RPCRollupBatch{
 			Version:           1,
@@ -489,5 +502,74 @@ func TestParseBatchBlockCountBounds(t *testing.T) {
 		}
 		var bi BatchInfo
 		require.Error(t, bi.ParseBatch(batch))
+	})
+}
+
+// TestParseBatchBlockNumbers: the blocks in the blob of a V1+ batch must be
+// exactly the range the batch declares.
+func TestParseBatchBlockNumbers(t *testing.T) {
+	const (
+		parentIndex = 7
+		startBlock  = 1_000
+		blockCount  = 4
+	)
+	blobsOf := func(contexts []byte) []kzg4844.Blob {
+		compressed, err := zstd.CompressBatchBytes(append(contexts, 0x00))
+		require.NoError(t, err)
+		return splitCompressedIntoBlobs(t, compressed)
+	}
+	batchOf := func(parentHeader, contexts []byte) geth.RPCRollupBatch {
+		return geth.RPCRollupBatch{
+			Version:           1,
+			ParentBatchHeader: parentHeader,
+			LastBlockNumber:   startBlock + blockCount - 1,
+			Sidecar:           eth.BlobTxSidecar{Blobs: blobsOf(contexts)},
+		}
+	}
+	v1Parent := buildV1ParentHeader(parentIndex, startBlock)
+	// blockCount blocks with a hole after the second one.
+	withGap := append(buildBlockContexts(startBlock, 2), buildBlockContexts(startBlock+3, blockCount-2)...)
+
+	t.Run("blob numbered one block early is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		err := bi.ParseBatch(batchOf(v1Parent, buildBlockContexts(startBlock-1, blockCount)))
+		require.ErrorContains(t, err, "expected 1000")
+	})
+
+	t.Run("blob numbered one block late is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		err := bi.ParseBatch(batchOf(v1Parent, buildBlockContexts(startBlock+1, blockCount)))
+		require.ErrorContains(t, err, "expected 1000")
+	})
+
+	t.Run("gap inside the blob is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		err := bi.ParseBatch(batchOf(v1Parent, withGap))
+		require.ErrorContains(t, err, "expected 1002")
+	})
+
+	t.Run("blob matching the declared range parses", func(t *testing.T) {
+		var bi BatchInfo
+		require.NoError(t, bi.ParseBatch(batchOf(v1Parent, buildBlockContexts(startBlock, blockCount))))
+		require.EqualValues(t, startBlock, bi.FirstBlockNumber())
+		require.EqualValues(t, startBlock+blockCount-1, bi.LastBlockNumber())
+	})
+
+	// A V0 parent declares no last block: the range starts at the first block
+	// in the blob, so only consecutiveness is checked.
+	v0Parent := commonbatch.BatchHeaderV0{
+		BatchIndex:        parentIndex,
+		BlobVersionedHash: blob.EmptyVersionedHash,
+	}.Bytes()
+
+	t.Run("v0 parent: gap inside the blob is rejected", func(t *testing.T) {
+		var bi BatchInfo
+		require.ErrorContains(t, bi.ParseBatch(batchOf(v0Parent, withGap)), "expected 1002")
+	})
+
+	t.Run("v0 parent: consecutive blob parses", func(t *testing.T) {
+		var bi BatchInfo
+		require.NoError(t, bi.ParseBatch(batchOf(v0Parent, buildBlockContexts(startBlock, blockCount))))
+		require.EqualValues(t, startBlock, bi.FirstBlockNumber())
 	})
 }
