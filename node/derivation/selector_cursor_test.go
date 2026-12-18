@@ -164,6 +164,22 @@ func TestDerivationBlockSelectorErrorControlsCursorAdvance(t *testing.T) {
 			wantAdvance: false,
 		},
 	}
+	// A recommit that reuses the stored blob hash carries valid calldata but no blob.
+	for _, fixture := range loadCalldataFixtureCorpus(t).Fixtures {
+		if fixture.Name != "current_commitBatch" && fixture.Name != "current_commitBatchWithProof" {
+			continue
+		}
+		tests = append(tests, struct {
+			name        string
+			calldata    []byte
+			wantAdvance bool
+		}{
+			name:        fixture.Name + " without blobs is skipped and successful poll advances cursor",
+			calldata:    hexutil.MustDecode(fixture.Data),
+			wantAdvance: true,
+		})
+	}
+	require.Len(t, tests, 4)
 
 	for _, verifyMode := range verifyModes {
 		for _, test := range tests {

@@ -600,6 +600,9 @@ func (d *Derivation) fetchRollupDataByTxHash(txHash common.Hash, blockNumber uin
 	if err != nil {
 		return nil, err
 	}
+	if err := d.skipBloblessCommit(tx); err != nil {
+		return nil, err
+	}
 
 	// Get block header to retrieve timestamp
 	header, err := d.l1Client.HeaderByNumber(d.ctx, big.NewInt(int64(blockNumber)))
@@ -650,6 +653,17 @@ func (d *Derivation) fetchRollupDataByTxHash(txHash common.Hash, blockNumber uin
 	rollupData.nonce = tx.Nonce()
 	rollupData.blobHashes = tx.BlobHashes()
 	return rollupData, nil
+}
+
+// skipBloblessCommit makes a commit that carries no blob skippable, like
+// commitState: the batch cannot be derived from this tx, and failing on it
+// would stall derivation at this L1 block forever.
+func (d *Derivation) skipBloblessCommit(tx *eth.Transaction) error {
+	if len(tx.BlobHashes()) > 0 {
+		return nil
+	}
+	d.logger.Info("skipping commit tx without blobs", "txHash", tx.Hash())
+	return types.ErrNotCommitBatchTx
 }
 
 func (d *Derivation) UnPackData(data []byte) (geth.RPCRollupBatch, error) {
