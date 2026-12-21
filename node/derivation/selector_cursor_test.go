@@ -147,6 +147,14 @@ func (api *selectorCursorEthAPI) GetBlockByNumber(context.Context, string, bool)
 }
 
 func TestDerivationBlockSelectorErrorControlsCursorAdvance(t *testing.T) {
+	rollupABI := newFixtureDerivation(t).rollupABI
+	input := modernBatchDataInput{Version: 1, ParentBatchHeader: buildV1ParentHeader(0, 41), LastBlockNumber: 42}
+	commit, err := rollupABI.Pack("commitBatch", input)
+	require.NoError(t, err)
+	input.Version = 2
+	recommit, err := rollupABI.Pack("commitBatchWithProof", input, []byte{}, []byte{})
+	require.NoError(t, err)
+
 	verifyModes := []string{VerifyModeLayer1, VerifyModeLocal}
 	tests := []struct {
 		name        string
@@ -163,23 +171,17 @@ func TestDerivationBlockSelectorErrorControlsCursorAdvance(t *testing.T) {
 			calldata:    []byte{0x41, 0xf7, 0x56, 0xda},
 			wantAdvance: false,
 		},
-	}
-	// A recommit that reuses the stored blob hash carries valid calldata but no blob.
-	for _, fixture := range loadCalldataFixtureCorpus(t).Fixtures {
-		if fixture.Name != "current_commitBatch" && fixture.Name != "current_commitBatchWithProof" {
-			continue
-		}
-		tests = append(tests, struct {
-			name        string
-			calldata    []byte
-			wantAdvance bool
-		}{
-			name:        fixture.Name + " without blobs is skipped and successful poll advances cursor",
-			calldata:    hexutil.MustDecode(fixture.Data),
+		{
+			name:        "V1 commitBatch without blobs advances cursor",
+			calldata:    commit,
 			wantAdvance: true,
-		})
+		},
+		{
+			name:        "V2 commitBatchWithProof without blobs advances cursor",
+			calldata:    recommit,
+			wantAdvance: true,
+		},
 	}
-	require.Len(t, tests, 4)
 
 	for _, verifyMode := range verifyModes {
 		for _, test := range tests {
