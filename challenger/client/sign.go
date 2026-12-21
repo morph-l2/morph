@@ -17,7 +17,7 @@ import (
 )
 
 // ProbeTimeout bounds one remote signer health check.
-const ProbeTimeout = 20 * time.Second
+const ProbeTimeout = 30 * time.Second
 
 // probeGasLimit is the gas limit of the probe transaction. It cannot be
 // estimated, because the placeholder batch makes challengeState revert.

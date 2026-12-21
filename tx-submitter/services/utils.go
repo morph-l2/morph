@@ -2,12 +2,15 @@ package services
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"math/big"
 
 	"github.com/morph-l2/go-ethereum/common"
 	ethtypes "github.com/morph-l2/go-ethereum/core/types"
 	"github.com/morph-l2/go-ethereum/crypto/kzg4844"
 	"github.com/morph-l2/go-ethereum/params"
+
+	"morph-l2/common/blob"
 )
 
 const (
@@ -29,6 +32,45 @@ func kZGToVersionedHash(kzg kzg4844.Commitment) common.Hash {
 	h[0] = blobCommitmentVersionKZG
 
 	return h
+}
+
+// emptyBlobSidecar builds a single zero-blob sidecar of the given version,
+// with a blob proof (v0) or the cell proofs (v1, Osaka and later).
+func emptyBlobSidecar(version byte) (*ethtypes.BlobTxSidecar, error) {
+	blobs := []kzg4844.Blob{{}}
+	commitment, err := kzg4844.BlobToCommitment(&blobs[0])
+	if err != nil {
+		return nil, fmt.Errorf("failed to create empty blob commitment: %w", err)
+	}
+	commitments := []kzg4844.Commitment{commitment}
+	var proofs []kzg4844.Proof
+	switch version {
+	case ethtypes.BlobSidecarVersion0:
+		proofs, err = blob.MakeBlobProof(blobs, commitments)
+	case ethtypes.BlobSidecarVersion1:
+		proofs, err = blob.MakeCellProof(blobs)
+	default:
+		return nil, fmt.Errorf("unsupported blob sidecar version %d", version)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to create empty blob proof: %w", err)
+	}
+	return ethtypes.NewBlobTxSidecar(version, blobs, commitments, proofs), nil
+}
+
+// rebuildEmptyBlobSidecar regenerates the sidecar of a cancel blob tx (one
+// empty blob) that lost it, e.g. after a journal restore. Any other blob tx
+// cannot be rebuilt here.
+func rebuildEmptyBlobSidecar(tx *ethtypes.Transaction, version byte) (*ethtypes.BlobTxSidecar, error) {
+	sidecar, err := emptyBlobSidecar(version)
+	if err != nil {
+		return nil, err
+	}
+	hashes := tx.BlobHashes()
+	if len(hashes) != 1 || hashes[0] != kZGToVersionedHash(sidecar.Commitments[0]) {
+		return nil, fmt.Errorf("blob tx %s has no sidecar and cannot be rebuilt", tx.Hash().Hex())
+	}
+	return sidecar, nil
 }
 
 // calcThresholdValue returns x * priceBumpPercent / 100

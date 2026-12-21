@@ -19,7 +19,6 @@ use crate::{
 };
 use ethers::{abi::AbiDecode, prelude::*, utils::hex};
 use remote_signer_client::SignerClient;
-use serde_json::Value;
 
 const PRECISION: u64 = 10u64.pow(9);
 const MAX_COMMIT_SCALAR: u64 = 10u64.pow(9 + 6);
@@ -349,23 +348,17 @@ impl ScalarUpdater {
         };
         let last_block_num: u64 = param.batch_data_input.last_block_number;
 
-        let indexes: Vec<u64> = indexed_hashes.iter().map(|item| item.index).collect();
-        let sidecars_rt = self
-            .beacon_node
-            .query_sidecars(hex::encode_prefixed(prev_beacon_root), indexes)
-            .await?;
+        let hashes: Vec<H256> = indexed_hashes.iter().map(|item| item.hash).collect();
+        let blobs =
+            self.beacon_node.query_blobs(hex::encode_prefixed(prev_beacon_root), hashes).await?;
 
-        let sidecars: &Vec<Value> = sidecars_rt["data"].as_array().ok_or_else(|| {
-            ScalarError::Error(anyhow!(format!(
-                "blob_sidecars is none, blk_num: {:?}, blk_root: {:?}",
-                block_num, prev_beacon_root
-            )))
-        })?;
-
-        if sidecars.is_empty() {
+        if blobs.len() < indexed_hashes.len() {
             return Err(ScalarError::Error(anyhow!(format!(
-                "blob_sidecars is empty, blk_num: {:?}, blk_root: {:?}",
-                block_num, prev_beacon_root
+                "expected at least {} blobs but got {}, blk_num: {:?}, blk_root: {:?}",
+                indexed_hashes.len(),
+                blobs.len(),
+                block_num,
+                prev_beacon_root
             ))));
         }
 
@@ -374,7 +367,7 @@ impl ScalarUpdater {
         // the segments, trimming the valid compressed payload, and decompressing once.
         // This also remains compatible with the single-blob case.
         let num_blobs = indexed_hashes.len() as u64;
-        let origin_batch = extract_tx_payload(indexed_hashes, sidecars)?;
+        let origin_batch = extract_tx_payload(indexed_hashes, &blobs)?;
 
         let batch_size = origin_batch.len() as u64;
         let txn_count = extract_txn_count(&origin_batch, last_block_num).unwrap_or_default();
@@ -447,5 +440,52 @@ mod tests {
             overhead.calculate_from_rollup(rollup_tx_hash, rollup_tx_block_num).await;
 
         log::info!("latest_overhead: {:#?}", latest_overhead);
+    }
+
+    /// Runs the blob path (beacon blobs fetch, KZG verification, decompression)
+    /// on the commitBatch tx `GAS_ORACLE_TEST_COMMIT_TX`. Needs only L1 and beacon
+    /// endpoints; the L2 side is never contacted.
+    #[tokio::test]
+    #[ignore]
+    async fn test_get_data_from_blob() {
+        dotenv::dotenv().ok();
+
+        let tx_hash = var("GAS_ORACLE_TEST_COMMIT_TX")
+            .expect("GAS_ORACLE_TEST_COMMIT_TX env empty")
+            .parse::<H256>()
+            .unwrap();
+        let l1_rpc = var("GAS_ORACLE_L1_RPC").expect("GAS_ORACLE_L1_RPC env empty");
+        let beacon_rpc =
+            var("GAS_ORACLE_L1_BEACON_RPC").expect("GAS_ORACLE_L1_BEACON_RPC env empty");
+
+        let l1_provider = Provider::<Http>::try_from(l1_rpc).unwrap();
+        let tx = l1_provider.get_transaction(tx_hash).await.unwrap().unwrap();
+        let block_num = tx.block_number.unwrap();
+
+        // Placeholders: get_data_from_blob does not use the L2 side or the Rollup contract.
+        let l2_provider = Provider::<Http>::try_from("http://127.0.0.1:1").unwrap();
+        let l2_signer = Arc::new(SignerMiddleware::new(
+            l2_provider.clone(),
+            LocalWallet::new(&mut rand::thread_rng()).with_chain_id(1u64),
+        ));
+        let updater = ScalarUpdater::new(
+            l1_provider.clone(),
+            l2_provider,
+            GasPriceOracle::new(Address::zero(), l2_signer),
+            None,
+            Rollup::new(tx.to.unwrap(), Arc::new(l1_provider)),
+            beacon_rpc,
+            0,
+            0,
+            0,
+            0,
+            50,
+        );
+
+        let (batch_size, num_blobs, txn_count) =
+            updater.get_data_from_blob(tx_hash, block_num).await.unwrap();
+        println!("batch_size: {batch_size}, num_blobs: {num_blobs}, txn_count: {txn_count}");
+        assert!(num_blobs > 0);
+        assert!(batch_size > 0);
     }
 }
