@@ -206,10 +206,16 @@ func (bi *BatchInfo) ParseBatch(batch geth.RPCRollupBatch) error {
 	var txsNum uint64
 	var l1MsgNum uint64
 	blockContexts := make([]*BlockContext, int(blockCount))
+	// A V1+ batch declares its last block, and blockCount is taken from that
+	// range: the blocks in the blob must be exactly that range.
+	firstBlock := batch.LastBlockNumber - blockCount + 1
 	for i := 0; i < int(blockCount); i++ {
 		var block BlockContext
 		if err := block.Decode(rawBlockContexts[i*60 : i*60+60]); err != nil {
 			return fmt.Errorf("decode chunk block context error:%v", err)
+		}
+		if batch.Version > 0 && block.Number != firstBlock+uint64(i) {
+			return fmt.Errorf("invalid batch: block %d has number %d, expected %d", i, block.Number, firstBlock+uint64(i))
 		}
 		if i == 0 {
 			bi.firstBlockNumber = block.Number

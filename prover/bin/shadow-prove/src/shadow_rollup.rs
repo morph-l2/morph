@@ -1,17 +1,20 @@
-use crate::{metrics::METRICS, BatchInfo, SHADOW_PROVING_BLOCKS_RANGE};
+use std::time::Duration;
+
 use alloy_consensus::Transaction;
 use alloy_network::{Network, ReceiptResponse};
-use alloy_primitives::{hex, Address, Bytes, Keccak256, TxHash, B256, U256, U64};
+use alloy_primitives::{Address, B256, Bytes, Keccak256, TxHash, U64, U256, hex};
 use alloy_provider::{DynProvider, Provider};
 use alloy_rpc_types::Log;
 use alloy_sol_types::SolCall;
-
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use futures::future::join_all;
 
 use crate::{
+    BatchInfo,
     Rollup::{self, RollupInstance},
+    SHADOW_PROVING_BLOCKS_RANGE,
     ShadowRollup::{self, ShadowRollupInstance},
+    metrics::METRICS,
 };
 
 #[derive(Clone, Debug)]
@@ -38,6 +41,15 @@ where
         let l1_shadow_rollup = ShadowRollup::new(shadow_rollup_address, wallet);
 
         Self { l1_provider, l2_provider, l1_rollup, l1_shadow_rollup }
+    }
+
+    /// Fetch the L2 chain id used by the L1 rollup contract for the batch public input hash.
+    pub async fn layer2_chain_id(&self) -> Result<u64> {
+        let chain_id = self.l1_rollup.LAYER_2_CHAIN_ID().call().await?;
+        if chain_id == 0 {
+            return Err(anyhow!("l1_rollup.LAYER_2_CHAIN_ID returned 0"));
+        }
+        Ok(chain_id)
     }
 
     // Fetch the latest committed batch from l1-rollup if the batch_index has increased.
@@ -89,8 +101,7 @@ where
             log::warn!("No enough commit_batch logs for the last 600 blocks");
             return Ok(None);
         }
-        logs.sort_by(|a, b| a.block_number.unwrap().cmp(&b.block_number.unwrap()));
-
+        logs.sort_by_key(|a| a.block_number.unwrap());
         let batch_index_hash = match logs.get(logs.len() - 2) {
             Some(log) => {
                 let _index = U256::from_be_slice(log.topics()[1].as_slice());
@@ -371,8 +382,11 @@ where
                 return Ok(None);
             }
         };
-        let receipt =
-            pending_tx.get_receipt().await.map_err(|e| anyhow!("get receipt error: {e}"))?;
+        let receipt = pending_tx
+            .with_timeout(Some(Duration::from_secs(120)))
+            .get_receipt()
+            .await
+            .map_err(|e| anyhow!("get receipt error: {e}"))?;
         if !receipt.status() {
             log::error!("shadow_rollup.commit_batch check_receipt fail");
             return Ok(None);
@@ -459,7 +473,7 @@ where
         let blob_input: &[u8] = batch_header.get(57..89).unwrap_or_default();
 
         log::info!(
-            "calc_batch_pi, version = {}, prevStateRoot = {:?}, postStateRoot = {:?}, withdrawalRoot = {:?},
+            "shadow execute calc_batch_pi, version = {}, prevStateRoot = {:?}, postStateRoot = {:?}, withdrawalRoot = {:?},
             dataHash = {:?}, blobInput = {:?}", 
             version,
             hex::encode_prefixed(prev_state_root),
@@ -514,11 +528,12 @@ pub async fn batch_input_inspect(l1_provider: &DynProvider, hash: TxHash) -> Opt
 }
 #[tokio::test]
 async fn test_sync_batch() {
+    use std::{env::var, str::FromStr};
+
     use alloy_network::EthereumWallet;
     use alloy_primitives::Address;
     use alloy_provider::ProviderBuilder;
     use alloy_signer_local::PrivateKeySigner;
-    use std::{env::var, str::FromStr};
 
     let l1_rpc: String = var("SHADOW_PROVING_VERIFY_L1_RPC").unwrap_or(
         var("SHADOW_PROVING_L1_RPC").expect("Shadow prove cannot detect L1_RPC env var"),
@@ -555,9 +570,10 @@ async fn test_sync_batch() {
 
 #[tokio::test]
 async fn test_inspect_batch_header() {
+    use std::str::FromStr;
+
     use alloy_primitives::B256;
     use alloy_provider::ProviderBuilder;
-    use std::str::FromStr;
 
     let provider: DynProvider = ProviderBuilder::new()
         .connect_http(

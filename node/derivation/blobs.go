@@ -21,8 +21,10 @@ type BlobSidecar struct {
 	KZGProof      Bytes48      `json:"kzg_proof"`
 }
 
-type APIGetBlobSidecarsResponse struct {
-	Data []*BlobSidecar `json:"data"`
+// APIGetBlobsResponse is the response of the beacon blobs endpoint: bare
+// hex-encoded blobs in block order.
+type APIGetBlobsResponse struct {
+	Data []string `json:"data"`
 }
 
 type ReducedGenesisData struct {
