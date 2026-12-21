@@ -41,8 +41,9 @@ func TestCurrentRollupBindingShape(t *testing.T) {
 	if !ok {
 		t.Fatal("generated Rollup ABI is missing batchDataStore")
 	}
-	if len(batchDataStore.Outputs) != 4 || batchDataStore.Outputs[3].Type.String() != "address" {
-		t.Fatalf("batchDataStore fourth output must be address: %v", batchDataStore.Outputs)
+	if len(batchDataStore.Outputs) != 4 || batchDataStore.Outputs[2].Name != "blockNumber" ||
+		batchDataStore.Outputs[2].Type.String() != "uint256" || batchDataStore.Outputs[3].Type.String() != "address" {
+		t.Fatalf("batchDataStore must expose the original height and submitter fields: %v", batchDataStore.Outputs)
 	}
 	if _, ok := current.Methods["pendingBatchCount"]; ok {
 		t.Fatal("generated Rollup binding must not contain pendingBatchCount")
@@ -104,13 +105,19 @@ func TestCurrentSubmitterBindingShape(t *testing.T) {
 func TestCurrentStorageLayoutsAreGenerated(t *testing.T) {
 	wantRollupSlots := map[string]uint{
 		"submitterContract":        151,
-		"batchDataStore":           162,
+		"_batchDataStore":          162,
 		"batchBlobVersionedHashes": 173,
 		"legacyCutoverBatchIndex":  174,
 	}
 	for _, entry := range RollupStorageLayout.Storage {
 		if entry.Label == "pendingBatchCount" {
 			t.Fatal("Rollup storage layout must not contain pendingBatchCount")
+		}
+		if entry.Label == "_batchDataStore" {
+			mapping := RollupStorageLayout.Types[entry.Type]
+			if size := RollupStorageLayout.Types[mapping.Value].NumberOfBytes; size != 4*32 {
+				t.Fatalf("Rollup BatchData occupies %d bytes, want four slots", size)
+			}
 		}
 		if want, ok := wantRollupSlots[entry.Label]; ok {
 			if entry.Slot != want {

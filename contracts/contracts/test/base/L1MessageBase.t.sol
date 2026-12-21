@@ -44,15 +44,18 @@ contract L1MessageBaseTest is CommonTest {
 
     address public l1FeeVault = address(3033);
 
-    // Rollup storage slot for batchBlobVersionedHashes (forge inspect Rollup storage-layout)
+    // Rollup storage slots (forge inspect Rollup storage-layout)
+    uint256 internal constant BATCH_DATA_STORE_SLOT = 162;
     uint256 internal constant BATCH_BLOB_VERSIONED_HASHES_SLOT = 173;
     uint256 internal constant ROLLUP_DELAY_PERIOD_SLOT = 172;
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
 
-    /// @dev Sets batchBlobVersionedHashes[batchIndex] so commitState/commitBatchWithProof can use stored hash in tests.
-    function _setStoredBlobHash(uint256 batchIndex) internal {
+    /// @dev Before recommit metadata was added, this slot contained only the uint64 height.
+    function _setLegacyStoredBlobHash(uint256 batchIndex, uint64 lastBlockNumber) internal {
         bytes32 slot = keccak256(abi.encode(batchIndex, BATCH_BLOB_VERSIONED_HASHES_SLOT));
         hevm.store(address(rollup), slot, ZERO_VERSIONED_HASH);
+        bytes32 batchDataBase = keccak256(abi.encode(batchIndex, BATCH_DATA_STORE_SLOT));
+        hevm.store(address(rollup), bytes32(uint256(batchDataBase) + 2), bytes32(uint256(lastBlockNumber)));
     }
 
     /// @dev Data hash for batch when numL1Messages=0: keccak256(8 bytes lastBlockNumber || 2 bytes numL1Messages).
