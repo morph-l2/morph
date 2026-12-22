@@ -6,10 +6,12 @@ on:
             - main
         paths:
             - "prover/**"
+            - "contracts/src/deploy-config/**"
             - ".github/workflows/prover.yml"
     pull_request:
         paths:
             - "prover/**"
+            - "contracts/src/deploy-config/**"
             - ".github/workflows/prover.yml"
 
 permissions:
@@ -65,6 +67,7 @@ jobs:
                   cargo prove build --docker --tag "$SP1_VERSION" --ignore-rust-version \
                       --locked --output-directory "$RUNNER_TEMP/rebuilt"
             - name: Compare committed and rebuilt verification keys
+              id: vkey
               run: |
                   committed=$(target/release/vkey)
                   rebuilt=$(target/release/vkey "$RUNNER_TEMP/rebuilt/verifier-client")
@@ -74,6 +77,28 @@ jobs:
                       echo "::error::Invalid or mismatched SP1 verification keys"
                       exit 1
                   fi
+                  echo "rebuilt=$rebuilt" >> "$GITHUB_OUTPUT"
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+            - name: Check programVkey in all deployment configs
+              working-directory: contracts/src/deploy-config
+              env:
+                  EXPECTED_VKEY: ${{ steps.vkey.outputs.rebuilt }}
+              run: |
+                  node --input-type=module <<'NODE'
+                  import { globSync } from 'node:fs'
+
+                  const files = globSync('**/*.ts')
+                  if (!files.length) throw new Error('No deployment configs found')
+                  for (const file of files) {
+                      const { default: config } = await import(`./${file}`)
+                      if (config.programVkey !== process.env.EXPECTED_VKEY) {
+                          console.error(`::error file=contracts/src/deploy-config/${file}::Expected programVkey ${process.env.EXPECTED_VKEY}, got ${config.programVkey}`)
+                          process.exitCode = 1
+                      }
+                  }
+                  NODE
 
     check:
         name: check
