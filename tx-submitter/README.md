@@ -14,6 +14,9 @@ fails without an execution revert. `TX_SUBMITTER_ROLLUP_TX_GAS_BASE` defaults
 to 900,000 and lower values are raised to that minimum to cover batch ring
 growth. The per-L1-message cost and gas buffer are applied on top.
 Commit retries always require a fresh estimate, even when the fallback is enabled.
+If a missing commit reverts in simulation because a parent was rolled back,
+the submitter can reuse its nonce for the next required batch. It waits if
+that batch or another uncommitted batch with a lower nonce is already in flight.
 
 ### commands useful for debugging
 ```bash

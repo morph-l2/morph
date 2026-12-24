@@ -709,25 +709,16 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		"query_times", txRecord.QueryTimes)
 
 	replacedTx, err := r.ReSubmitTx(acc, true, tx)
-	if errors.Is(err, errCommitGasEstimate) {
-		// A failed simulation is not a rejected broadcast. Keep the batch and
-		// its nonce for retry rather than replacing it with a transfer.
-		acc.pendingTxs.ResetQueryTimes(tx.Hash())
-		if !utils.IsExecutionRevertErr(err) {
-			return fmt.Errorf("resend discarded tx deferred: %w", err)
-		}
-		// Like a pending commit, a missing commit can become obsolete. Its
-		// estimate will always revert once another submitter has committed it.
-		lastCommitted, checkErr := r.Rollup.LastCommittedBatchIndex(nil)
-		if checkErr != nil {
-			return fmt.Errorf("check discarded commit: %w", checkErr)
-		}
-		if utils.ParseParentBatchIndex(tx.Data())+1 > lastCommitted.Uint64() {
-			return fmt.Errorf("resend discarded tx deferred: %w", err)
-		}
-		replacedTx, err = r.CancelTx(acc, tx)
+	estimateFailed := errors.Is(err, errCommitGasEstimate)
+	if estimateFailed && utils.IsExecutionRevertErr(err) {
+		replacedTx, err = r.recoverDiscardedCommit(acc, tx, err)
 	}
 	if err != nil {
+		// A failed simulation is not a nonce rejection or a failed broadcast.
+		if errors.Is(err, errCommitGasEstimate) {
+			acc.pendingTxs.ResetQueryTimes(tx.Hash())
+			return fmt.Errorf("resend discarded tx deferred: %w", err)
+		}
 		if errors.Is(err, ErrSignBackoff) {
 			return err
 		}
@@ -745,11 +736,9 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		if utils.IsNonceOccupiedErr(err) {
 			return r.handleNonceOccupiedTx(acc, txRecord, tx, method, err)
 		}
-		if isTransientResendErr(err) {
-			// The resend itself is fine and will work once the condition
-			// clears; a transfer would only throw the batch tx away. Restart
-			// the missing-query count so it is retried after another round of
-			// lookups instead of on every tick.
+		if estimateFailed || isTransientResendErr(err) {
+			// Neither a failed recovery nor a transient error should consume
+			// the nonce with a transfer. Retry after another round of lookups.
 			acc.pendingTxs.ResetQueryTimes(tx.Hash())
 			return fmt.Errorf("resend discarded tx deferred: %w", err)
 		}
@@ -769,10 +758,8 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		}
 	}
 
-	// A resend reuses the original fields with the current market fee, so when
-	// base fee / tip are unchanged the re-signed tx has the same hash as the
-	// original. SendTx has already overwritten the pool entry under that hash
-	// with the new record, so removing it here would untrack the in-flight nonce.
+	// Unchanged payload, gas and fees can produce the original hash. SendTx
+	// has already refreshed that record, so removing it would untrack the nonce.
 	if replacedTx.Hash() != tx.Hash() {
 		if err = acc.pendingTxs.Remove(tx.Hash()); err != nil {
 			log.Error("failed to remove transaction", "hash", tx.Hash().String(), "error", err)
@@ -784,6 +771,40 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		"nonce", replacedTx.Nonce())
 
 	return nil
+}
+
+// A discarded commit can keep reverting after the chain moves in either
+// direction. Cancel an obsolete batch, or fill a gap left by a rolled-back
+// parent using the discarded nonce. A new nonce would queue behind the gap.
+func (r *Rollup) recoverDiscardedCommit(acc *Account, tx *ethtypes.Transaction, estimateErr error) (*ethtypes.Transaction, error) {
+	last, err := r.Rollup.LastCommittedBatchIndex(nil)
+	if err != nil {
+		return nil, fmt.Errorf("check discarded commit: %w", err)
+	}
+	index := utils.ParseParentBatchIndex(tx.Data()) + 1
+	next := last.Uint64() + 1
+	if index < next {
+		return r.CancelTx(acc, tx)
+	}
+	if index == next || acc != r.rollupAcc {
+		return nil, estimateErr
+	}
+	for _, record := range acc.pendingTxs.GetAll() {
+		other := record.Tx
+		if !constants.IsCommitLikeMethod(utils.ParseMethod(other, r.abi)) {
+			continue
+		}
+		pending := utils.ParseParentBatchIndex(other.Data()) + 1
+		if pending == next || (pending > next && other.Nonce() < tx.Nonce()) {
+			return nil, estimateErr
+		}
+	}
+	log.Info("Rebuilding discarded commit for a missing parent", "old_batch", index, "next_batch", next, "nonce", tx.Nonce())
+	replacement, err := r.resubmitTxAtIndex(acc, true, tx, next)
+	if err == nil {
+		acc.pendingTxs.replacePindex(index, next)
+	}
+	return replacement, err
 }
 
 // isTransientResendErr reports whether a resend failed for a reason that does
@@ -1349,31 +1370,34 @@ func (r *Rollup) validateStoredBlobAgainstSealedHeader(stored [32]byte, batchInd
 //   - stored blob versioned hash set  -> must use commitState (no blob), upgrading commitBatch / blob txs
 //   - stored hash cleared              -> must use commitBatch (+ blob sidecar when present), downgrading stale commitState
 //
-// Returns handled=true when newTx must be used and the default ReSubmitTx copy path must be skipped.
-func (r *Rollup) tryRebuildRollupCommitTx(tx *ethtypes.Transaction, tip, gasFeeCap, blobFeeCap *big.Int, head *ethtypes.Header) (newTx *ethtypes.Transaction, handled bool, err error) {
+// A changed batch index always requires fresh calldata and sidecar data.
+// A nil transaction without an error means the original payload can be reused.
+func (r *Rollup) tryRebuildRollupCommitTx(
+	from common.Address,
+	tx *ethtypes.Transaction,
+	batchIndex uint64,
+	tip, gasFeeCap, blobFeeCap *big.Int,
+	head *ethtypes.Header,
+) (*ethtypes.Transaction, error) {
 	method := utils.ParseMethod(tx, r.abi)
-	if !constants.IsCommitLikeMethod(method) {
-		return nil, false, nil
-	}
-	batchIndex := utils.ParseParentBatchIndex(tx.Data()) + 1
-	stored, err := r.Rollup.BatchBlobVersionedHashes(nil, big.NewInt(int64(batchIndex)))
+	stored, err := r.Rollup.BatchBlobVersionedHashes(nil, new(big.Int).SetUint64(batchIndex))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := r.validateStoredBlobAgainstSealedHeader(stored, batchIndex); err != nil {
-		return nil, true, err
+		return nil, err
 	}
-	if stored != ([32]byte{}) {
-		if method == constants.MethodCommitState && tx.Type() == ethtypes.DynamicFeeTxType {
-			return nil, false, nil
+	useCommitState := stored != ([32]byte{})
+	if batchIndex == utils.ParseParentBatchIndex(tx.Data())+1 {
+		if useCommitState && method == constants.MethodCommitState && tx.Type() == ethtypes.DynamicFeeTxType {
+			return nil, nil
 		}
-	} else {
 		// A blob commitBatch recovered from the journal has lost its sidecar
 		// (the JSON decoder does not restore it), so it cannot be resent as is
 		// and must be rebuilt from the batch cache.
 		missingSidecar := tx.Type() == ethtypes.BlobTxType && tx.BlobTxSidecar() == nil
-		if method == constants.MethodCommitBatch && !missingSidecar {
-			return nil, false, nil
+		if !useCommitState && method == constants.MethodCommitBatch && !missingSidecar {
+			return nil, nil
 		}
 	}
 
@@ -1385,34 +1409,34 @@ func (r *Rollup) tryRebuildRollupCommitTx(tx *ethtypes.Transaction, tip, gasFeeC
 		rpcRollupBatch, exist = r.batchCacheLegacy.Get(batchIndex)
 	}
 	if err != nil || !exist || rpcRollupBatch == nil {
-		return nil, true, fmt.Errorf("cannot rebuild rollup commit tx: batch %d not in cache (err=%v)", batchIndex, err)
+		return nil, fmt.Errorf("cannot rebuild rollup commit tx: batch %d not in cache (err=%v)", batchIndex, err)
 	}
-	useCommitState := stored != ([32]byte{})
 	if !useCommitState && head == nil {
-		return nil, true, fmt.Errorf("cannot rebuild commitBatch: nil L1 head")
+		return nil, fmt.Errorf("cannot rebuild commitBatch: nil L1 head")
 	}
 	calldata, hashes, err := r.packCommit(rpcRollupBatch, useCommitState)
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
-	gas, err := r.estimateCommitGas(r.rollupAcc.WalletAddr(), r.rollupAddr, calldata, gasFeeCap, tip, hashes, blobFeeCap)
+	gas, err := r.estimateCommitGas(from, r.rollupAddr, calldata, gasFeeCap, tip, hashes, blobFeeCap)
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
+	var newTx *ethtypes.Transaction
 	if useCommitState {
 		newTx, err = r.createDynamicFeeTx(tx.Nonce(), gas, tip, gasFeeCap, calldata)
 	} else {
 		newTx, err = r.createRollupTx(rpcRollupBatch, tx.Nonce(), gas, tip, gasFeeCap, blobFeeCap, calldata, head)
 	}
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	log.Info("Rebuilt pending rollup tx",
 		"batch_index", batchIndex,
 		"old_tx_type", tx.Type(),
 		"old_method", method,
 		"new_method", utils.ParseMethod(newTx, r.abi))
-	return newTx, true, nil
+	return newTx, nil
 }
 
 func (r *Rollup) logTxInfo(tx *ethtypes.Transaction, batchIndex uint64) {
@@ -1672,7 +1696,15 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 	if tx == nil {
 		return nil, errors.New("nil tx")
 	}
+	var batchIndex uint64
+	if constants.IsCommitLikeMethod(utils.ParseMethod(tx, r.abi)) {
+		batchIndex = utils.ParseParentBatchIndex(tx.Data()) + 1
+	}
+	return r.resubmitTxAtIndex(acc, resend, tx, batchIndex)
+}
 
+// batchIndex is the commit to send at tx.Nonce(), or zero for non-commit transactions.
+func (r *Rollup) resubmitTxAtIndex(acc *Account, resend bool, tx *ethtypes.Transaction, batchIndex uint64) (*ethtypes.Transaction, error) {
 	method := "replaced tx"
 	if resend {
 		method = "resubmitted tx"
@@ -1736,16 +1768,15 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 	}
 
 	var newTx *ethtypes.Transaction
-	if rebuilt, ok, err := r.tryRebuildRollupCommitTx(tx, tip, gasFeeCap, blobFeeCap, head); ok {
+	if batchIndex != 0 {
+		newTx, err = r.tryRebuildRollupCommitTx(acc.WalletAddr(), tx, batchIndex, tip, gasFeeCap, blobFeeCap, head)
 		if err != nil {
 			return nil, err
 		}
-		newTx = rebuilt
-	} else if err != nil {
-		return nil, err
-	} else {
+	}
+	if newTx == nil {
 		gas := tx.Gas()
-		if constants.IsCommitLikeMethod(utils.ParseMethod(tx, r.abi)) {
+		if batchIndex != 0 {
 			gas, err = r.estimateCommitGas(acc.WalletAddr(), *tx.To(), tx.Data(), gasFeeCap, tip, tx.BlobHashes(), blobFeeCap)
 			if err != nil {
 				return nil, err

@@ -47,9 +47,9 @@ func TestPendingCommitRebuildSwitchesOnStoredBlobHash(t *testing.T) {
 	commitBatchTx := ethtypes.NewTx(&ethtypes.DynamicFeeTx{ChainID: r.chainId, Nonce: 4, Gas: 100_000, Data: commitBatchData})
 	rollupContract.SetStoredBlobHash(common.HexToHash("0x1234"))
 
-	rebuilt, handled, err := r.tryRebuildRollupCommitTx(commitBatchTx, tip, feeCap, blobFeeCap, head)
+	rebuilt, err := r.tryRebuildRollupCommitTx(r.rollupAcc.WalletAddr(), commitBatchTx, 1, tip, feeCap, blobFeeCap, head)
 	require.NoError(t, err)
-	require.True(t, handled)
+	require.NotNil(t, rebuilt)
 	require.Equal(t, targetABI.Methods["commitState"].ID, rebuilt.Data()[:4])
 	require.Equal(t, uint8(ethtypes.DynamicFeeTxType), rebuilt.Type())
 	require.Empty(t, rebuilt.BlobHashes())
@@ -62,9 +62,9 @@ func TestPendingCommitRebuildSwitchesOnStoredBlobHash(t *testing.T) {
 	commitStateTx := ethtypes.NewTx(&ethtypes.DynamicFeeTx{ChainID: r.chainId, Nonce: 4, Gas: 100_000, Data: commitStateData})
 	rollupContract.SetStoredBlobHash([32]byte{})
 
-	rebuilt, handled, err = r.tryRebuildRollupCommitTx(commitStateTx, tip, feeCap, blobFeeCap, head)
+	rebuilt, err = r.tryRebuildRollupCommitTx(r.rollupAcc.WalletAddr(), commitStateTx, 1, tip, feeCap, blobFeeCap, head)
 	require.NoError(t, err)
-	require.True(t, handled)
+	require.NotNil(t, rebuilt)
 	require.Equal(t, targetABI.Methods["commitBatch"].ID, rebuilt.Data()[:4])
 	args, err = targetABI.Methods["commitBatch"].Inputs.Unpack(rebuilt.Data()[4:])
 	require.NoError(t, err)
