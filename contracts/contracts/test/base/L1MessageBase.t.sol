@@ -45,7 +45,8 @@ contract L1MessageBaseTest is CommonTest {
     address public l1FeeVault = address(3033);
 
     // Rollup storage slots (forge inspect Rollup storage-layout)
-    // Legacy blob versioned hashes, used by the batches below batchRingStartIndex.
+    // Legacy mappings, used by the batches below batchRingStartIndex.
+    uint256 internal constant BATCH_DATA_STORE_SLOT = 162;
     uint256 internal constant BATCH_BLOB_VERSIONED_HASHES_SLOT = 173;
     uint256 internal constant ROLLUP_DELAY_PERIOD_SLOT = 172;
     // batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex (next 8 bytes).
@@ -54,26 +55,6 @@ contract L1MessageBaseTest is CommonTest {
     uint256 internal constant INITIAL_RING_SIZE = 1024;
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
 
-    /// @dev Puts the rollup in the state left by committing `batchIndex` without a blob and reverting it,
-    ///      so commitState/commitBatchWithProof can use the stored hash in tests.
-    function _setStoredBlobHash(uint256 batchIndex) internal {
-        uint256 ringState = uint256(hevm.load(address(rollup), bytes32(BATCH_RING_STATE_SLOT)));
-        uint256 ringStart = uint64(ringState);
-        if (ringStart != 0 && batchIndex >= ringStart) {
-            // This fixture only seeds an unexpanded ring. Growth tests retain actual committed blobs.
-            require(rollup.currentRingSize() == INITIAL_RING_SIZE, "fixture needs initial ring");
-            bytes32 entry = keccak256(abi.encode(batchIndex % INITIAL_RING_SIZE, BATCH_RING_SLOT));
-            hevm.store(address(rollup), bytes32(uint256(entry) + 5), ZERO_VERSIONED_HASH);
-        } else {
-            bytes32 legacySlot = keccak256(abi.encode(batchIndex, BATCH_BLOB_VERSIONED_HASHES_SLOT));
-            hevm.store(address(rollup), legacySlot, ZERO_VERSIONED_HASH);
-        }
-
-        // revertBatch records the highest batch index it has reverted.
-        ringState = (ringState & ~(uint256(type(uint64).max) << 64)) | (uint256(uint64(batchIndex)) << 64);
-        hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(ringState));
-    }
-
     /// @dev Puts the rollup in the state of a deployment that predates the batch ring: every batch keeps
     ///      its per-batch data in the legacy mappings. Must be called before any batch after the genesis
     ///      batch is committed.
@@ -81,6 +62,14 @@ contract L1MessageBaseTest is CommonTest {
         require(rollup.lastCommittedBatchIndex() == 0, "batches already committed");
         hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(0));
         assertEq(rollup.batchRingStartIndex(), 0);
+    }
+
+    /// @dev Before recommit metadata was added, this slot contained only the uint64 height.
+    function _setLegacyStoredBlobHash(uint256 batchIndex, uint64 lastBlockNumber) internal {
+        bytes32 slot = keccak256(abi.encode(batchIndex, BATCH_BLOB_VERSIONED_HASHES_SLOT));
+        hevm.store(address(rollup), slot, ZERO_VERSIONED_HASH);
+        bytes32 batchDataBase = keccak256(abi.encode(batchIndex, BATCH_DATA_STORE_SLOT));
+        hevm.store(address(rollup), bytes32(uint256(batchDataBase) + 2), bytes32(uint256(lastBlockNumber)));
     }
 
     /// @dev Data hash for batch when numL1Messages=0: keccak256(8 bytes lastBlockNumber || 2 bytes numL1Messages).

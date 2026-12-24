@@ -862,7 +862,6 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         _enqueueAndReachDelayBoundary();
         // The old message is already in a committed batch but has not been finalized.
         IRollup.BatchDataInput memory input = _input(2, _root(2));
-        input.version = 0;
         input.numL1Messages = 1;
         _setBlobHash(bytes32(0));
         hevm.prank(alice);
@@ -873,6 +872,9 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         bytes memory parent = _createBatchHeaderV0ForProof(
             2, 1, 1, dataHash, _root(1), _root(2), WITHDRAWAL_ROOT, bytes32(0), headerHashes[1]
         );
+        // A V1 parent requires a V1+ child. V1 adds the last block number to the common header.
+        parent[0] = bytes1(input.version);
+        parent = abi.encodePacked(parent, input.lastBlockNumber);
         assertEq(keccak256(parent), rollup.committedBatches(2));
         hevm.warp(block.timestamp + 1);
         input = _input(3, _root(3));
@@ -898,20 +900,23 @@ contract RollupBatchRingTest is RollupBatchRingBase {
         assertEq(rollup.lastCommittedBatchIndex(), 3);
     }
 
-    function test_commitState_overdueMessageRequiresInclusionAfterRollback() public {
+    function test_commitState_overdueMessageCannotChangeTheRevertedBatch() public {
         _enqueueAndReachDelayBoundary();
         _commit(2);
         _revertFrom(2);
         hevm.warp(block.timestamp + 1);
         IRollup.BatchDataInput memory input = _input(2, _root(2));
+        input.numL1Messages = 1;
         _setBlobHash(bytes32(0));
         hevm.prank(alice);
-        hevm.expectRevert("l1msg delay");
+        hevm.expectRevert("recommit must keep L1 msg count");
         rollup.commitState(input);
-        input.numL1Messages = 1;
+
+        _commitState(2, _root(2));
+        input = _input(3, _root(3));
         hevm.prank(alice);
-        rollup.commitState(input);
-        assertEq(rollup.lastCommittedBatchIndex(), 2);
+        hevm.expectRevert("l1msg delay");
+        rollup.commitBatch(input);
     }
 
     function test_proveState_afterOneLap_slashesTheSubmitterOfTheChallengedBatch() public {
@@ -1274,6 +1279,9 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
         _commit(1);
         _commit(2);
         _commit(3);
+        // Batch 3 predates recommit metadata. Only its height and blob hash are available.
+        bytes32 dataBase = keccak256(abi.encode(uint256(3), BATCH_DATA_STORE_SLOT));
+        hevm.store(address(rollup), bytes32(uint256(dataBase) + 2), bytes32(uint256(3)));
         _startRing();
         _commit(4);
         _commit(5);
@@ -1296,6 +1304,12 @@ contract RollupBatchRingCutoverTest is RollupBatchRingBase {
 
         // Batch 3 goes back to the legacy mappings, batch 4 and 5 to the ring.
         _commitState(3, bytes32(uint256(0xa3)));
+        // Hidden ring data still binds the recommit to the original block range.
+        IRollup.BatchDataInput memory changed = _input(4, bytes32(uint256(0xa4)));
+        changed.lastBlockNumber = 5;
+        hevm.prank(alice);
+        hevm.expectRevert("recommit must keep last block number");
+        rollup.commitState(changed);
         _commitState(4, bytes32(uint256(0xa4)));
         _commitState(5, bytes32(uint256(0xa5)));
         _commit(6);

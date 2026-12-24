@@ -55,12 +55,14 @@ type ResolvedPriceFeed struct {
 	tokenAssets map[uint16]ResolvedAsset
 	ethAsset    ResolvedAsset
 	baseURL     string
+	auth        ResolvedGatewayAuth
 	log         log.Logger
 }
 
 // NewResolvedPriceFeed creates a resolved price API feed. tokenMap maps token IDs to
-// "chain/contract"; ethAsset is the asset priced as ETH/USD, in the same form.
-func NewResolvedPriceFeed(tokenMap map[uint16]string, baseURL string, ethAsset string) (*ResolvedPriceFeed, error) {
+// "chain/contract"; ethAsset is the asset priced as ETH/USD, in the same form. A
+// non-zero auth signs every request for the internal gateway.
+func NewResolvedPriceFeed(tokenMap map[uint16]string, baseURL string, ethAsset string, auth ResolvedGatewayAuth) (*ResolvedPriceFeed, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if baseURL == "" {
 		return nil, fmt.Errorf("resolved price feed requires --resolved-price-api-base-url")
@@ -68,6 +70,9 @@ func NewResolvedPriceFeed(tokenMap map[uint16]string, baseURL string, ethAsset s
 	eth, err := ParseResolvedAsset(ethAsset)
 	if err != nil {
 		return nil, fmt.Errorf("invalid --resolved-price-eth-asset: %w", err)
+	}
+	if err := auth.Validate(); err != nil {
+		return nil, err
 	}
 	if len(tokenMap) == 0 {
 		return nil, fmt.Errorf("resolved price feed requires token mapping, please configure --token-mapping-resolved")
@@ -87,6 +92,7 @@ func NewResolvedPriceFeed(tokenMap map[uint16]string, baseURL string, ethAsset s
 		tokenAssets: tokenAssets,
 		ethAsset:    eth,
 		baseURL:     baseURL,
+		auth:        auth,
 		log:         log.New("component", "resolved_price_feed"),
 	}, nil
 }
@@ -242,6 +248,11 @@ func (f *ResolvedPriceFeed) fetchQuoteChunk(ctx context.Context, assets []Resolv
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if f.auth.Enabled() {
+		if err := f.auth.sign(req); err != nil {
+			return err
+		}
+	}
 	body, err := doJSONRequest(f.httpClient, req)
 	if err != nil {
 		return err

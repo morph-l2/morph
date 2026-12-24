@@ -76,27 +76,70 @@ func (pt *PendingTxs) dump() error {
 
 // Add adds a transaction to the pending pool
 func (pt *PendingTxs) Add(tx *ethtypes.Transaction) error {
+	_, err := pt.Track(tx)
+	return err
+}
+
+// Track adds tx to the pending pool and returns an undo func that reverts
+// exactly this add. A resend can produce a tx with the same hash as one that
+// is already tracked (same fields, unchanged market fee), in which case the
+// new record overwrites the old one; undo then restores the previous record
+// instead of dropping the hash, so a failed broadcast never untracks an
+// in-flight nonce.
+//
+// undo is a no-op if the entry under this hash was replaced or removed by
+// someone else after Track returned, so it never clobbers concurrent updates.
+func (pt *PendingTxs) Track(tx *ethtypes.Transaction) (undo func() error, err error) {
 	if tx == nil {
-		return fmt.Errorf("cannot add nil transaction")
+		return nil, fmt.Errorf("cannot add nil transaction")
 	}
 
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
 	hash := tx.Hash()
-	pt.txinfos[hash] = &types.TxRecord{
+	prev := pt.txinfos[hash]
+	record := &types.TxRecord{
 		Tx:         tx,
 		SendTime:   uint64(time.Now().Unix()),
 		QueryTimes: 0,
 		Confirmed:  false,
 	}
+	pt.txinfos[hash] = record
 
-	if err := pt.journal.AppendTx(tx); err != nil {
-		delete(pt.txinfos, hash)
-		return fmt.Errorf("failed to append tx to journal: %w", err)
+	// A same-hash tx is already in the journal. Appending it again would only
+	// grow the file (a blob tx is large) and move an old nonce to its end,
+	// so the journal is left untouched and undo only restores the record.
+	if prev == nil {
+		if err := pt.journal.AppendTx(tx); err != nil {
+			pt.restoreLocked(hash, prev)
+			return nil, fmt.Errorf("failed to append tx to journal: %w", err)
+		}
 	}
 
-	return nil
+	return func() error {
+		pt.mu.Lock()
+		defer pt.mu.Unlock()
+		if pt.txinfos[hash] != record {
+			return nil
+		}
+		pt.restoreLocked(hash, prev)
+		if prev != nil {
+			return nil
+		}
+		// Rewrite the journal so the entry appended by Track is dropped.
+		return pt.dump()
+	}, nil
+}
+
+// restoreLocked puts prev back under hash, or deletes hash when prev is nil.
+// Caller must hold pt.mu.
+func (pt *PendingTxs) restoreLocked(hash common.Hash, prev *types.TxRecord) {
+	if prev != nil {
+		pt.txinfos[hash] = prev
+	} else {
+		delete(pt.txinfos, hash)
+	}
 }
 
 // Remove removes a transaction from the pending pool
@@ -153,6 +196,15 @@ func (pt *PendingTxs) IncQueryTimes(txHash common.Hash) {
 	defer pt.mu.Unlock()
 	if tx, ok := pt.txinfos[txHash]; ok {
 		tx.QueryTimes++
+	}
+}
+
+// ResetQueryTimes restarts the missing-query count for a transaction.
+func (pt *PendingTxs) ResetQueryTimes(txHash common.Hash) {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	if tx, ok := pt.txinfos[txHash]; ok {
+		tx.QueryTimes = 0
 	}
 }
 
@@ -259,9 +311,15 @@ func (pt *PendingTxs) Recover(txs []*ethtypes.Transaction, abi *abi.ABI) error {
 
 	log.Info("Starting to recover transactions", "count", len(txs))
 
-	var maxCommitBatchIndex, maxFinalizeBatchIndex uint64
+	var maxCommitBatchIndex, maxFinalizeBatchIndex, maxNonce uint64
 
 	for _, tx := range txs {
+		// The journal is not guaranteed to be in nonce order, so the pending
+		// nonce must be the max nonce, not the nonce of the last entry.
+		if tx.Nonce() > maxNonce {
+			maxNonce = tx.Nonce()
+		}
+
 		// Get method name
 		method := utils.ParseMethod(tx, abi)
 
@@ -311,7 +369,7 @@ func (pt *PendingTxs) Recover(txs []*ethtypes.Transaction, abi *abi.ABI) error {
 
 	pt.SetPindex(maxCommitBatchIndex)
 	pt.SetPFinalize(maxFinalizeBatchIndex)
-	pt.SetNonce(txs[len(txs)-1].Nonce())
+	pt.SetNonce(maxNonce)
 
 	// Rewrite the journal with the deduplicated in-memory set.
 	// This replaces any duplicate entries accumulated by previous buggy restarts.

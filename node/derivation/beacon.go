@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	genesisMethod        = "eth/v1/beacon/genesis"
-	specMethod           = "eth/v1/config/spec"
-	sidecarsMethodPrefix = "eth/v1/beacon/blob_sidecars/"
+	genesisMethod = "eth/v1/beacon/genesis"
+	specMethod    = "eth/v1/config/spec"
+	// blob_sidecars is deprecated and rejects every block from Gloas
+	// (Glamsterdam) onwards; blobs serves blocks of both eras.
+	blobsMethodPrefix = "eth/v1/beacon/blobs/"
 )
 
 type L1BeaconClient struct {
@@ -119,28 +121,50 @@ func (cl *L1BeaconClient) GetBlobSidecars(ctx context.Context, ref L1BlockRef, h
 	}
 
 	builder := strings.Builder{}
-	builder.WriteString(sidecarsMethodPrefix)
+	builder.WriteString(blobsMethodPrefix)
 	builder.WriteString(strconv.FormatUint(slot, 10))
 	builder.WriteRune('?')
 	v := url.Values{}
 
 	for i := range hashes {
-		v.Add("indices", strconv.FormatUint(hashes[i].Index, 10))
+		v.Add("versioned_hashes", hashes[i].Hash.Hex())
 	}
 	builder.WriteString(v.Encode())
 
-	var resp APIGetBlobSidecarsResponse
+	var resp APIGetBlobsResponse
 	if err := cl.apiReq(ctx, &resp, builder.String()); err != nil {
 		return nil, fmt.Errorf("%w: failed to fetch blob sidecars for slot %v block %v", err, slot, ref)
 	}
-	// Some Beacon nodes may ignore the indices parameter and return all sidecars for the slot.
+	// Some Beacon nodes may ignore the versioned_hashes parameter and return all blobs for the slot.
 	// We only need to ensure we have at least the number of sidecars we requested.
-	// Callers are responsible for filtering the correct sidecars by index if needed.
+	// Callers are responsible for filtering the correct sidecars by hash if needed.
 	if len(resp.Data) < len(hashes) {
 		return nil, fmt.Errorf("expected at least %v sidecars but got %v", len(hashes), len(resp.Data))
 	}
 
-	return resp.Data, nil
+	return sidecarsFromBlobs(resp.Data), nil
+}
+
+// sidecarsFromBlobs wraps the bare blobs served by the beacon blobs endpoint
+// into BlobSidecars. The endpoint returns no commitments, so each one is
+// computed from the blob itself. A blob that cannot be decoded becomes a nil
+// entry, which blobsFromSidecars skips.
+func sidecarsFromBlobs(blobs []string) []*BlobSidecar {
+	sidecars := make([]*BlobSidecar, len(blobs))
+	for i, blobHex := range blobs {
+		b, err := hexutil.Decode(blobHex)
+		if err != nil || len(b) != BlobSize {
+			continue
+		}
+		var blob Blob
+		copy(blob[:], b)
+		commitment, err := kzg4844.BlobToCommitment(blob.KZGBlob())
+		if err != nil {
+			continue
+		}
+		sidecars[i] = &BlobSidecar{Blob: blobHex, KZGCommitment: Bytes48(commitment)}
+	}
+	return sidecars
 }
 
 // IndexedBlobHash represents a blob hash that commits to a single blob confirmed in a block.  The
@@ -267,7 +291,7 @@ func NewFallbackBeaconClient(endpoints []string, log tmlog.Logger, metrics *Metr
 // beacon that errors or serves an incomplete/invalid set is recorded as a
 // failure and skipped; if every beacon fails, the last error is returned.
 //
-// indexHints is an optional fetch optimization (?indices= filter), not a
+// indexHints is an optional fetch optimization (?versioned_hashes= filter), not a
 // correctness input: verification is purely by hash, so callers that cannot
 // build indices may pass nil and the whole slot is fetched and matched.
 func (c *FallbackBeaconClient) GetVerifiedBlobSidecar(ctx context.Context, ref L1BlockRef, wantHashes []common.Hash, indexHints []IndexedBlobHash) (types.BlobTxSidecar, error) {
@@ -378,13 +402,13 @@ func (cl *L1BeaconClient) GetBlobSidecarsEnhanced(ctx context.Context, ref L1Blo
 		}
 
 		// Build request URL and use apiReq method directly
-		method := fmt.Sprintf("%s%d", sidecarsMethodPrefix, slot)
-		var blobResp APIGetBlobSidecarsResponse
+		method := fmt.Sprintf("%s%d", blobsMethodPrefix, slot)
+		var blobResp APIGetBlobsResponse
 		if err := cl.apiReq(ctx, &blobResp, method); err != nil {
 			return nil, fmt.Errorf("failed to request blob sidecars: %w", err)
 		}
 
-		return blobResp.Data, nil
+		return sidecarsFromBlobs(blobResp.Data), nil
 	}
 
 	return blobSidecars, nil

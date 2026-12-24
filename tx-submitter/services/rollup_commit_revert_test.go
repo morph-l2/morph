@@ -36,16 +36,16 @@ func TestRollupDoesNotSendACommitThatReverts(t *testing.T) {
 			l1Mock.EstimateGasErr = errors.New("execution reverted: batch ring full")
 			for i := 0; i < 3; i++ {
 				require.NoError(t, r.rollup())
-				require.Zero(t, r.pendingTxs.Len())
-				require.Zero(t, r.pendingTxs.GetPindex())
+				require.Zero(t, r.rollupAcc.pendingTxs.Len())
+				require.Zero(t, r.rollupAcc.pendingTxs.GetPindex())
 			}
 
 			rollupContract.SetLastFinalizedBatchIndex(big.NewInt(finalized + 1))
 			l1Mock.EstimateGasErr = nil
 			require.NoError(t, r.rollup())
-			require.Equal(t, 1, r.pendingTxs.Len())
-			require.EqualValues(t, next, r.pendingTxs.GetPindex())
-			require.EqualValues(t, types.BlobTxType, r.pendingTxs.GetAll()[0].Tx.Type())
+			require.Equal(t, 1, r.rollupAcc.pendingTxs.Len())
+			require.EqualValues(t, next, r.rollupAcc.pendingTxs.GetPindex())
+			require.EqualValues(t, types.BlobTxType, r.rollupAcc.pendingTxs.GetAll()[0].Tx.Type())
 		})
 	}
 }
