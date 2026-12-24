@@ -62,6 +62,9 @@ func (d *Derivation) fetchBatchInfoOutline(ctx context.Context, txHash common.Ha
 	if err != nil {
 		return nil, err
 	}
+	if err := d.skipBloblessCommit(tx); err != nil {
+		return nil, err
+	}
 
 	parentHeader := commonbatch.BatchHeaderBytes(batch.ParentBatchHeader)
 	parentBatchIndex, err := parentHeader.BatchIndex()
@@ -146,11 +149,6 @@ func (d *Derivation) rebuildBlob(ctx context.Context, batchInfo *BatchInfo) ([]c
 			append([]interface{}{"kind", "invalid_block_range"}, logBase...)...)
 		return nil, fmt.Errorf("local verify [invalid_block_range]: invalid block range [%d, %d]",
 			batchInfo.firstBlockNumber, batchInfo.lastBlockNumber)
-	}
-	if len(batchInfo.blobHashes) == 0 {
-		d.logger.Error("local verify verification failed: no blob hashes recorded",
-			append([]interface{}{"kind", "empty_blob_hashes"}, logBase...)...)
-		return nil, fmt.Errorf("local verify [empty_blob_hashes]: no blob hashes recorded for batch %d", batchInfo.batchIndex)
 	}
 
 	bd := commonbatch.NewBatchData()

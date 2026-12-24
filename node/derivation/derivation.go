@@ -600,6 +600,9 @@ func (d *Derivation) fetchRollupDataByTxHash(txHash common.Hash, blockNumber uin
 	if err != nil {
 		return nil, err
 	}
+	if err := d.skipBloblessCommit(tx); err != nil {
+		return nil, err
+	}
 
 	// Get block header to retrieve timestamp
 	header, err := d.l1Client.HeaderByNumber(d.ctx, big.NewInt(int64(blockNumber)))
@@ -609,35 +612,33 @@ func (d *Derivation) fetchRollupDataByTxHash(txHash common.Hash, blockNumber uin
 
 	// Get transaction blob hashes
 	blobHashes := tx.BlobHashes()
-	if len(blobHashes) > 0 {
-		d.logger.Info("Transaction contains blobs", "txHash", txHash, "blobCount", len(blobHashes))
+	d.logger.Info("Transaction contains blobs", "txHash", txHash, "blobCount", len(blobHashes))
 
-		// Initialize indexedBlobHashes as nil
-		var indexedBlobHashes []IndexedBlobHash
+	// Initialize indexedBlobHashes as nil
+	var indexedBlobHashes []IndexedBlobHash
 
-		// Only try to build IndexedBlobHash array if not forcing get all blobs
-		// Try to get the block to build IndexedBlobHash array
-		block, err := d.l1Client.BlockByNumber(d.ctx, big.NewInt(int64(blockNumber)))
-		if err == nil {
-			// Successfully got the block, now build IndexedBlobHash array
-			d.logger.Info("Building IndexedBlobHash array from block", "blockNumber", blockNumber)
-			indexedBlobHashes = dataAndHashesFromTxs(block.Transactions(), tx)
-			d.logger.Info("Built IndexedBlobHash array", "count", len(indexedBlobHashes))
-		} else {
-			d.logger.Info("Failed to get block, will try fetching all blobs", "blockNumber", blockNumber, "error", err)
-		}
-
-		// Get all blobs corresponding to this timestamp, content-verified
-		// against the tx's blob hashes inside the fallback client.
-		sidecar, err := d.l1BeaconClient.GetVerifiedBlobSidecar(d.ctx, L1BlockRef{
-			Time: header.Time,
-		}, blobHashes, indexedBlobHashes)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get blobs, continuing processing:%v", err)
-		}
-		d.logger.Info("Blob matching results", "matched", len(sidecar.Blobs), "expected", len(blobHashes))
-		batch.Sidecar = sidecar
+	// Only try to build IndexedBlobHash array if not forcing get all blobs
+	// Try to get the block to build IndexedBlobHash array
+	block, err := d.l1Client.BlockByNumber(d.ctx, big.NewInt(int64(blockNumber)))
+	if err == nil {
+		// Successfully got the block, now build IndexedBlobHash array
+		d.logger.Info("Building IndexedBlobHash array from block", "blockNumber", blockNumber)
+		indexedBlobHashes = dataAndHashesFromTxs(block.Transactions(), tx)
+		d.logger.Info("Built IndexedBlobHash array", "count", len(indexedBlobHashes))
+	} else {
+		d.logger.Info("Failed to get block, will try fetching all blobs", "blockNumber", blockNumber, "error", err)
 	}
+
+	// Get all blobs corresponding to this timestamp, content-verified
+	// against the tx's blob hashes inside the fallback client.
+	sidecar, err := d.l1BeaconClient.GetVerifiedBlobSidecar(d.ctx, L1BlockRef{
+		Time: header.Time,
+	}, blobHashes, indexedBlobHashes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get blobs, continuing processing:%v", err)
+	}
+	d.logger.Info("Blob matching results", "matched", len(sidecar.Blobs), "expected", len(blobHashes))
+	batch.Sidecar = sidecar
 
 	rollupData, err := d.parseBatch(batch)
 	if err != nil {
@@ -650,6 +651,17 @@ func (d *Derivation) fetchRollupDataByTxHash(txHash common.Hash, blockNumber uin
 	rollupData.nonce = tx.Nonce()
 	rollupData.blobHashes = tx.BlobHashes()
 	return rollupData, nil
+}
+
+// skipBloblessCommit makes a commit that carries no blob skippable, like
+// commitState: the batch cannot be derived from this tx, and failing on it
+// would stall derivation at this L1 block forever.
+func (d *Derivation) skipBloblessCommit(tx *eth.Transaction) error {
+	if len(tx.BlobHashes()) > 0 {
+		return nil
+	}
+	d.logger.Info("skipping commit tx without blobs", "txHash", tx.Hash())
+	return types.ErrNotCommitBatchTx
 }
 
 func (d *Derivation) UnPackData(data []byte) (geth.RPCRollupBatch, error) {
