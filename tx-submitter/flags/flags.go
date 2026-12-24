@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/urfave/cli"
+
+	"morph-l2/tx-submitter/constants"
 )
 
 const envVarPrefix = "TX_SUBMITTER_"
@@ -173,8 +175,8 @@ var (
 	// rollup tx gas base
 	RollupTxGasBase = cli.Uint64Flag{
 		Name:   "rollup_tx_gas_base",
-		Usage:  "The base fee for a rollup transaction",
-		Value:  530000,
+		Usage:  "Base gas for rough rollup estimates, floored at 900000 before the gas limit buffer",
+		Value:  constants.MinRollupTxGasBase,
 		EnvVar: prefixEnvVar("ROLLUP_TX_GAS_BASE"),
 	}
 	// rollup tx gas per l1msg
