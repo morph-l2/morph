@@ -45,10 +45,24 @@ contract L1MessageBaseTest is CommonTest {
     address public l1FeeVault = address(3033);
 
     // Rollup storage slots (forge inspect Rollup storage-layout)
+    // Legacy mappings, used by the batches below batchRingStartIndex.
     uint256 internal constant BATCH_DATA_STORE_SLOT = 162;
     uint256 internal constant BATCH_BLOB_VERSIONED_HASHES_SLOT = 173;
     uint256 internal constant ROLLUP_DELAY_PERIOD_SLOT = 172;
+    // batchRingStartIndex (low 8 bytes) and highestRevertedBatchIndex (next 8 bytes).
+    uint256 internal constant BATCH_RING_STATE_SLOT = 175;
+    uint256 internal constant BATCH_RING_SLOT = 176;
+    uint256 internal constant INITIAL_RING_SIZE = 1024;
     bytes32 internal constant ZERO_VERSIONED_HASH = 0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014;
+
+    /// @dev Puts the rollup in the state of a deployment that predates the batch ring: every batch keeps
+    ///      its per-batch data in the legacy mappings. Must be called before any batch after the genesis
+    ///      batch is committed.
+    function _useLegacyBatchStorage() internal {
+        require(rollup.lastCommittedBatchIndex() == 0, "batches already committed");
+        hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(0));
+        assertEq(rollup.batchRingStartIndex(), 0);
+    }
 
     /// @dev Before recommit metadata was added, this slot contained only the uint64 height.
     function _setLegacyStoredBlobHash(uint256 batchIndex, uint64 lastBlockNumber) internal {

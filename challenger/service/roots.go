@@ -49,8 +49,9 @@ func newRootSource(rollup *bindings.Rollup, l1, l2 *ethclient.Client) (*rootSour
 // the latest commit wrote batchDataStore in the same transaction, so its
 // originTimestamp is the timestamp of the block holding that transaction.
 //
-// Finalized batches are refused: finalizeBatch deletes the previous batch's
-// batchDataStore, and a finalized batch cannot be challenged anyway.
+// Finalized batches are refused: the contract stops reporting a batch's
+// batchDataStore once the next batch finalizes, and a finalized batch cannot be
+// challenged anyway.
 func (s *rootSource) Compare(ctx context.Context, batchIndex uint64) (Comparison, error) {
 	index := new(big.Int).SetUint64(batchIndex)
 	head, err := s.l1.HeaderByNumber(ctx, nil)

@@ -247,6 +247,11 @@ func (pt *PendingTxs) SetPindex(index uint64) {
 	atomic.StoreUint64(&pt.pindex, index)
 }
 
+// A backfill must not rewind the index of a newer in-flight commit.
+func (pt *PendingTxs) replacePindex(old, replacement uint64) {
+	atomic.CompareAndSwapUint64(&pt.pindex, old, replacement)
+}
+
 // GetPindex gets the current pending index
 func (pt *PendingTxs) GetPindex() uint64 {
 	return atomic.LoadUint64(&pt.pindex)

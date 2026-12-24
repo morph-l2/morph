@@ -708,9 +708,17 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		"nonce", tx.Nonce(),
 		"query_times", txRecord.QueryTimes)
 
-	// Try to resubmit with original parameters
 	replacedTx, err := r.ReSubmitTx(acc, true, tx)
+	estimateFailed := errors.Is(err, errCommitGasEstimate)
+	if estimateFailed && utils.IsExecutionRevertErr(err) {
+		replacedTx, err = r.recoverDiscardedCommit(acc, tx, err)
+	}
 	if err != nil {
+		// A failed simulation is not a nonce rejection or a failed broadcast.
+		if errors.Is(err, errCommitGasEstimate) {
+			acc.pendingTxs.ResetQueryTimes(tx.Hash())
+			return fmt.Errorf("resend discarded tx deferred: %w", err)
+		}
 		if errors.Is(err, ErrSignBackoff) {
 			return err
 		}
@@ -728,11 +736,9 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		if utils.IsNonceOccupiedErr(err) {
 			return r.handleNonceOccupiedTx(acc, txRecord, tx, method, err)
 		}
-		if isTransientResendErr(err) {
-			// The resend itself is fine and will work once the condition
-			// clears; a transfer would only throw the batch tx away. Restart
-			// the missing-query count so it is retried after another round of
-			// lookups instead of on every tick.
+		if estimateFailed || isTransientResendErr(err) {
+			// Neither a failed recovery nor a transient error should consume
+			// the nonce with a transfer. Retry after another round of lookups.
 			acc.pendingTxs.ResetQueryTimes(tx.Hash())
 			return fmt.Errorf("resend discarded tx deferred: %w", err)
 		}
@@ -752,10 +758,8 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		}
 	}
 
-	// A resend reuses the original fields with the current market fee, so when
-	// base fee / tip are unchanged the re-signed tx has the same hash as the
-	// original. SendTx has already overwritten the pool entry under that hash
-	// with the new record, so removing it here would untrack the in-flight nonce.
+	// Unchanged payload, gas and fees can produce the original hash. SendTx
+	// has already refreshed that record, so removing it would untrack the nonce.
 	if replacedTx.Hash() != tx.Hash() {
 		if err = acc.pendingTxs.Remove(tx.Hash()); err != nil {
 			log.Error("failed to remove transaction", "hash", tx.Hash().String(), "error", err)
@@ -767,6 +771,40 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		"nonce", replacedTx.Nonce())
 
 	return nil
+}
+
+// A discarded commit can keep reverting after the chain moves in either
+// direction. Cancel an obsolete batch, or fill a gap left by a rolled-back
+// parent using the discarded nonce. A new nonce would queue behind the gap.
+func (r *Rollup) recoverDiscardedCommit(acc *Account, tx *ethtypes.Transaction, estimateErr error) (*ethtypes.Transaction, error) {
+	last, err := r.Rollup.LastCommittedBatchIndex(nil)
+	if err != nil {
+		return nil, fmt.Errorf("check discarded commit: %w", err)
+	}
+	index := utils.ParseParentBatchIndex(tx.Data()) + 1
+	next := last.Uint64() + 1
+	if index < next {
+		return r.CancelTx(acc, tx)
+	}
+	if index == next || acc != r.rollupAcc {
+		return nil, estimateErr
+	}
+	for _, record := range acc.pendingTxs.GetAll() {
+		other := record.Tx
+		if !constants.IsCommitLikeMethod(utils.ParseMethod(other, r.abi)) {
+			continue
+		}
+		pending := utils.ParseParentBatchIndex(other.Data()) + 1
+		if pending == next || (pending > next && other.Nonce() < tx.Nonce()) {
+			return nil, estimateErr
+		}
+	}
+	log.Info("Rebuilding discarded commit for a missing parent", "old_batch", index, "next_batch", next, "nonce", tx.Nonce())
+	replacement, err := r.resubmitTxAtIndex(acc, true, tx, next)
+	if err == nil {
+		acc.pendingTxs.replacePindex(index, next)
+	}
+	return replacement, err
 }
 
 // isTransientResendErr reports whether a resend failed for a reason that does
@@ -1124,16 +1162,6 @@ func (r *Rollup) rollup() error {
 		return nil
 	}
 
-	rollupBatch := bindings.IRollupBatchDataInput{
-		Version:           uint8(rpcRollupBatch.Version),
-		ParentBatchHeader: rpcRollupBatch.ParentBatchHeader,
-		LastBlockNumber:   rpcRollupBatch.LastBlockNumber,
-		NumL1Messages:     rpcRollupBatch.NumL1Messages,
-		PrevStateRoot:     rpcRollupBatch.PrevStateRoot,
-		PostStateRoot:     rpcRollupBatch.PostStateRoot,
-		WithdrawalRoot:    rpcRollupBatch.WithdrawRoot,
-	}
-
 	storedBlobHash, err := r.Rollup.BatchBlobVersionedHashes(nil, big.NewInt(int64(batchIndex)))
 	if err != nil {
 		return fmt.Errorf("get batch blob versioned hash: %w", err)
@@ -1154,33 +1182,18 @@ func (r *Rollup) rollup() error {
 		return fmt.Errorf("get gas tip and cap error:%v", err)
 	}
 
-	// calldata encode — commitState reuses stored blob hash and must not carry blob data in tx
-	var calldata []byte
-	if useCommitState {
-		calldata, err = r.abi.Pack("commitState", rollupBatch)
-	} else {
-		calldata, err = r.abi.Pack("commitBatch", rollupBatch)
-	}
+	calldata, hashes, err := r.packCommit(rpcRollupBatch, useCommitState)
 	if err != nil {
-		return fmt.Errorf("pack calldata error:%v", err)
+		return fmt.Errorf("pack calldata error: %w", err)
 	}
-	// Estimate gas for transaction.
-	// For blob batches (e.g. V2), include BlobHashes/BlobGasFeeCap so `blobhash(i)`
-	// is available during eth_estimateGas simulation.
-	var estimateBlobHashes []common.Hash
-	var estimateBlobFeeCap *big.Int
-	if !useCommitState && len(rpcRollupBatch.Sidecar.Blobs) > 0 {
-		estimateBlobHashes = blob.BlobHashes(rpcRollupBatch.Sidecar.Blobs, rpcRollupBatch.Sidecar.Commitments)
-		estimateBlobFeeCap = blobFee
-	}
-	gas, err := r.EstimateGas(acc.WalletAddr(), r.rollupAddr, calldata, gasFeeCap, tip, estimateBlobHashes, estimateBlobFeeCap)
+	gas, err := r.estimateCommitGas(acc.WalletAddr(), r.rollupAddr, calldata, gasFeeCap, tip, hashes, blobFee)
 	if err != nil {
 		log.Warn("Estimate gas failed", "batch_index", batchIndex, "error", err)
 		// Use estimation based on L1 message count. A revert is never guessed
 		// around: the tx would be mined only to fail, burning the blob fee.
 		if r.cfg.RoughEstimateGas && !utils.IsExecutionRevertErr(err) {
-			msgcnt := utils.ParseL1MessageCnt(rpcRollupBatch.BlockContexts)
-			gas = r.RoughRollupGasEstimate(msgcnt)
+			msgcnt := uint64(rpcRollupBatch.NumL1Messages)
+			gas = r.BumpGas(r.RoughRollupGasEstimate(msgcnt))
 			log.Info("Using rough gas estimation",
 				"batch_index", batchIndex,
 				"gas_limit", gas,
@@ -1189,9 +1202,6 @@ func (r *Rollup) rollup() error {
 			return nil
 		}
 	}
-
-	// Apply gas buffer
-	gas = r.BumpGas(gas)
 
 	// Get next nonce
 	nonce, err := acc.getNextNonce(r.L1Client)
@@ -1232,6 +1242,43 @@ func (r *Rollup) rollup() error {
 	// SendTx already adds signedTx to the pending pool
 
 	return nil
+}
+
+// packCommit selects the calldata and the blob hashes visible to blobhash(i)
+// for both a new submission and a rebuild from the batch cache.
+func (r *Rollup) packCommit(batch *eth.RPCRollupBatch, useCommitState bool) ([]byte, []common.Hash, error) {
+	method := constants.MethodCommitBatch
+	var hashes []common.Hash
+	if useCommitState {
+		method = constants.MethodCommitState
+	} else if len(batch.Sidecar.Blobs) > 0 {
+		hashes = blob.BlobHashes(batch.Sidecar.Blobs, batch.Sidecar.Commitments)
+	}
+	data, err := r.abi.Pack(method, bindings.IRollupBatchDataInput{
+		Version:           uint8(batch.Version),
+		ParentBatchHeader: batch.ParentBatchHeader,
+		LastBlockNumber:   batch.LastBlockNumber,
+		NumL1Messages:     batch.NumL1Messages,
+		PrevStateRoot:     batch.PrevStateRoot,
+		PostStateRoot:     batch.PostStateRoot,
+		WithdrawalRoot:    batch.WithdrawRoot,
+	})
+	return data, hashes, err
+}
+
+var errCommitGasEstimate = errors.New("estimate commit gas")
+
+// A reorg or upgrade can turn a cheap overwrite into a cold ring write.
+// Estimate each commit with its actual selector and fees, then buffer once.
+func (r *Rollup) estimateCommitGas(from, to common.Address, data []byte, feeCap, tip *big.Int, hashes []common.Hash, blobFeeCap *big.Int) (uint64, error) {
+	if len(hashes) == 0 {
+		blobFeeCap = nil
+	}
+	gas, err := r.EstimateGas(from, to, data, feeCap, tip, hashes, blobFeeCap)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %w", errCommitGasEstimate, err)
+	}
+	return r.BumpGas(gas), nil
 }
 
 func (r *Rollup) createRollupTx(batch *eth.RPCRollupBatch, nonce, gas uint64, tip, gasFeeCap, blobFee *big.Int, calldata []byte, head *ethtypes.Header) (*ethtypes.Transaction, error) {
@@ -1323,31 +1370,34 @@ func (r *Rollup) validateStoredBlobAgainstSealedHeader(stored [32]byte, batchInd
 //   - stored blob versioned hash set  -> must use commitState (no blob), upgrading commitBatch / blob txs
 //   - stored hash cleared              -> must use commitBatch (+ blob sidecar when present), downgrading stale commitState
 //
-// Returns handled=true when newTx must be used and the default ReSubmitTx copy path must be skipped.
-func (r *Rollup) tryRebuildRollupCommitTx(tx *ethtypes.Transaction, tip, gasFeeCap, blobFeeCap *big.Int, head *ethtypes.Header) (newTx *ethtypes.Transaction, handled bool, err error) {
+// A changed batch index always requires fresh calldata and sidecar data.
+// A nil transaction without an error means the original payload can be reused.
+func (r *Rollup) tryRebuildRollupCommitTx(
+	from common.Address,
+	tx *ethtypes.Transaction,
+	batchIndex uint64,
+	tip, gasFeeCap, blobFeeCap *big.Int,
+	head *ethtypes.Header,
+) (*ethtypes.Transaction, error) {
 	method := utils.ParseMethod(tx, r.abi)
-	if !constants.IsCommitLikeMethod(method) {
-		return nil, false, nil
-	}
-	batchIndex := utils.ParseParentBatchIndex(tx.Data()) + 1
-	stored, err := r.Rollup.BatchBlobVersionedHashes(nil, big.NewInt(int64(batchIndex)))
+	stored, err := r.Rollup.BatchBlobVersionedHashes(nil, new(big.Int).SetUint64(batchIndex))
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := r.validateStoredBlobAgainstSealedHeader(stored, batchIndex); err != nil {
-		return nil, true, err
+		return nil, err
 	}
-	if stored != ([32]byte{}) {
-		if method == constants.MethodCommitState && tx.Type() == ethtypes.DynamicFeeTxType {
-			return nil, false, nil
+	useCommitState := stored != ([32]byte{})
+	if batchIndex == utils.ParseParentBatchIndex(tx.Data())+1 {
+		if useCommitState && method == constants.MethodCommitState && tx.Type() == ethtypes.DynamicFeeTxType {
+			return nil, nil
 		}
-	} else {
 		// A blob commitBatch recovered from the journal has lost its sidecar
 		// (the JSON decoder does not restore it), so it cannot be resent as is
 		// and must be rebuilt from the batch cache.
 		missingSidecar := tx.Type() == ethtypes.BlobTxType && tx.BlobTxSidecar() == nil
-		if method == constants.MethodCommitBatch && !missingSidecar {
-			return nil, false, nil
+		if !useCommitState && method == constants.MethodCommitBatch && !missingSidecar {
+			return nil, nil
 		}
 	}
 
@@ -1359,50 +1409,34 @@ func (r *Rollup) tryRebuildRollupCommitTx(tx *ethtypes.Transaction, tip, gasFeeC
 		rpcRollupBatch, exist = r.batchCacheLegacy.Get(batchIndex)
 	}
 	if err != nil || !exist || rpcRollupBatch == nil {
-		return nil, true, fmt.Errorf("cannot rebuild rollup commit tx: batch %d not in cache (err=%v)", batchIndex, err)
+		return nil, fmt.Errorf("cannot rebuild rollup commit tx: batch %d not in cache (err=%v)", batchIndex, err)
 	}
-	rollupBatch := bindings.IRollupBatchDataInput{
-		Version:           uint8(rpcRollupBatch.Version),
-		ParentBatchHeader: rpcRollupBatch.ParentBatchHeader,
-		LastBlockNumber:   rpcRollupBatch.LastBlockNumber,
-		NumL1Messages:     rpcRollupBatch.NumL1Messages,
-		PrevStateRoot:     rpcRollupBatch.PrevStateRoot,
-		PostStateRoot:     rpcRollupBatch.PostStateRoot,
-		WithdrawalRoot:    rpcRollupBatch.WithdrawRoot,
+	if !useCommitState && head == nil {
+		return nil, fmt.Errorf("cannot rebuild commitBatch: nil L1 head")
 	}
-
-	if stored != ([32]byte{}) {
-		calldata, err := r.abi.Pack("commitState", rollupBatch)
-		if err != nil {
-			return nil, true, err
-		}
-		newTx, err = r.createDynamicFeeTx(tx.Nonce(), tx.Gas(), tip, gasFeeCap, calldata)
-		if err != nil {
-			return nil, true, err
-		}
-		log.Info("Rebuilt pending rollup tx as commitState (stored blob hash on L1)",
-			"batch_index", batchIndex,
-			"old_tx_type", tx.Type(),
-			"old_method", method)
-		return newTx, true, nil
-	}
-
-	calldata, err := r.abi.Pack("commitBatch", rollupBatch)
+	calldata, hashes, err := r.packCommit(rpcRollupBatch, useCommitState)
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
-	if head == nil {
-		return nil, true, fmt.Errorf("cannot rebuild commitBatch: nil L1 head")
-	}
-	newTx, err = r.createRollupTx(rpcRollupBatch, tx.Nonce(), tx.Gas(), tip, gasFeeCap, blobFeeCap, calldata, head)
+	gas, err := r.estimateCommitGas(from, r.rollupAddr, calldata, gasFeeCap, tip, hashes, blobFeeCap)
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
-	log.Info("Rebuilt pending rollup tx as commitBatch (no stored blob hash on L1)",
+	var newTx *ethtypes.Transaction
+	if useCommitState {
+		newTx, err = r.createDynamicFeeTx(tx.Nonce(), gas, tip, gasFeeCap, calldata)
+	} else {
+		newTx, err = r.createRollupTx(rpcRollupBatch, tx.Nonce(), gas, tip, gasFeeCap, blobFeeCap, calldata, head)
+	}
+	if err != nil {
+		return nil, err
+	}
+	log.Info("Rebuilt pending rollup tx",
 		"batch_index", batchIndex,
 		"old_tx_type", tx.Type(),
-		"old_method", method)
-	return newTx, true, nil
+		"old_method", method,
+		"new_method", utils.ParseMethod(newTx, r.abi))
+	return newTx, nil
 }
 
 func (r *Rollup) logTxInfo(tx *ethtypes.Transaction, batchIndex uint64) {
@@ -1662,7 +1696,15 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 	if tx == nil {
 		return nil, errors.New("nil tx")
 	}
+	var batchIndex uint64
+	if constants.IsCommitLikeMethod(utils.ParseMethod(tx, r.abi)) {
+		batchIndex = utils.ParseParentBatchIndex(tx.Data()) + 1
+	}
+	return r.resubmitTxAtIndex(acc, resend, tx, batchIndex)
+}
 
+// batchIndex is the commit to send at tx.Nonce(), or zero for non-commit transactions.
+func (r *Rollup) resubmitTxAtIndex(acc *Account, resend bool, tx *ethtypes.Transaction, batchIndex uint64) (*ethtypes.Transaction, error) {
 	method := "replaced tx"
 	if resend {
 		method = "resubmitted tx"
@@ -1701,6 +1743,10 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 			if bumpedBlobFeeCap.Cmp(blobFeeCap) > 0 {
 				blobFeeCap = bumpedBlobFeeCap
 			}
+		} else if blobFeeCap != nil && utils.ParseMethod(tx, r.abi) == constants.MethodCommitState {
+			// A rebuild as a blob commitBatch needs the replacement cap during
+			// estimation too. A type-2 commitState never uses this cap.
+			blobFeeCap = calcThresholdValue(blobFeeCap, true)
 		}
 
 		if r.cfg.MinTip > 0 && tip.Cmp(big.NewInt(int64(r.cfg.MinTip))) < 0 {
@@ -1722,14 +1768,20 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 	}
 
 	var newTx *ethtypes.Transaction
-	if rebuilt, ok, err := r.tryRebuildRollupCommitTx(tx, tip, gasFeeCap, blobFeeCap, head); ok {
+	if batchIndex != 0 {
+		newTx, err = r.tryRebuildRollupCommitTx(acc.WalletAddr(), tx, batchIndex, tip, gasFeeCap, blobFeeCap, head)
 		if err != nil {
 			return nil, err
 		}
-		newTx = rebuilt
-	} else if err != nil {
-		return nil, err
-	} else {
+	}
+	if newTx == nil {
+		gas := tx.Gas()
+		if batchIndex != 0 {
+			gas, err = r.estimateCommitGas(acc.WalletAddr(), *tx.To(), tx.Data(), gasFeeCap, tip, tx.BlobHashes(), blobFeeCap)
+			if err != nil {
+				return nil, err
+			}
+		}
 		switch tx.Type() {
 		case ethtypes.DynamicFeeTxType:
 			newTx = ethtypes.NewTx(&ethtypes.DynamicFeeTx{
@@ -1738,7 +1790,7 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 				Nonce:     tx.Nonce(),
 				GasFeeCap: gasFeeCap,
 				GasTipCap: tip,
-				Gas:       tx.Gas(),
+				Gas:       gas,
 				Value:     tx.Value(),
 				Data:      tx.Data(),
 			})
@@ -1767,7 +1819,7 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 				Nonce:      tx.Nonce(),
 				GasTipCap:  uint256.MustFromBig(tip),
 				GasFeeCap:  uint256.MustFromBig(gasFeeCap),
-				Gas:        tx.Gas(),
+				Gas:        gas,
 				To:         *tx.To(),
 				Value:      uint256.MustFromBig(tx.Value()),
 				Data:       tx.Data(),
@@ -1779,32 +1831,6 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 		default:
 			return nil, fmt.Errorf("replace unknown tx type:%v", tx.Type())
 
-		}
-	}
-
-	// Original tx was not a blob tx, but rebuild (e.g. commitState -> commitBatch) may produce a blob tx.
-	// In that case blobFeeCap was never bumped above (bump only ran for BlobTxType). Apply the same bump as for blob replacements.
-	if !resend && newTx != nil && newTx.Type() == ethtypes.BlobTxType && tx.Type() != ethtypes.BlobTxType {
-		embeddedCap := newTx.BlobGasFeeCap()
-		if embeddedCap != nil {
-			bumpedBlob := calcThresholdValue(embeddedCap, true)
-			if bumpedBlob.Cmp(blobFeeCap) > 0 {
-				blobFeeCap = bumpedBlob
-			}
-			sidecar := newTx.BlobTxSidecar()
-			newTx = ethtypes.NewTx(&ethtypes.BlobTx{
-				ChainID:    uint256.MustFromBig(newTx.ChainId()),
-				Nonce:      newTx.Nonce(),
-				GasTipCap:  uint256.MustFromBig(newTx.GasTipCap()),
-				GasFeeCap:  uint256.MustFromBig(newTx.GasFeeCap()),
-				Gas:        newTx.Gas(),
-				To:         *newTx.To(),
-				Value:      uint256.MustFromBig(newTx.Value()),
-				Data:       newTx.Data(),
-				BlobFeeCap: uint256.MustFromBig(blobFeeCap),
-				BlobHashes: newTx.BlobHashes(),
-				Sidecar:    sidecar,
-			})
 		}
 	}
 
@@ -1822,9 +1848,10 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 
 	log.Info("new tx info",
 		"tx_type", newTx.Type(),
+		"gas", newTx.Gas(),
 		"gas_tip_gwei", weiToGwei(tip),
 		"gas_fee_cap_gwei", weiToGwei(gasFeeCap),
-		"blob_fee_cap_gwei", weiToGwei(blobFeeCap),
+		"blob_fee_cap_gwei", weiToGwei(newTx.BlobGasFeeCap()),
 	)
 	if err = r.preSendCheck(newTx); err != nil {
 		return nil, fmt.Errorf("pre-send check: %w", err)
@@ -1862,7 +1889,7 @@ func (r *Rollup) EstimateGas(
 		BlobGasFeeCap: blobGasFeeCap,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("call estimate gas error:%v", err)
+		return 0, fmt.Errorf("call estimate gas error: %w", err)
 	}
 	return gas, nil
 }
@@ -1876,7 +1903,7 @@ func (r *Rollup) BumpGas(origin uint64) uint64 {
 }
 
 func (r *Rollup) RoughRollupGasEstimate(msgcnt uint64) uint64 {
-	return r.cfg.RollupTxGasBase + msgcnt*r.cfg.RollupTxGasPerL1Msg
+	return max(r.cfg.RollupTxGasBase, constants.MinRollupTxGasBase) + msgcnt*r.cfg.RollupTxGasPerL1Msg
 }
 
 func (r *Rollup) RoughFinalizeGasEstimate() uint64 {
