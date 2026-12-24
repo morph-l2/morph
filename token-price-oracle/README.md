@@ -139,6 +139,15 @@ The API returns no price timestamp, so this feed cannot enforce a staleness limi
 | `TOKEN_PRICE_ORACLE_RESOLVED_PRICE_API_BASE_URL` | - | Service base URL, without the `/api/v1/price` path. Required when `resolved` is enabled |
 | `TOKEN_PRICE_ORACLE_RESOLVED_PRICE_ETH_ASSET` | `eth/` | Asset priced as ETH/USD, as `chain/contract` |
 | `TOKEN_PRICE_ORACLE_TOKEN_MAPPING_RESOLVED` | - | TokenID to `chain/contract` mapping, e.g. `1:eth/0xdac17f958d2ee523a2206206994597c13d831ec7,2:bnb/`. An empty contract means the chain's native coin |
+| `TOKEN_PRICE_ORACLE_RESOLVED_PRICE_GATEWAY_APP_ID` | - | App ID issued by the gateway in front of the service |
+| `TOKEN_PRICE_ORACLE_RESOLVED_PRICE_GATEWAY_ACCESS_KEY` | - | Access key issued by the gateway |
+| `TOKEN_PRICE_ORACLE_RESOLVED_PRICE_GATEWAY_SECRET_KEY` | - | Secret key issued by the gateway |
+
+The three gateway variables are needed only when the service is reached through the
+internal gateway (for example across VPCs); set all of them or none. When set, every
+request carries the `x-upexgw-*` headers, signed as
+`Hex(HMAC-SHA256(appid + ak + path + timestamp + nonce, sk))`, where `path` is the
+full request path including any prefix in the base URL.
 
 ### CEX Feeds
 

@@ -84,6 +84,10 @@ type Config struct {
 
 	ResolvedPriceAPIBaseURL string // Resolved price API base URL
 	ResolvedPriceETHAsset   string // chain/contract the resolved feed prices as ETH/USD
+	// Gateway credentials for the resolved price API; all empty sends unsigned requests
+	ResolvedPriceGatewayAppID     string
+	ResolvedPriceGatewayAccessKey string
+	ResolvedPriceGatewaySecretKey string
 
 	// External sign
 	ExternalSign        bool
@@ -282,6 +286,9 @@ func LoadConfig(ctx *cli.Context) (*Config, error) {
 	cfg.OKXAPIBaseURL = ctx.String(flags.OKXAPIBaseURLFlag.Name)
 	cfg.ResolvedPriceAPIBaseURL = strings.TrimSpace(ctx.String(flags.ResolvedPriceAPIBaseURLFlag.Name))
 	cfg.ResolvedPriceETHAsset = strings.TrimSpace(ctx.String(flags.ResolvedPriceETHAssetFlag.Name))
+	cfg.ResolvedPriceGatewayAppID = strings.TrimSpace(ctx.String(flags.ResolvedPriceGatewayAppIDFlag.Name))
+	cfg.ResolvedPriceGatewayAccessKey = strings.TrimSpace(ctx.String(flags.ResolvedPriceGatewayAccessKeyFlag.Name))
+	cfg.ResolvedPriceGatewaySecretKey = strings.TrimSpace(ctx.String(flags.ResolvedPriceGatewaySecretKeyFlag.Name))
 	cfg.ChainlinkRPC = ctx.String(flags.ChainlinkRPCFlag.Name)
 	cfg.ChainlinkMaxStaleness = ctx.Duration(flags.ChainlinkMaxStalenessFlag.Name)
 	cfg.PythHermesBaseURL = ctx.String(flags.PythHermesBaseURLFlag.Name)
@@ -340,6 +347,11 @@ func LoadConfig(ctx *cli.Context) (*Config, error) {
 			}
 			if len(cfg.TokenMappings[PriceFeedTypeResolved]) == 0 {
 				return nil, fmt.Errorf("resolved feed is configured but --token-mapping-resolved is not set")
+			}
+			anySet := cfg.ResolvedPriceGatewayAppID != "" || cfg.ResolvedPriceGatewayAccessKey != "" || cfg.ResolvedPriceGatewaySecretKey != ""
+			allSet := cfg.ResolvedPriceGatewayAppID != "" && cfg.ResolvedPriceGatewayAccessKey != "" && cfg.ResolvedPriceGatewaySecretKey != ""
+			if anySet && !allSet {
+				return nil, fmt.Errorf("--resolved-price-gateway-app-id, --resolved-price-gateway-access-key and --resolved-price-gateway-secret-key must be set together")
 			}
 
 		case PriceFeedTypeBitget:
