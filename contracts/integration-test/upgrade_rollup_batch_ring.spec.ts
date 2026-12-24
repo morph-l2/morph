@@ -240,6 +240,47 @@ describe("upgradeRollupBatchRing", () => {
         expect(await rollup.highestRevertedBatchIndex()).to.equal(7)
     })
 
+    it("reports success when an L1 reorg drops the last committed batch after preflight", async () => {
+        const deployment = await deployRollupBeforeTheRing()
+        const rollup = await ethers.getContractAt("Rollup", deployment.rollupProxyAddress)
+        const provider = network.provider
+        await setUintStorage(rollup.address, lastCommittedBatchIndexSlot, 6)
+        const snapshot = await provider.send("evm_snapshot")
+        await setUintStorage(rollup.address, lastCommittedBatchIndexSlot, 7)
+
+        const lastCommittedCall = rollup.interface.encodeFunctionData("lastCommittedBatchIndex")
+        const send = provider.send
+        let preflightLastCommitted: number | undefined
+        provider.send = async (method: string, params?: any[]) => {
+            if (method === "eth_sendTransaction") {
+                // Drop batch 7 just before the first transaction (deployment of the new implementation).
+                provider.send = send
+                expect(await send.call(provider, "evm_revert", [snapshot])).to.equal(true)
+                await send.call(provider, "evm_mine", [])
+            }
+            const result = await send.call(provider, method, params)
+            if (method === "eth_call" && params?.[0]?.data === lastCommittedCall) {
+                preflightLastCommitted = ethers.BigNumber.from(result).toNumber()
+            }
+            return result
+        }
+        try {
+            await run("upgradeRollupBatchRing", {
+                proxyadminaddr: deployment.proxyAdminAddress,
+                rollupproxyaddr: deployment.rollupProxyAddress,
+            })
+        } finally {
+            provider.send = send
+        }
+
+        expect(preflightLastCommitted).to.equal(7)
+        expect(await rollup.lastCommittedBatchIndex()).to.equal(6)
+        const events = await rollup.queryFilter(rollup.filters.BatchRingStarted(), "latest")
+        expect(events).to.have.length(1)
+        expect(events[0].args?.startBatchIndex).to.equal(7)
+        expect(await rollup.batchRingStartIndex()).to.equal(7)
+    })
+
     it("does not take a batch committed during the preflight for a reverted one", async () => {
         const deployment = await deployRollupBeforeTheRing()
         const rollup = await ethers.getContractAt("Rollup", deployment.rollupProxyAddress)

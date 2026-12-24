@@ -439,8 +439,8 @@ task("upgradeRollupBatchRing")
         const res = await proxyAdmin.upgradeAndCall(taskArgs.rollupproxyaddr, rollupNewImpl.address, initializer)
         const rec = await res.wait()
 
-        // Batches may have been committed between the preflight and the upgrade, and committed or
-        // reverted after it, so the start index is checked against the event of this transaction.
+        // New commits or an L1 reorg can move the last committed batch up or down after preflight.
+        // It can change again after the upgrade, so check the start against this transaction's event.
         const ringStarted = rec.logs
             .filter((log) => log.address.toLowerCase() === taskArgs.rollupproxyaddr.toLowerCase())
             .map((log) => {
@@ -452,11 +452,7 @@ task("upgradeRollupBatchRing")
             })
             .find((parsed) => parsed?.name === "BatchRingStarted")
         const configuredRingStart = hre.ethers.BigNumber.from(await rollup.batchRingStartIndex())
-        if (
-            !ringStarted ||
-            !configuredRingStart.eq(ringStarted.args.startBatchIndex) ||
-            configuredRingStart.lt(nextBatchIndex)
-        ) {
+        if (!ringStarted || !configuredRingStart.eq(ringStarted.args.startBatchIndex)) {
             throw new Error(
                 `Rollup batch ring verification failed: start=${configuredRingStart} ` +
                     `event=${ringStarted?.args.startBatchIndex} committed before=${lastCommitted}`
