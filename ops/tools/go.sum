@@ -163,8 +163,8 @@ github.com/modern-go/concurrent v0.0.0-20180306012644-bacd9c7ef1dd/go.mod h1:6dJ
 github.com/modern-go/reflect2 v1.0.1/go.mod h1:bx2lNnkwVCuqBIxFjflWJWanXIb3RllmbCylyMrvgv0=
 github.com/morph-l2/go-ethereum v1.10.14-0.20261201094446-830ffb64cb6e h1:z/qIgcG2xASlE7snj+Mr3t5A2jt+xvU2DMuudFqhMo4=
 github.com/morph-l2/go-ethereum v1.10.14-0.20261201094446-830ffb64cb6e/go.mod h1:qNV1ziCmoLzpIKrAF0c8LUmVuKG3zMiLOA6c8xXkfic=
-github.com/morph-l2/tendermint v0.3.13 h1:wSppDIvEnp7dXwx+f8V9WD1i5Vf56qG6LhsSocpbCVY=
-github.com/morph-l2/tendermint v0.3.13/go.mod h1:qpiwqfcCB89dBYfqVJOc/HjGxDp3OdDlthgttJJYyRs=
+github.com/morph-l2/tendermint v0.3.14-0.20261222083105-9f5725e6759f h1:fw405e7c1GoqNZB0Rz+AhV6+e0EsEJVauZrCgQY3VrU=
+github.com/morph-l2/tendermint v0.3.14-0.20261222083105-9f5725e6759f/go.mod h1:qpiwqfcCB89dBYfqVJOc/HjGxDp3OdDlthgttJJYyRs=
 github.com/mwitkow/go-conntrack v0.0.0-20161129095857-cc309e4a2223/go.mod h1:qRWi+5nqEBWmkhHvq77mSJWrCKwh8bxhgT7d/eI7P4U=
 github.com/nxadm/tail v1.4.4/go.mod h1:kenIhsEOeOJmVchQTgglprH7qJGnHDVpk1VPCcaMI8A=
 github.com/nxadm/tail v1.4.8 h1:nPr65rt6Y5JFSKQO7qToXr7pePgD6Gwiw05lkbyAQTE=
