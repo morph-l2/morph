@@ -69,6 +69,11 @@ type Derivation struct {
 	// stay covered by retained batch records; see l2_block_loss.go.
 	batchRetentionBlocks uint64
 
+	// faultDetection is --derivation.fault-detection. faultDetector is nil
+	// while detection is off or not yet initialized; see fault_detection.go.
+	faultDetection bool
+	faultDetector  *FaultDetector
+
 	// lastObservedL2Latest caches the L2 head observed at the previous
 	// derivationBlock pull, used by the Path B entry-point dispatcher
 	// to tell scenario C (sequencer stopped → fillGap) from scenario D
@@ -161,13 +166,21 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 		verifyMode:            cfg.VerifyMode,
 		reorgCheckDepth:       cfg.ReorgCheckDepth,
 		batchRetentionBlocks:  cfg.BatchRetentionBlocks,
+		faultDetection:        cfg.FaultDetection,
 		tagAdvancer:           tagAdv,
 		metrics:               metrics,
 		l1BeaconClient:        l1BeaconClient,
 		L2ToL1MessagePasser:   msgPasser,
 	}
 
+	// Rollup events are not followed while fault detection is off, so state
+	// left by an earlier run would be stale. Deleting it makes the next run
+	// with detection on initialize from scratch.
+	if !cfg.FaultDetection {
+		db.DeleteFaultDetectionState()
+	}
 	resetDerivationCursor(db, logger, cfg.ResetL1Height)
+	d.loadFaultDetector()
 
 	// First-run startHeight default: when DB has no derivation cursor and no
 	// startHeight was configured (CLI/env or network preset), pin to the
@@ -201,9 +214,10 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 // resetDerivationCursor applies --derivation.reset-l1-height: it overwrites
 // the persisted L1 cursor before derivation starts, so the first poll scans
 // from resetTo+1. This is the manual way out when the execution client is
-// behind the cursor by more than the retained batch records cover. Nothing
-// else is touched; re-derivation skips the blocks the execution client has.
-// Zero means the flag is not set.
+// behind the cursor by more than the retained batch records cover. Apart from
+// fault detection records above the new cursor, nothing else is touched;
+// re-derivation skips the blocks the execution client has. Zero means the flag
+// is not set.
 func resetDerivationCursor(db Database, logger tmlog.Logger, resetTo uint64) {
 	if resetTo == 0 {
 		return
@@ -212,7 +226,7 @@ func resetDerivationCursor(db Database, logger tmlog.Logger, resetTo uint64) {
 	if cursor := db.ReadLatestDerivationL1Height(); cursor != nil {
 		previous = *cursor
 	}
-	db.WriteLatestDerivationL1Height(resetTo)
+	writeResetCursor(db, resetTo)
 	logger.Error("derivation L1 cursor reset by --derivation.reset-l1-height; "+
 		"remove the flag now, otherwise every restart resets the cursor again",
 		"previous", previous, "cursor", resetTo)
@@ -299,7 +313,7 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 		end = start + d.fetchBlockRange
 	}
 	d.logger.Info("derivation start pull rollupData form l1", "startBlock", start, "end", end)
-	logs, err := d.fetchRollupLog(ctx, start, end)
+	logs, err := d.fetchRollupLog(ctx, start, end, d.faultDetector != nil)
 	if err != nil {
 		d.logger.Error("eth_getLogs failed", "err", err)
 		return
@@ -337,7 +351,29 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 	// Batches derived in this poll, recorded together with the cursor advance.
 	var derivedBatches []*db.DerivationBatch
 
+	// Fault detection works on a copy that replaces the live detector only
+	// when this poll commits. Nil when detection is off or not initialized.
+	var faults *FaultDetector
+	if d.faultDetector != nil {
+		faults = d.faultDetector.clone()
+	}
+	// checkSkippedCommit judges a commit derivation skips (commitState or
+	// another blobless commit). False means the poll must be retried.
+	checkSkippedCommit := func(lg eth.Log) bool {
+		if faults == nil {
+			return true
+		}
+		if err := d.checkUnderivedCommit(ctx, faults, lg); err != nil {
+			d.logger.Error("fault detection failed; skipping this poll", "txHash", lg.TxHash, "err", err)
+			return false
+		}
+		return true
+	}
+
 	for _, lg := range logs {
+		if faults != nil && d.applyRevertOrFinalize(faults, lg) {
+			continue
+		}
 		var (
 			batchInfo  *BatchInfo
 			lastHeader *eth.Header
@@ -347,6 +383,9 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			batchInfo, err = d.fetchBatchInfoOutline(ctx, lg.TxHash, lg.BlockNumber)
 			if err != nil {
 				if errors.Is(err, types.ErrNotCommitBatchTx) {
+					if !checkSkippedCommit(lg) {
+						return
+					}
 					continue
 				}
 				d.logger.Error("fetch batch info outline failed", "err", err)
@@ -493,6 +532,9 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			batchInfo, err = d.fetchRollupDataByTxHash(lg.TxHash, lg.BlockNumber)
 			if err != nil {
 				if errors.Is(err, types.ErrNotCommitBatchTx) {
+					if !checkSkippedCommit(lg) {
+						return
+					}
 					continue
 				}
 				d.logger.Error("fetch batch info failed", "txHash", lg.TxHash, "blockNumber", lg.BlockNumber, "error", err)
@@ -527,30 +569,20 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 		if lastHeader.Number.Uint64() <= d.baseHeight {
 			continue
 		}
-		if err := d.verifyBatchRoots(batchInfo, lastHeader); err != nil {
-			// stateException only when the verifier produced a real mismatch
-			// verdict (root or withdrawal root). Transient failures (e.g.
-			// MessageRoot RPC error) must not be reported as divergence.
-			if errors.Is(err, ErrBatchVerifyDivergence) {
-				d.metrics.SetBatchStatus(stateException)
-			}
-			if enforceBatchRootVerification(d.verifyMode) {
-				d.logger.Error("batch roots verification failed", "batchIndex", batchInfo.batchIndex, "error", err)
-				return
-			}
-			// Tendermint's logger exposes debug/info/error but no warning
-			// method, so retain warning semantics as a structured info event.
-			d.logger.Info("batch roots verification warning; continuing in non-validator mode",
-				"severity", "warning", "batchIndex", batchInfo.batchIndex, "error", err)
-		} else {
-			d.metrics.SetBatchStatus(stateNormal)
-		}
 		d.metrics.SetL1SyncHeight(lg.BlockNumber)
 
 		// SPEC-005 section 4.7.3: a content-verified batch advances safe.
-		// Regular nodes treat root verification as an observational check;
-		// layer1 validator nodes enforce it above.
+		// The roots the commit declares do not gate this: they are judged
+		// by fault detection below, which reports a mismatch without
+		// stopping derivation.
 		d.tagAdvancer.advanceSafe(d.ctx, batchInfo.batchIndex, lastHeader)
+
+		if faults != nil {
+			if err := d.checkDerivedCommit(ctx, faults, lg, batchInfo, lastHeader); err != nil {
+				d.logger.Error("fault detection failed; skipping this poll", "batchIndex", batchInfo.batchIndex, "err", err)
+				return
+			}
+		}
 	}
 
 	// SPEC-005 §4.7.6: record this poll's L1 block hashes so the next poll
@@ -561,29 +593,38 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 		return
 	}
 
-	d.commitProgress(end, derivedBatches)
+	// Fault detection starts at the first poll that reaches the confirmed L1
+	// head: initialization reads the Rollup contract as of this poll's last
+	// block, which an L1 node without archive state only serves near the head.
+	if d.faultDetection && faults == nil && end == latest {
+		faults, err = d.initFaultDetector(ctx, end)
+		if err != nil {
+			d.logger.Error("fault detection initialization failed; skipping cursor advance, will retry next poll", "err", err)
+			return
+		}
+	}
+
+	d.commitProgress(end, derivedBatches, faults)
 	d.metrics.SetL1SyncHeight(end)
 	d.logger.Info("write latest derivation l1 height success", "l1BlockNumber", end)
 }
 
-// enforceBatchRootVerification reports whether a root verification failure must
-// stop derivation. Layer1 mode is the validator deployment mode; local mode is
-// used by regular nodes, which still verify roots for observability but must not
-// lose sync when historical state is unavailable.
-func enforceBatchRootVerification(verifyMode string) bool {
-	return verifyMode == VerifyModeLayer1
-}
-
-func (d *Derivation) fetchRollupLog(ctx context.Context, from, to uint64) ([]eth.Log, error) {
+// fetchRollupLog returns the CommitBatch logs in [from, to]. With
+// withRevertAndFinalize, as fault detection needs, the same query also returns
+// the RevertBatch and FinalizeBatch logs; the result is in L1 log order either
+// way.
+func (d *Derivation) fetchRollupLog(ctx context.Context, from, to uint64, withRevertAndFinalize bool) ([]eth.Log, error) {
+	events := []common.Hash{RollupEventTopicHash}
+	if withRevertAndFinalize {
+		events = append(events, revertBatchEventTopicHash, finalizeBatchEventTopicHash)
+	}
 	query := ethereum.FilterQuery{
 		FromBlock: big.NewInt(0).SetUint64(from),
 		ToBlock:   big.NewInt(0).SetUint64(to),
 		Addresses: []common.Address{
 			d.RollupContractAddress,
 		},
-		Topics: [][]common.Hash{
-			{RollupEventTopicHash},
-		},
+		Topics: [][]common.Hash{events},
 	}
 	return d.l1Client.FilterLogs(ctx, query)
 }
@@ -714,9 +755,9 @@ func (d *Derivation) UnPackData(data []byte) (geth.RPCRollupBatch, error) {
 			WithdrawRoot:      common.BytesToHash(rollupBatchData.WithdrawalRoot[:]),
 		}
 		return batch, nil
-	} else if decoded, matched, err := unpackModernRollupCall(d.preSubmitterRollupABI, data); matched {
+	} else if decoded, matched, err := unpackModernRollupCall(d.preSubmitterRollupABI, data, derivableCommitMethods); matched {
 		return decoded, err
-	} else if decoded, matched, err := unpackModernRollupCall(d.rollupABI, data); matched {
+	} else if decoded, matched, err := unpackModernRollupCall(d.rollupABI, data, derivableCommitMethods); matched {
 		return decoded, err
 	}
 	return batch, types.ErrNotCommitBatchTx
@@ -732,14 +773,20 @@ type modernBatchDataInput struct {
 	WithdrawalRoot    [32]byte
 }
 
-// unpackModernRollupCall intentionally recognizes only the two methods that
-// derivation supported before this upgrade. commitState remains unsupported.
-func unpackModernRollupCall(contractABI *abi.ABI, data []byte) (geth.RPCRollupBatch, bool, error) {
+// derivableCommitMethods are the commit methods derivation can derive a batch
+// from. commitState is not one of them: it never carries a blob. Fault
+// detection, which only needs the declared roots, decodes it separately (see
+// faultDetectionCommitMethods).
+var derivableCommitMethods = []string{"commitBatch", "commitBatchWithProof"}
+
+// unpackModernRollupCall decodes the batchDataInput of a call to one of the
+// given methods. matched reports whether the selector is one of them.
+func unpackModernRollupCall(contractABI *abi.ABI, data []byte, methods []string) (geth.RPCRollupBatch, bool, error) {
 	var batch geth.RPCRollupBatch
 	if contractABI == nil || len(data) < 4 {
 		return batch, false, nil
 	}
-	for _, methodName := range []string{"commitBatch", "commitBatchWithProof"} {
+	for _, methodName := range methods {
 		method, ok := contractABI.Methods[methodName]
 		if !ok || !bytes.Equal(method.ID, data[:4]) {
 			continue

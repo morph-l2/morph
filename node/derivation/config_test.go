@@ -160,6 +160,27 @@ func TestResetL1Height(t *testing.T) {
 	}
 }
 
+func TestFaultDetection(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		values map[string]string
+		want   bool
+	}{
+		{name: "off by default", want: false},
+		{name: "enabled", values: map[string]string{flags.DerivationFaultDetection.Name: "true"}, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			if err := cfg.SetCliContext(newVerifyModeTestContext(t, test.values)); err != nil {
+				t.Fatalf("SetCliContext: %v", err)
+			}
+			if cfg.FaultDetection != test.want {
+				t.Fatalf("FaultDetection = %t, want %t", cfg.FaultDetection, test.want)
+			}
+		})
+	}
+}
+
 func TestBeaconRpcList(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -199,6 +220,7 @@ func newVerifyModeTestContext(t *testing.T, values map[string]string) *cli.Conte
 		flags.MetricsPort,
 		flags.DerivationBatchRetentionBlocks,
 		flags.DerivationResetL1Height,
+		flags.DerivationFaultDetection,
 		flags.L1BeaconAddr,
 		flags.L2EngineJWTSecret,
 	} {

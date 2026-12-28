@@ -6,16 +6,15 @@ import (
 	stdprometheus "github.com/prometheus/client_golang/prometheus"
 )
 
-const (
-	metricsSubsystem = "derivation"
-	stateNormal      = 0
-	stateException   = 1
-)
+const metricsSubsystem = "derivation"
 
 type Metrics struct {
-	L1SyncHeight     metrics.Gauge
-	RollupL2Height   metrics.Gauge
-	DeriveL2Height   metrics.Gauge
+	L1SyncHeight   metrics.Gauge
+	RollupL2Height metrics.Gauge
+	DeriveL2Height metrics.Gauge
+	// BatchStatus (batch_root_exception) is the lowest batch index whose
+	// roots committed on L1 differ from local execution, or 0 when fault
+	// detection knows of none or is off. See fault_detection.go.
 	BatchStatus      metrics.Gauge
 	LatestBatchIndex metrics.Gauge
 	SyncedBatchIndex metrics.Gauge
@@ -23,9 +22,7 @@ type Metrics struct {
 	// LocalVerifyTriggered increments once per batch processed under
 	// VerifyModeLocal -- presence/absence on dashboards confirms the local
 	// verifier is running. Failure tracking is intentionally not split into
-	// separate counters; failures surface as Error logs only --
-	// BatchStatus=stateException is set from verifyBatchRoots, not from
-	// this path.
+	// separate counters; failures surface as Error logs only.
 	LocalVerifyTriggered metrics.Counter
 
 	// Tag management metrics. SafeL2BlockNumber / FinalizedL2BlockNumber are
@@ -73,7 +70,7 @@ func PrometheusMetrics(namespace string, labelsAndValues ...string) *Metrics {
 			Namespace: namespace,
 			Subsystem: metricsSubsystem,
 			Name:      "batch_root_exception",
-			Help:      "",
+			Help:      "Lowest batch index whose state root or withdrawal root committed on L1 differs from local execution; 0 when none is known or fault detection is off.",
 		}, labels).With(labelsAndValues...),
 		LatestBatchIndex: prometheus.NewGaugeFrom(stdprometheus.GaugeOpts{
 			Namespace: namespace,
@@ -152,8 +149,8 @@ func (m *Metrics) SetRollupL2Height(height uint64) {
 	m.RollupL2Height.Set(float64(height))
 }
 
-func (m *Metrics) SetBatchStatus(status uint64) {
-	m.BatchStatus.Set(float64(status))
+func (m *Metrics) SetFirstFaultyBatchIndex(batchIndex uint64) {
+	m.BatchStatus.Set(float64(batchIndex))
 }
 
 func (m *Metrics) SetLatestBatchIndex(batchIndex uint64) {

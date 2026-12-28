@@ -19,6 +19,11 @@ type Reader interface {
 	// ReadDerivationBatches returns the retained records of recently derived
 	// batches, oldest first. Used to recover from L2 block loss.
 	ReadDerivationBatches() []*db.DerivationBatch
+	// ReadFaultyBatches returns the persisted faulty batch commits; the second
+	// result is false when fault detection has never been initialized.
+	ReadFaultyBatches() ([]*db.FaultyBatch, bool)
+	// ReadLocalBatchRoots returns the persisted local roots of monitored batches.
+	ReadLocalBatchRoots() []*db.LocalBatchRoots
 }
 
 type Writer interface {
@@ -32,4 +37,10 @@ type Writer interface {
 	// WriteDerivationProgress atomically replaces the retained batch records
 	// and moves the derivation L1 cursor.
 	WriteDerivationProgress(l1Height uint64, batches []*db.DerivationBatch)
+	// WriteDerivationProgressWithFaults moves the derivation L1 cursor and
+	// applies a fault detection update in one write. A non-nil batches also
+	// replaces the retained batch records; nil leaves them untouched.
+	WriteDerivationProgressWithFaults(l1Height uint64, batches []*db.DerivationBatch, update *db.FaultDetectionUpdate)
+	// DeleteFaultDetectionState removes all persisted fault detection state.
+	DeleteFaultDetectionState()
 }

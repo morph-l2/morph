@@ -95,7 +95,10 @@ type Config struct {
 	// ResetL1Height, when non-zero, overwrites the persisted derivation L1
 	// cursor at startup (--derivation.reset-l1-height). Zero leaves it alone.
 	ResetL1Height uint64 `json:"reset_l1_height,omitempty"`
-	MetricsPort   uint64 `json:"metrics_port"`
+	// FaultDetection enables batch fault detection
+	// (--derivation.fault-detection); see fault_detector.go.
+	FaultDetection bool   `json:"fault_detection,omitempty"`
+	MetricsPort    uint64 `json:"metrics_port"`
 }
 
 // BeaconRpcList splits the configured beacon RPC endpoint(s) on commas and
@@ -235,6 +238,10 @@ func (c *Config) SetCliContext(ctx *cli.Context) error {
 
 	if ctx.GlobalIsSet(flags.DerivationResetL1Height.Name) {
 		c.ResetL1Height = ctx.GlobalUint64(flags.DerivationResetL1Height.Name)
+	}
+
+	if ctx.GlobalIsSet(flags.DerivationFaultDetection.Name) {
+		c.FaultDetection = ctx.GlobalBool(flags.DerivationFaultDetection.Name)
 	}
 
 	l2EthAddr := ctx.GlobalString(flags.L2EthAddr.Name)

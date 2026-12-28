@@ -77,3 +77,74 @@ func TestDerivationProgress(t *testing.T) {
 	db.WriteLatestDerivationL1Height(30)
 	require.Equal(t, batches[:1], db.ReadDerivationBatches())
 }
+
+func TestFaultDetectionState(t *testing.T) {
+	db := NewMemoryStore()
+
+	faulty, initialized := db.ReadFaultyBatches()
+	require.False(t, initialized)
+	require.Empty(t, faulty)
+	require.Empty(t, db.ReadLocalBatchRoots())
+
+	roots := func(batchIndex uint64) *LocalBatchRoots {
+		return &LocalBatchRoots{
+			BatchIndex:      batchIndex,
+			LastBlockNumber: batchIndex * 100,
+			StateRoot:       common.BigToHash(big.NewInt(int64(batchIndex))),
+			WithdrawalRoot:  common.BigToHash(big.NewInt(int64(batchIndex + 1000))),
+		}
+	}
+	faultyBatch := &FaultyBatch{
+		BatchIndex:       6,
+		BatchHash:        common.HexToHash("0x06"),
+		L1BlockNumber:    150,
+		TxHash:           common.HexToHash("0x66"),
+		L1StateRoot:      common.HexToHash("0xa6"),
+		L1WithdrawalRoot: common.HexToHash("0xb6"),
+	}
+
+	// An empty list still marks the state as initialized.
+	db.WriteDerivationProgressWithFaults(100, nil, &FaultDetectionUpdate{})
+	faulty, initialized = db.ReadFaultyBatches()
+	require.True(t, initialized)
+	require.Empty(t, faulty)
+	require.EqualValues(t, 100, *db.ReadLatestDerivationL1Height())
+	require.Nil(t, db.ReadDerivationBatches(), "nil batches leave the batch records untouched")
+
+	// Cursor, batch records, faulty list and local roots move in one write.
+	batches := []*DerivationBatch{{L1BlockNumber: 150, BatchIndex: 6, FirstBlockNumber: 501, LastBlockNumber: 600}}
+	db.WriteDerivationProgressWithFaults(200, batches, &FaultDetectionUpdate{
+		FaultyBatches: []*FaultyBatch{faultyBatch},
+		LocalRoots:    []*LocalBatchRoots{roots(5), roots(6), roots(300)},
+	})
+	faulty, initialized = db.ReadFaultyBatches()
+	require.True(t, initialized)
+	require.Equal(t, []*FaultyBatch{faultyBatch}, faulty)
+	require.Equal(t, []*LocalBatchRoots{roots(5), roots(6), roots(300)}, db.ReadLocalBatchRoots())
+	require.Equal(t, batches, db.ReadDerivationBatches())
+	require.EqualValues(t, 200, *db.ReadLatestDerivationL1Height())
+
+	// Local roots are replaced and pruned per batch index; the faulty list is
+	// replaced as a whole; the batch records stay when batches is nil.
+	replaced := roots(6)
+	replaced.StateRoot = common.HexToHash("0xfeed")
+	db.WriteDerivationProgressWithFaults(300, nil, &FaultDetectionUpdate{
+		LocalRoots:       []*LocalBatchRoots{replaced},
+		PrunedLocalRoots: []uint64{5},
+	})
+	faulty, initialized = db.ReadFaultyBatches()
+	require.True(t, initialized)
+	require.Empty(t, faulty)
+	require.Equal(t, []*LocalBatchRoots{replaced, roots(300)}, db.ReadLocalBatchRoots())
+	require.Equal(t, batches, db.ReadDerivationBatches())
+
+	// Deleting returns to the never-initialized state and leaves the rest of
+	// the derivation progress alone.
+	db.DeleteFaultDetectionState()
+	faulty, initialized = db.ReadFaultyBatches()
+	require.False(t, initialized)
+	require.Empty(t, faulty)
+	require.Empty(t, db.ReadLocalBatchRoots())
+	require.EqualValues(t, 300, *db.ReadLatestDerivationL1Height())
+	require.Equal(t, batches, db.ReadDerivationBatches())
+}

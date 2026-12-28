@@ -341,6 +341,12 @@ var (
 		Usage:  "One-off manual recovery: at startup, overwrite the persisted derivation L1 cursor with this height, so derivation scans L1 again from the next block. Blocks the execution client already has are skipped. Remove the flag after the node has started with it; while it stays set, every restart resets the cursor again. 0 (the default) does nothing.",
 		EnvVar: prefixEnvVar("DERIVATION_RESET_L1_HEIGHT"),
 	}
+
+	DerivationFaultDetection = cli.BoolFlag{
+		Name:   "derivation.fault-detection",
+		Usage:  "Compare the state root and withdrawal root of every unfinalized batch commit on L1 with the local execution result, and report the first faulty batch index through the morphnode_derivation_batch_root_exception metric. Works in every verify mode. Off by default: no roots are compared and the metric stays 0. Setting a non-zero --derivation.baseHeight is recommended so the monitored range does not change across restarts.",
+		EnvVar: prefixEnvVar("DERIVATION_FAULT_DETECTION"),
+	}
 	// Logger
 	LogLevel = &cli.StringFlag{
 		Name:   "log.level",
@@ -435,6 +441,7 @@ var Flags = []cli.Flag{
 	DerivationReorgCheckDepth,
 	DerivationBatchRetentionBlocks,
 	DerivationResetL1Height,
+	DerivationFaultDetection,
 	L1BeaconAddr,
 
 	// L1 Sequencer options
