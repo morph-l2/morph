@@ -125,6 +125,7 @@ func NewRollup(
 				return cfg.BatchV2UpgradeTime > 0 && blockTimestamp >= cfg.BatchV2UpgradeTime
 			},
 			cfg.MaxBlobCount,
+			cfg.MaxL1MessagesPerBatch,
 			cfg.BatchBlockInterval,
 			cfg.BatchTimeout,
 			l1,

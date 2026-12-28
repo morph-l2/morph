@@ -318,6 +318,12 @@ var (
 		Value:  6,
 		EnvVar: prefixEnvVar("MAX_BLOB_COUNT"),
 	}
+	MaxL1MessagesPerBatchFlag = cli.Uint64Flag{
+		Name:   "max_l1_messages_per_batch",
+		Usage:  "Maximum L1 messages per locally sealed batch (0 disables the configured limit)",
+		Value:  0,
+		EnvVar: prefixEnvVar("MAX_L1_MESSAGES_PER_BATCH"),
+	}
 
 	// batch v2 upgrade time
 	BatchV2UpgradeTimeFlag = cli.Uint64Flag{
@@ -385,6 +391,7 @@ var optionalFlags = []cli.Flag{
 
 	SealBatch,
 	MaxBlobCountFlag,
+	MaxL1MessagesPerBatchFlag,
 	BatchV2UpgradeTimeFlag,
 }
 

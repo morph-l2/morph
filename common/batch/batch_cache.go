@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -76,9 +77,10 @@ type BatchCache struct {
 	finalizedBatchHeaderLoader func(uint64) (*BatchHeaderBytes, error)
 
 	// config
-	batchTimeOut  uint64
-	blockInterval uint64
-	maxBlobCount  int
+	batchTimeOut          uint64
+	blockInterval         uint64
+	maxBlobCount          int
+	maxL1MessagesPerBatch uint64
 
 	// replayL1CommittedBatches is true while InitAndSyncFromRollup is rebuilding committed batches from L2.
 	replayL1CommittedBatches atomic.Bool
@@ -114,6 +116,7 @@ func NewBatchCache(
 	isBatchUpgraded func(uint64) bool,
 	isBatchV2Upgraded func(uint64) bool,
 	maxBlobCount int,
+	maxL1MessagesPerBatch uint64,
 	blockInterval uint64,
 	batchTimeOut uint64,
 	l1Client L1HeaderClient,
@@ -168,6 +171,7 @@ func NewBatchCache(
 		blockInterval:                     blockInterval,
 		batchTimeOut:                      batchTimeOut,
 		maxBlobCount:                      maxBlobCount,
+		maxL1MessagesPerBatch:             maxL1MessagesPerBatch,
 	}
 }
 
@@ -1244,8 +1248,12 @@ func (bc *BatchCache) CalculateCapWithProposalBlock(blockNumber uint64, withdraw
 		bc.batchData = NewBatchData()
 	}
 
-	// Parse transactions, distinguish L1 and L2 transactions
-	txsPayload, l1TxHashes, newTotalL1MessagePopped, l2TxNum, err := ParsingTxs(block.Transactions(), bc.totalL1MessagePopped)
+	// Both the total and the L1 subset are encoded as uint16 in the block context.
+	txs := block.Transactions()
+	if len(txs) > math.MaxUint16 {
+		return false, fmt.Errorf("block %d transaction count %d exceeds uint16 capacity", blockNumber, len(txs))
+	}
+	txsPayload, l1TxHashes, newTotalL1MessagePopped, l2TxNum, err := ParsingTxs(txs, bc.totalL1MessagePopped)
 	if err != nil {
 		return false, fmt.Errorf("failed to parse transactions: %w", err)
 	}
@@ -1317,7 +1325,10 @@ func (bc *BatchCache) PackCurrentBlock(blockNumber uint64) error {
 		bc.batchData = NewBatchData()
 	}
 
-	// Append current block data to batch
+	// Replay ignores the local sealing limit, but must never wrap the encoded count.
+	if uint64(bc.batchData.l1TxNum)+uint64(len(bc.currentL1TxsHashes)) > math.MaxUint16 {
+		return fmt.Errorf("batch L1 message count exceeds uint16 capacity at block %d", blockNumber)
+	}
 	bc.batchData.Append(bc.currentBlockContext, bc.currentTxsPayload, bc.currentL1TxsHashes)
 
 	// Update accumulated state
@@ -1394,6 +1405,29 @@ func (bc *BatchCache) SealBatch(blockTimestamp uint64, replayCommittedBatchIndex
 	return bc.sealBatch(blockTimestamp, replayCommittedBatchIndex, sequencerSetBytes, sequencerSetHash)
 }
 
+// validateL1MessageCount checks only packed blocks, not the staged proposal.
+// The caller must hold bc.mu.
+func (bc *BatchCache) validateL1MessageCount() error {
+	var parentTotal uint64
+	if bc.parentBatchHeader != nil {
+		var err error
+		parentTotal, err = bc.parentBatchHeader.TotalL1MessagePopped()
+		if err != nil {
+			return fmt.Errorf("read parent total L1 messages: %w", err)
+		}
+	}
+
+	count := uint64(bc.batchData.l1TxNum)
+	hashBytes := len(bc.batchData.l1TxHashes)
+	if bc.totalL1MessagePopped < parentTotal ||
+		bc.totalL1MessagePopped-parentTotal != count ||
+		hashBytes != int(count)*common.HashLength {
+		return fmt.Errorf("inconsistent L1 message count: parentTotal=%d total=%d count=%d hashBytes=%d",
+			parentTotal, bc.totalL1MessagePopped, count, hashBytes)
+	}
+	return nil
+}
+
 // sealBatch is the common sealing implementation. sequencerSetBytes/hash are
 // accepted only for replay of canonical batches at or before the legacy
 // cutover. The live SealBatch path (nil replay index) always supplies an empty
@@ -1410,6 +1444,9 @@ func (bc *BatchCache) sealBatch(
 	// Ensure batch data is not empty
 	if bc.batchData == nil || bc.batchData.IsEmpty() {
 		return 0, BatchHeaderBytes{}, false, errors.New("failed to seal batch: batch cache is empty")
+	}
+	if err := bc.validateL1MessageCount(); err != nil {
+		return 0, BatchHeaderBytes{}, false, err
 	}
 
 	sealBlobCap := bc.sealEffectiveBlobCount(blockTimestamp, replayCommittedBatchIndex)
@@ -1435,6 +1472,8 @@ func (bc *BatchCache) sealBatch(
 		return 0, BatchHeaderBytes{}, false, fmt.Errorf("failed to create blob sidecar: %w", err)
 	}
 	log.Info("Sealing batch payload stats",
+		"packedL1Messages", bc.batchData.l1TxNum,
+		"proposedL1Messages", len(bc.currentL1TxsHashes),
 		"compressedPayloadBytes", len(compressedPayload),
 		"effectiveBlobCount", effectiveBlobCount,
 		"configuredMaxBlobCount", bc.maxBlobCount,
@@ -2172,6 +2211,22 @@ func (bc *BatchCache) logSealedBatch(batchHeader BatchHeaderBytes, batchHash com
 		parentBatchHash))
 }
 
+// checkL1MessageCapacity is only for live assembly. Committed batches retain their original boundaries.
+func (bc *BatchCache) checkL1MessageCapacity() (bool, error) {
+	bc.mu.RLock()
+	defer bc.mu.RUnlock()
+
+	limit := bc.maxL1MessagesPerBatch
+	if limit == 0 || limit > math.MaxUint16 {
+		limit = math.MaxUint16
+	}
+	proposed := uint64(len(bc.currentL1TxsHashes))
+	if proposed > limit {
+		return false, fmt.Errorf("block %d contains %d L1 messages, exceeding batch limit %d", bc.currentBlockNumber, proposed, limit)
+	}
+	return uint64(bc.batchData.l1TxNum)+proposed > limit, nil
+}
+
 func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 	if !bc.isInitialized() {
 		return errors.New("batch has not been initialized, should wait")
@@ -2234,9 +2289,13 @@ func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 		}
 
 		// Check capacity and store to current
-		exceeded, err := bc.CalculateCapWithProposalBlock(blockNum, root)
+		blobExceeded, err := bc.CalculateCapWithProposalBlock(blockNum, root)
 		if err != nil {
 			return fmt.Errorf("failed to calculate cap with block %d: %w", blockNum, err)
+		}
+		l1MessagesExceeded, err := bc.checkL1MessageCapacity()
+		if err != nil {
+			return err
 		}
 
 		// Get the current block to check timeout after packing
@@ -2259,10 +2318,11 @@ func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 			}
 		}
 
-		// Check if we need to seal batch due to capacity, block interval, or timeout
-		// check ensures batch is sealed before exceeding the maximum timeout
-		if exceeded || (bc.blockInterval > 0 && (blockNum-startBlockNum+1) == bc.blockInterval) || timeout {
-			log.Info("block exceeds limit", "start", startBlockNum, "to", blockNum, "exceeded", exceeded, "timeout", timeout)
+		blockIntervalReached := bc.blockInterval > 0 && blockNum-startBlockNum+1 == bc.blockInterval
+		if blobExceeded || l1MessagesExceeded || blockIntervalReached || timeout {
+			log.Info("Sealing batch", "startBlock", startBlockNum, "endBlock", bc.lastPackedBlockHeight,
+				"proposedBlock", blockNum, "blobExceeded", blobExceeded, "l1MessagesExceeded", l1MessagesExceeded,
+				"maxL1MessagesPerBatch", bc.maxL1MessagesPerBatch, "blockIntervalReached", blockIntervalReached, "timeout", timeout)
 			lastBlock, err := bc.l2Clients.BlockByNumber(context.Background(), big.NewInt(int64(bc.lastPackedBlockHeight)))
 			if err != nil {
 				return fmt.Errorf("failed to get last block %d: %w", bc.lastPackedBlockHeight, err)

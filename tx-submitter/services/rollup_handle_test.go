@@ -257,7 +257,7 @@ func TestFinalizeCleanupAfterConfirmations(t *testing.T) {
 			r.cfg.SealBatch = tc.seal
 			storage := batch.NewBatchStorage(ldb)
 			if tc.seal {
-				r.batchCache = batch.NewBatchCache(nil, nil, 6, 100, 0, l1,
+				r.batchCache = batch.NewBatchCache(nil, nil, 6, 0, 100, 0, l1,
 					&iface.L2Clients{Clients: r.L2Clients}, r.Rollup, nil, ldb)
 				for i := uint64(9); i <= 11; i++ {
 					header := batch.BatchHeaderBytes(headerWithBatchIndex(i))
