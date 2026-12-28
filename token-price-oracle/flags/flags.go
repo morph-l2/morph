@@ -134,6 +134,27 @@ var (
 		EnvVar: prefixEnvVar("RESOLVED_PRICE_ETH_ASSET"),
 	}
 
+	ResolvedPriceGatewayAppIDFlag = cli.StringFlag{
+		Name:   "resolved-price-gateway-app-id",
+		Usage:  "App ID for the gateway in front of the resolved price API; set together with the access key and secret key to sign requests",
+		Value:  "",
+		EnvVar: prefixEnvVar("RESOLVED_PRICE_GATEWAY_APP_ID"),
+	}
+
+	ResolvedPriceGatewayAccessKeyFlag = cli.StringFlag{
+		Name:   "resolved-price-gateway-access-key",
+		Usage:  "Access key for the gateway in front of the resolved price API",
+		Value:  "",
+		EnvVar: prefixEnvVar("RESOLVED_PRICE_GATEWAY_ACCESS_KEY"),
+	}
+
+	ResolvedPriceGatewaySecretKeyFlag = cli.StringFlag{
+		Name:   "resolved-price-gateway-secret-key",
+		Usage:  "Secret key for the gateway in front of the resolved price API",
+		Value:  "",
+		EnvVar: prefixEnvVar("RESOLVED_PRICE_GATEWAY_SECRET_KEY"),
+	}
+
 	ChainlinkRPCFlag = cli.StringFlag{
 		Name:   "chainlink-rpc",
 		Usage:  "RPC endpoint used to read Chainlink AggregatorV3 feeds",
@@ -317,6 +338,9 @@ var optionalFlags = []cli.Flag{
 	OKXAPIBaseURLFlag,
 	ResolvedPriceAPIBaseURLFlag,
 	ResolvedPriceETHAssetFlag,
+	ResolvedPriceGatewayAppIDFlag,
+	ResolvedPriceGatewayAccessKeyFlag,
+	ResolvedPriceGatewaySecretKeyFlag,
 	ChainlinkRPCFlag,
 	ChainlinkETHUSDFeedFlag,
 	ChainlinkMaxStalenessFlag,

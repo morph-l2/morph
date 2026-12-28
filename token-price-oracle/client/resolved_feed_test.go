@@ -75,16 +75,16 @@ func TestParseResolvedAsset(t *testing.T) {
 
 func TestNewResolvedPriceFeedValidatesConfig(t *testing.T) {
 	mapping := map[uint16]string{1: "eth/" + testResolvedUSDT}
-	if _, err := NewResolvedPriceFeed(mapping, "", "eth/"); err == nil {
+	if _, err := NewResolvedPriceFeed(mapping, "", "eth/", ResolvedGatewayAuth{}); err == nil {
 		t.Error("empty base URL accepted")
 	}
-	if _, err := NewResolvedPriceFeed(mapping, "http://example.com", ""); err == nil {
+	if _, err := NewResolvedPriceFeed(mapping, "http://example.com", "", ResolvedGatewayAuth{}); err == nil {
 		t.Error("empty ETH asset accepted")
 	}
-	if _, err := NewResolvedPriceFeed(nil, "http://example.com", "eth/"); err == nil {
+	if _, err := NewResolvedPriceFeed(nil, "http://example.com", "eth/", ResolvedGatewayAuth{}); err == nil {
 		t.Error("empty mapping accepted")
 	}
-	if _, err := NewResolvedPriceFeed(map[uint16]string{1: "/0xabc"}, "http://example.com", "eth/"); err == nil {
+	if _, err := NewResolvedPriceFeed(map[uint16]string{1: "/0xabc"}, "http://example.com", "eth/", ResolvedGatewayAuth{}); err == nil {
 		t.Error("mapping without chain accepted")
 	}
 }
@@ -104,7 +104,7 @@ func TestResolvedGetBatchTokenPrices(t *testing.T) {
 		2: "eth/0xsuspicious",
 		3: "eth/0xunknown",
 		4: "bnb",
-	}, server.URL+"/", "eth/")
+	}, server.URL+"/", "eth/", ResolvedGatewayAuth{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestResolvedGetBatchTokenPricesNoMappedTokens(t *testing.T) {
 	requests := 0
 	server := newResolvedTestServer(t, nil, &requests)
 	defer server.Close()
-	feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT}, server.URL, "eth/")
+	feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT}, server.URL, "eth/", ResolvedGatewayAuth{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestResolvedUnusableETHPriceFailsBatch(t *testing.T) {
 				"eth/" + testResolvedUSDT: `"price":1,"price_raw":1,"priceFrom":"bk","isSuspicious":false`,
 			}, nil)
 			defer server.Close()
-			feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT}, server.URL, "eth/")
+			feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT}, server.URL, "eth/", ResolvedGatewayAuth{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -180,7 +180,7 @@ func TestResolvedGetTokenPrice(t *testing.T) {
 		"eth/" + testResolvedUSDT: `"price":1,"price_raw":1,"priceFrom":"bk","isSuspicious":false`,
 	}, nil)
 	defer server.Close()
-	feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT, 2: "eth/0xunknown"}, server.URL, "eth/")
+	feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT, 2: "eth/0xunknown"}, server.URL, "eth/", ResolvedGatewayAuth{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +226,7 @@ func TestResolvedRejectsBadResponses(t *testing.T) {
 				fmt.Fprint(w, tt.body)
 			}))
 			defer server.Close()
-			feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT}, server.URL, "eth/")
+			feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT}, server.URL, "eth/", ResolvedGatewayAuth{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -250,7 +250,7 @@ func TestResolvedLive(t *testing.T) {
 		1: "eth/" + testResolvedUSDT,
 		2: "bnb",
 		3: "eth/0x000000000000000000000000000000000000dead", // unpriced: must be omitted
-	}, baseURL, "eth/")
+	}, baseURL, "eth/", ResolvedGatewayAuth{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestResolvedSplitsLargeBatches(t *testing.T) {
 		mapping[uint16(i)] = fmt.Sprintf("eth/0x%040x", i)
 		tokenIDs = append(tokenIDs, uint16(i))
 	}
-	feed, err := NewResolvedPriceFeed(mapping, server.URL, "eth/")
+	feed, err := NewResolvedPriceFeed(mapping, server.URL, "eth/", ResolvedGatewayAuth{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,5 +311,69 @@ func TestResolvedSplitsLargeBatches(t *testing.T) {
 	}
 	if len(prices) != tokenCount || requests != 2 {
 		t.Fatalf("resolved %d tokens in %d requests, want %d tokens in 2 requests", len(prices), requests, tokenCount)
+	}
+}
+
+func TestResolvedGatewayAuthSignature(t *testing.T) {
+	// Expected value from the gateway doc's reference command:
+	// echo -ne "${appid}${ak}${path}${timestamp}${nonce}" | openssl sha256 -hmac "${sk}"
+	auth := ResolvedGatewayAuth{AppID: "app1", AccessKey: "ak1", SecretKey: "sk1"}
+	got := auth.signature("/api/v1/price/resolved/batch", "1700000000000", "nonce1")
+	want := "c8508d7f0225b837f79ea0ca1159d7b17623e9f9ffda670e655b7c088ba1f38c"
+	if got != want {
+		t.Fatalf("signature = %s, want %s", got, want)
+	}
+}
+
+func TestResolvedGatewayAuthValidate(t *testing.T) {
+	if err := (ResolvedGatewayAuth{}).Validate(); err != nil {
+		t.Fatalf("empty auth rejected: %v", err)
+	}
+	if err := (ResolvedGatewayAuth{AppID: "a", AccessKey: "b"}).Validate(); err == nil {
+		t.Fatal("expected error for partial credentials")
+	}
+}
+
+func TestResolvedBatchSignsRequests(t *testing.T) {
+	auth := ResolvedGatewayAuth{AppID: "app1", AccessKey: "ak1", SecretKey: "sk1"}
+	var nonces []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := r.Header
+		nonce, ts := h.Get("x-upexgw-nonce"), h.Get("x-upexgw-timestamp")
+		nonces = append(nonces, nonce)
+		if h.Get("x-upexgw-appid") != "app1" || nonce == "" || ts == "" {
+			t.Errorf("missing gateway headers: %v", h)
+		}
+		// The base URL carries a prefix; the signed path must include it.
+		if r.URL.Path != "/gw"+resolvedBatchPricePath {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		if got, want := h.Get("x-upexgw-sign"), auth.signature(r.URL.Path, ts, nonce); got != want {
+			t.Errorf("sign = %s, want %s", got, want)
+		}
+		var req resolvedBatchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("bad request body: %v", err)
+		}
+		resp := resolvedBatchResponse{}
+		for _, item := range req.List {
+			resp.Data = append(resp.Data, resolvedQuote{Chain: item.Chain, Contract: item.Contract, Price: "1"})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	feed, err := NewResolvedPriceFeed(map[uint16]string{1: "eth/" + testResolvedUSDT}, server.URL+"/gw/", "eth/", auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := feed.GetBatchTokenPrices(context.Background(), []uint16{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(nonces) != 2 || nonces[0] == nonces[1] {
+		t.Fatalf("expected a fresh nonce per request, got %v", nonces)
 	}
 }

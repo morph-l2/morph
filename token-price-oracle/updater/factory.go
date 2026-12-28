@@ -151,7 +151,12 @@ func createSinglePriceFeed(feedType config.PriceFeedType, cfg *config.Config) (c
 		if !exists || len(mapping) == 0 {
 			return nil, "", fmt.Errorf("resolved price feed requires token mapping, please configure --token-mapping-resolved")
 		}
-		feed, err := client.NewResolvedPriceFeed(mapping, cfg.ResolvedPriceAPIBaseURL, cfg.ResolvedPriceETHAsset)
+		auth := client.ResolvedGatewayAuth{
+			AppID:     cfg.ResolvedPriceGatewayAppID,
+			AccessKey: cfg.ResolvedPriceGatewayAccessKey,
+			SecretKey: cfg.ResolvedPriceGatewaySecretKey,
+		}
+		feed, err := client.NewResolvedPriceFeed(mapping, cfg.ResolvedPriceAPIBaseURL, cfg.ResolvedPriceETHAsset, auth)
 		if err != nil {
 			return nil, "", err
 		}
@@ -159,6 +164,7 @@ func createSinglePriceFeed(feedType config.PriceFeedType, cfg *config.Config) (c
 			"type", "resolved",
 			"base_url", cfg.ResolvedPriceAPIBaseURL,
 			"eth_asset", cfg.ResolvedPriceETHAsset,
+			"gateway_auth", auth.Enabled(),
 			"mapping", mapping)
 		return feed, "resolved", nil
 
