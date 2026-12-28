@@ -28,3 +28,14 @@ morph-rpc = { workspace = true }
 morph-primitives.workspace = true
 futures = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+alloy-eips.workspace = true
+alloy-rlp.workspace = true
+bincode.workspace = true
+morph-evm.workspace = true
+prover-storage-witness.workspace = true
+reth-evm.workspace = true
+sha2.workspace = true
+quote = "1"
+syn = { version = "2", features = ["full"] }
