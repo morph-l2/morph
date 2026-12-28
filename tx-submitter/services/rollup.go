@@ -468,6 +468,10 @@ func (r *Rollup) processSingleTx(acc *Account, txRecord *types.TxRecord) error {
 
 		// Check confirmation depth
 		if status.receipt != nil && currentBlock >= status.receipt.BlockNumber.Uint64()+6 {
+			// Keep earlier headers available in case a shallow reorg rolls back finalization.
+			if method == constants.MethodFinalizeBatch && status.receipt.Status == ethtypes.ReceiptStatusSuccessful {
+				r.cleanupFinalizedBatches(utils.ParseFBatchIndex(rtx.Data()))
+			}
 			// Update fee metrics before removing the transaction
 			if err := r.updateFeeMetrics(rtx, status.receipt, method); err != nil {
 				log.Error("Failed to update fee metrics",
@@ -563,14 +567,25 @@ func (r *Rollup) getTxStatus(tx *ethtypes.Transaction) (*txStatus, error) {
 	return &txStatus{state: txStatusMissing}, nil
 }
 
-// prepareCommitRetry returns true only when the original commit should be retried.
-// Cancel obsolete commits immediately, but wait for the retry threshold on gaps.
-func (r *Rollup) prepareCommitRetry(acc *Account, tx *ethtypes.Transaction, retryDue bool) (bool, error) {
-	last, err := r.Rollup.LastCommittedBatchIndex(nil)
-	if err != nil {
-		return false, fmt.Errorf("get last committed batch index: %w", err)
+// prepareBatchRetry cancels obsolete batches immediately, but waits for the
+// retry threshold on gaps. Non-batch transactions follow the normal timer.
+func (r *Rollup) prepareBatchRetry(acc *Account, tx *ethtypes.Transaction, method string, retryDue bool) (bool, error) {
+	var last *big.Int
+	var index uint64
+	var err error
+	switch {
+	case constants.IsCommitLikeMethod(method):
+		last, err = r.Rollup.LastCommittedBatchIndex(nil)
+		index = utils.ParseParentBatchIndex(tx.Data()) + 1
+	case method == constants.MethodFinalizeBatch:
+		last, err = r.Rollup.LastFinalizedBatchIndex(nil)
+		index = utils.ParseFBatchIndex(tx.Data())
+	default:
+		return retryDue, nil
 	}
-	index := utils.ParseParentBatchIndex(tx.Data()) + 1
+	if err != nil {
+		return false, fmt.Errorf("get last batch index for %s: %w", method, err)
+	}
 	next := last.Uint64() + 1
 	if index == next {
 		return retryDue, nil
@@ -579,21 +594,28 @@ func (r *Rollup) prepareCommitRetry(acc *Account, tx *ethtypes.Transaction, retr
 		if !retryDue {
 			return false, nil
 		}
-		// A parent queued at a higher nonce cannot execute before this child.
+		// Only a lower nonce in the same sequence can fill the gap before us.
 		for _, record := range acc.pendingTxs.GetAll() {
 			other := record.Tx
 			if other.Nonce() >= tx.Nonce() {
 				break // GetAll is ordered by nonce.
 			}
-			if constants.IsCommitLikeMethod(utils.ParseMethod(other, r.abi)) && utils.ParseParentBatchIndex(other.Data())+1 >= next {
+			otherMethod := utils.ParseMethod(other, r.abi)
+			var prior uint64
+			if method == constants.MethodFinalizeBatch && otherMethod == method {
+				prior = utils.ParseFBatchIndex(other.Data())
+			} else if constants.IsCommitLikeMethod(method) && constants.IsCommitLikeMethod(otherMethod) {
+				prior = utils.ParseParentBatchIndex(other.Data()) + 1
+			}
+			if prior >= next && prior < index {
 				return false, nil
 			}
 		}
 	}
 
-	log.Info("Canceling out-of-sequence commit", "batch_index", index, "next_batch", next, "nonce", tx.Nonce())
+	log.Info("Canceling out-of-sequence batch transaction", "method", method, "batch_index", index, "next_batch", next, "nonce", tx.Nonce())
 	if _, err := r.CancelTx(acc, tx); err != nil && !utils.ErrStringMatch(err, core.ErrNonceTooLow) {
-		return false, fmt.Errorf("cancel commit batch transaction failed: %w", err)
+		return false, fmt.Errorf("cancel %s transaction failed: %w", method, err)
 	}
 	// SendTx tracks the cancel, or the nonce was already consumed on chain.
 	return false, acc.pendingTxs.Remove(tx.Hash())
@@ -601,63 +623,13 @@ func (r *Rollup) prepareCommitRetry(acc *Account, tx *ethtypes.Transaction, retr
 
 func (r *Rollup) handlePendingTx(acc *Account, txRecord *types.TxRecord, tx *ethtypes.Transaction, method string) error {
 	timedOut := txRecord.SendTime+uint64(r.cfg.TxTimeout.Seconds()) < uint64(time.Now().Unix())
-	if constants.IsCommitLikeMethod(method) {
-		retry, err := r.prepareCommitRetry(acc, tx, timedOut)
-		if err != nil || !retry {
-			return err
-		}
-	} else if method == constants.MethodFinalizeBatch {
-		batchIndex := utils.ParseFBatchIndex(tx.Data())
-		lastFinalized, err := r.Rollup.LastFinalizedBatchIndex(nil)
-		if err != nil {
-			return fmt.Errorf("get last finalized batch index error: %w", err)
-		}
-
-		if batchIndex <= lastFinalized.Uint64() {
-			log.Info("Batch already finalized by another submitter, trying to cancel transaction",
-				"batch_index", batchIndex,
-				"last_finalized", lastFinalized.Uint64(),
-				"tx_hash", tx.Hash().String())
-
-			cancelTx, err := r.CancelTx(acc, tx)
-			if err != nil {
-				if errors.Is(err, ErrSignBackoff) {
-					return err
-				}
-				log.Error("Failed to cancel finalize batch transaction",
-					"error", err,
-					"tx", tx.Hash().Hex(),
-					"nonce", tx.Nonce(),
-					"gas", tx.Gas(),
-					"gas_tip_cap", tx.GasTipCap().String(),
-					"gas_fee_cap", tx.GasFeeCap().String(),
-					"blob_fee_cap", tx.BlobGasFeeCap().String(),
-					"batch_index", batchIndex,
-					"last_finalized", lastFinalized.Uint64())
-				return fmt.Errorf("cancel finalize batch transaction failed: %w", err)
-			}
-
-			log.Info("Successfully sent cancel transaction for finalize batch",
-				"old_tx", tx.Hash().Hex(),
-				"new_tx", cancelTx.Hash().String(),
-				"nonce", tx.Nonce())
-			if err := acc.pendingTxs.Remove(tx.Hash()); err != nil {
-				log.Error("failed to remove transaction", "hash", tx.Hash().String(), "error", err)
-			}
-			// CancelTx -> SendTx already adds the cancel tx to the pool
-			return nil
-		}
+	retry, err := r.prepareBatchRetry(acc, tx, method, timedOut)
+	if err != nil || !retry {
+		return err
 	}
 
-	if timedOut {
-		log.Info("Transaction timed out",
-			"tx", tx.Hash().Hex(),
-			"nonce", tx.Nonce(),
-			"method", method)
-		return r.replaceTimedOutTx(acc, tx)
-	}
-
-	return nil
+	log.Info("Transaction timed out", "tx", tx.Hash().Hex(), "nonce", tx.Nonce(), "method", method)
+	return r.replaceTimedOutTx(acc, tx)
 }
 
 func (r *Rollup) replaceTimedOutTx(acc *Account, tx *ethtypes.Transaction) error {
@@ -710,12 +682,10 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 		"nonce", tx.Nonce(),
 		"query_times", txRecord.QueryTimes)
 
-	if constants.IsCommitLikeMethod(method) {
-		retry, err := r.prepareCommitRetry(acc, tx, true)
-		if err != nil || !retry {
-			acc.pendingTxs.ResetQueryTimes(tx.Hash())
-			return err
-		}
+	retry, err := r.prepareBatchRetry(acc, tx, method, true)
+	if err != nil || !retry {
+		acc.pendingTxs.ResetQueryTimes(tx.Hash())
+		return err
 	}
 	replacedTx, err := r.ReSubmitTx(acc, true, tx)
 	if err != nil {
@@ -877,26 +847,28 @@ func (r *Rollup) handleConfirmedTx(acc *Account, txRecord *types.TxRecord, tx *e
 			log.Info("Successfully committed batch", "method", method, "batch_index", batchIndex, "tx_hash", tx.Hash().String(), "block_number", status.receipt.BlockNumber.Uint64(), "gas_used", status.receipt.GasUsed, "confirm", confirmations)
 		} else if method == constants.MethodFinalizeBatch {
 			batchIndex := utils.ParseFBatchIndex(tx.Data())
-			if batchIndex > 0 {
-				if r.cfg.SealBatch {
-					// Range-based cleanup: the finalize target can jump past batches
-					// finalized by other submitters, which this node never deletes.
-					// Deleting only batchIndex-1 would leave those behind and punch a
-					// hole into the persisted indices, crashing the next restart load.
-					if delErr := r.batchCache.DeleteUntil(batchIndex - 1); delErr != nil {
-						r.metrics.IncBatchCleanupFailures()
-						log.Error("failed to delete batches up to index", "batch_index", batchIndex-1, "tx_hash", tx.Hash().String(), "error", delErr)
-					}
-				} else {
-					r.batchCacheLegacy.Delete(batchIndex - 1)
-				}
-			}
 			log.Info("Successfully finalized batch", "batch_index", batchIndex, "tx_hash", tx.Hash().String(), "block_number", status.receipt.BlockNumber.Uint64(), "gas_used", status.receipt.GasUsed, "confirm", confirmations)
 		}
 	}
 
 	acc.pendingTxs.MarkConfirmed(tx.Hash())
 	return nil
+}
+
+func (r *Rollup) cleanupFinalizedBatches(index uint64) {
+	if index == 0 {
+		return
+	}
+	if !r.cfg.SealBatch {
+		r.batchCacheLegacy.Delete(index - 1)
+		return
+	}
+	// Other submitters may have finalized intermediate batches. Remove the whole
+	// prefix so the persisted indices remain contiguous across restarts.
+	if err := r.batchCache.DeleteUntil(index - 1); err != nil {
+		r.metrics.IncBatchCleanupFailures()
+		log.Error("failed to delete batches up to index", "batch_index", index-1, "error", err)
+	}
 }
 
 func (r *Rollup) finalize() error {
