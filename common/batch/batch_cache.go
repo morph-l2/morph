@@ -2183,8 +2183,10 @@ func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 	if err != nil {
 		return err
 	}
-	if endBlockNum < bc.currentBlockNumber {
-		return fmt.Errorf("has reorg, should check block status current %v, now %v", bc.currentBlockNumber, endBlockNum)
+	// A failed attempt may have staged a block without packing it.
+	currentBlockNum := bc.lastPackedBlockHeight
+	if endBlockNum < currentBlockNum {
+		return fmt.Errorf("has reorg, should check block status current %v, now %v", currentBlockNum, endBlockNum)
 	}
 	startBlockNum := uint64(0)
 	if bc.parentBatchHeader == nil {
@@ -2210,7 +2212,6 @@ func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 			return err
 		}
 	}
-	currentBlockNum := bc.currentBlockNumber
 	if currentBlockNum < startBlockNum {
 		log.Error("invalid block number", "currentBlockNum", currentBlockNum, "startBlockNum", startBlockNum)
 		return fmt.Errorf("invalid block number")

@@ -1034,15 +1034,6 @@ func (r *Rollup) finalize() error {
 	err = r.SendTx(acc, signedTx)
 	if err != nil {
 		log.Error("send finalize tx to mempool", "error", err.Error())
-		if utils.ErrStringMatch(err, core.ErrNonceTooLow) {
-			// adjust nonce
-			n1, _, err := utils.ParseNonce(err.Error())
-			if err != nil {
-				return fmt.Errorf("parse nonce err: %w", err)
-			}
-			acc.pendingTxs.SetNonce(n1 - 1)
-			log.Info("update pnonce", "nonce", n1-1)
-		}
 		return fmt.Errorf("send tx error:%v", err.Error())
 	} else {
 		log.Info("finalize tx sent")

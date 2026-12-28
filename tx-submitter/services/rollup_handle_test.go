@@ -120,6 +120,35 @@ func setupFinalizeRetry(t *testing.T, priorPending bool) (*Rollup, *mock.L1Clien
 	return r, r.L1Client.(*mock.L1ClientWrapper), rc
 }
 
+type finalizeNonceClient struct {
+	iface.Client
+	nonce uint64
+}
+
+func (c *finalizeNonceClient) PendingNonceAt(context.Context, common.Address) (uint64, error) {
+	return c.nonce, nil
+}
+
+func TestFinalizeRetryIgnoresNonceInErrorText(t *testing.T) {
+	r, l1, rc := setupFinalizeRetry(t, true)
+	rc.SetLastFinalizedBatchIndex(big.NewInt(11))
+	r.batchCacheLegacy.Set(13, &eth.RPCRollupBatch{ParentBatchHeader: headerWithBatchIndex(12)})
+	pool := r.finalizeAcc.pendingTxs
+	previousNonce := pool.GetNonce()
+
+	// A provider may include an error code before the actual nonce values.
+	l1.SendTxErr = errors.New("-32000: nonce too low: next nonce 14, tx nonce 2")
+	require.ErrorContains(t, r.finalize(), l1.SendTxErr.Error())
+	require.Equal(t, previousNonce, pool.GetNonce())
+	require.False(t, pool.ExistedFinalizeIndex(12))
+
+	l1.SendTxErr = nil
+	r.L1Client = &finalizeNonceClient{Client: l1, nonce: 15}
+	require.NoError(t, r.finalize())
+	require.True(t, pool.ExistedFinalizeIndex(12))
+	require.Equal(t, uint64(15), pool.GetNonce())
+}
+
 func TestFinalizeRetryAfterRollback(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
