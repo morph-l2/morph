@@ -1,12 +1,14 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -717,8 +719,8 @@ func (r *Rollup) handleDiscardedTx(acc *Account, txRecord *types.TxRecord, tx *e
 	}
 	replacedTx, err := r.ReSubmitTx(acc, true, tx)
 	if err != nil {
-		// A failed simulation is not a nonce rejection or a failed broadcast.
-		if errors.Is(err, errCommitGasEstimate) {
+		// Neither a failed rebuild nor a failed simulation is a broadcast rejection.
+		if errors.Is(err, errCommitRebuild) || errors.Is(err, errCommitGasEstimate) {
 			acc.pendingTxs.ResetQueryTimes(tx.Hash())
 			return fmt.Errorf("resend discarded tx deferred: %w", err)
 		}
@@ -1220,7 +1222,10 @@ func (r *Rollup) packCommit(batch *eth.RPCRollupBatch, useCommitState bool) ([]b
 	return data, hashes, err
 }
 
-var errCommitGasEstimate = errors.New("estimate commit gas")
+var (
+	errCommitRebuild     = errors.New("rebuild commit")
+	errCommitGasEstimate = errors.New("estimate commit gas")
+)
 
 // A reorg or upgrade can turn a cheap overwrite into a cold ring write.
 // Estimate each commit with its actual selector and fees, then buffer once.
@@ -1320,7 +1325,7 @@ func (r *Rollup) validateStoredBlobAgainstSealedHeader(stored [32]byte, batchInd
 	return nil
 }
 
-// tryRebuildRollupCommitTx aligns an in-flight commit-like tx with L1 blob-hash state:
+// tryRebuildRollupCommitTx aligns an in-flight commit with the cached batch and L1 blob-hash state:
 //   - stored blob versioned hash set  -> must use commitState (no blob), upgrading commitBatch / blob txs
 //   - stored hash cleared              -> must use commitBatch (+ blob sidecar when present), downgrading stale commitState
 //
@@ -1341,15 +1346,10 @@ func (r *Rollup) tryRebuildRollupCommitTx(
 		return nil, err
 	}
 	useCommitState := stored != ([32]byte{})
-	if useCommitState && method == constants.MethodCommitState && tx.Type() == ethtypes.DynamicFeeTxType {
-		return nil, nil
-	}
-	// A blob commitBatch recovered from the journal has lost its sidecar
-	// (the JSON decoder does not restore it), so it cannot be resent as is
-	// and must be rebuilt from the batch cache.
-	missingSidecar := tx.Type() == ethtypes.BlobTxType && tx.BlobTxSidecar() == nil
-	if !useCommitState && method == constants.MethodCommitBatch && !missingSidecar {
-		return nil, nil
+	// Journal recovery drops blob sidecars, so those transactions must be rebuilt.
+	canReuse := useCommitState && method == constants.MethodCommitState && tx.Type() == ethtypes.DynamicFeeTxType
+	if !useCommitState && method == constants.MethodCommitBatch {
+		canReuse = tx.Type() == ethtypes.DynamicFeeTxType || (tx.Type() == ethtypes.BlobTxType && tx.BlobTxSidecar() != nil)
 	}
 
 	var rpcRollupBatch *eth.RPCRollupBatch
@@ -1360,14 +1360,25 @@ func (r *Rollup) tryRebuildRollupCommitTx(
 		rpcRollupBatch, exist = r.batchCacheLegacy.Get(batchIndex)
 	}
 	if err != nil || !exist || rpcRollupBatch == nil {
+		if canReuse {
+			return nil, nil // ReSubmitTx still estimates the original payload before signing.
+		}
 		return nil, fmt.Errorf("cannot rebuild rollup commit tx: batch %d not in cache (err=%v)", batchIndex, err)
-	}
-	if !useCommitState && head == nil {
-		return nil, fmt.Errorf("cannot rebuild commitBatch: nil L1 head")
 	}
 	calldata, hashes, err := r.packCommit(rpcRollupBatch, useCommitState)
 	if err != nil {
 		return nil, err
+	}
+	// A recommitted parent can change the header and roots without changing the index.
+	if canReuse && bytes.Equal(calldata, tx.Data()) && slices.Equal(hashes, tx.BlobHashes()) {
+		return nil, nil
+	}
+	// ParseParentBatchIndex also returns zero for a truncated header.
+	if len(rpcRollupBatch.ParentBatchHeader) < 9 || utils.ParseParentBatchIndex(calldata)+1 != batchIndex {
+		return nil, fmt.Errorf("cached commit does not target batch %d", batchIndex)
+	}
+	if !useCommitState && head == nil {
+		return nil, fmt.Errorf("cannot rebuild commitBatch: nil L1 head")
 	}
 	gas, err := r.estimateCommitGas(from, r.rollupAddr, calldata, gasFeeCap, tip, hashes, blobFeeCap)
 	if err != nil {
@@ -1718,7 +1729,7 @@ func (r *Rollup) ReSubmitTx(acc *Account, resend bool, tx *ethtypes.Transaction)
 	if batchIndex != 0 {
 		newTx, err = r.tryRebuildRollupCommitTx(acc.WalletAddr(), tx, batchIndex, tip, gasFeeCap, blobFeeCap, head)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", errCommitRebuild, err)
 		}
 	}
 	if newTx == nil {

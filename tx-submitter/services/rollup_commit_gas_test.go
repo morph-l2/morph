@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math/big"
@@ -104,6 +105,101 @@ func TestResubmitEstimatesFinalCommit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCommitRetryUsesUpdatedBatchAtSameIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    bool
+		missing  bool
+		blobOnly bool
+	}{
+		{"pending commitBatch", false, false, false},
+		{"missing commitBatch", false, true, false},
+		{"pending commitState", true, false, false},
+		{"missing commitState", true, true, false},
+		{"only blob changed", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, l1, _, rollup := setupTestRollup(t)
+			rollup.SetLastCommittedBatchIndex(big.NewInt(6))
+			hash := cacheBlobBatch(t, r, 7, 0)
+			cached, ok := r.batchCacheLegacy.Get(7)
+			require.True(t, ok)
+			cached.ParentBatchHeader = append(cached.ParentBatchHeader, make([]byte, 248)...)
+			if tc.state {
+				rollup.SetStoredBlobHash(hash)
+			}
+			require.NoError(t, r.rollup())
+			acc := r.rollupAcc
+			record := acc.pendingTxs.GetAll()[0]
+			old := record.Tx
+
+			updated := *cached
+			if tc.blobOnly {
+				sidecar, err := batch.MakeBlobTxSidecar([]byte{1}, 1)
+				require.NoError(t, err)
+				updated.Sidecar = *sidecar
+			} else {
+				updated.ParentBatchHeader = bytes.Clone(cached.ParentBatchHeader)
+				updated.ParentBatchHeader[152] = 1 // Last byte of the parent's post-state root.
+				updated.PrevStateRoot[31] = 1
+			}
+			r.batchCacheLegacy.Set(7, &updated)
+			data, hashes, err := r.packCommit(&updated, tc.state)
+			require.NoError(t, err)
+			client := &commitGasClient{Client: l1, estimate: 500_000, lastCommitted: big.NewInt(6)}
+			r.L1Client = client
+			l1.ClearReceipts()
+			l1.MockReorg = tc.missing
+			record.SendTime = 1
+			record.QueryTimes = 4
+			require.NoError(t, r.processSingleTx(acc, record))
+
+			require.Len(t, client.calls, 1)
+			require.Equal(t, data, client.calls[0].Data)
+			require.Equal(t, hashes, client.calls[0].BlobHashes)
+			require.Equal(t, 1, acc.pendingTxs.Len())
+			tx := acc.pendingTxs.GetAll()[0].Tx
+			require.NotEqual(t, old.Hash(), tx.Hash())
+			require.Equal(t, old.Nonce(), tx.Nonce())
+			require.Equal(t, old.Type(), tx.Type())
+			require.Equal(t, data, tx.Data())
+			require.Equal(t, hashes, tx.BlobHashes())
+			if !tc.state {
+				require.Equal(t, hashes, tx.BlobTxSidecar().BlobHashes())
+			}
+		})
+	}
+}
+
+func TestDiscardedCommitWithInvalidOrMissingCache(t *testing.T) {
+	r, _, l2, rollup := setupTestRollup(t)
+	hash := cacheBlobBatch(t, r, 1, 0)
+	require.NoError(t, r.rollup())
+	acc := r.rollupAcc
+	record := acc.pendingTxs.GetAll()[0]
+	tx := record.Tx
+	for _, header := range [][]byte{nil, headerWithBatchIndex(1)} {
+		r.batchCacheLegacy.Set(1, &eth.RPCRollupBatch{ParentBatchHeader: header})
+		require.ErrorContains(t, r.handleDiscardedTx(acc, record, tx, "commitBatch"), "does not target batch 1")
+		require.Same(t, record, acc.pendingTxs.GetTxRecord(tx.Hash()))
+	}
+	r.batchCacheLegacy.Delete(1)
+	l2.RollupBatchErr = errors.New("L2 unavailable")
+
+	// A required method switch cannot be reconstructed. Do not send a transfer.
+	rollup.SetStoredBlobHash(hash)
+	record.QueryTimes = 5
+	require.ErrorIs(t, r.handleDiscardedTx(acc, record, tx, "commitBatch"), errCommitRebuild)
+	require.Zero(t, record.QueryTimes)
+	require.Same(t, record, acc.pendingTxs.GetTxRecord(tx.Hash()))
+
+	// When the original method and sidecar are valid, a cache miss need not block retry.
+	rollup.SetStoredBlobHash(common.Hash{})
+	require.NoError(t, r.handleDiscardedTx(acc, record, tx, "commitBatch"))
+	require.Equal(t, 1, acc.pendingTxs.Len())
+	require.Equal(t, tx.Hash(), acc.pendingTxs.GetAll()[0].Tx.Hash())
 }
 
 func TestRebuildEstimatesWithJournalAccount(t *testing.T) {
