@@ -14,9 +14,11 @@ fails without an execution revert. `TX_SUBMITTER_ROLLUP_TX_GAS_BASE` defaults
 to 900,000 and lower values are raised to that minimum to cover batch ring
 growth. The per-L1-message cost and gas buffer are applied on top.
 Commit retries always require a fresh estimate, even when the fallback is enabled.
-If a missing commit reverts in simulation because a parent was rolled back,
-the submitter can reuse its nonce for the next required batch. It waits if
-that batch or another uncommitted batch with a lower nonce is already in flight.
+The rollup loop submits `lastCommittedBatchIndex + 1` unless it is already
+tracked. After a parent rollback, a timed-out pending commit or a commit
+missing for five lookups waits for earlier uncommitted transactions at lower
+nonces. Otherwise the submitter cancels the child at its original nonce so
+the next required batch can execute.
 
 ### commands useful for debugging
 ```bash
