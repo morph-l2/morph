@@ -26,8 +26,10 @@ type L2Client struct {
 	gasTipCap    *big.Int // Max gas tip cap (nil means no cap)
 }
 
-// NewL2Client creates new L2 client
-func NewL2Client(rpcURL string, cfg *config.Config) (*L2Client, error) {
+// NewL2Client creates new L2 client.
+// err is a named result so the defer still closes the connection when an
+// inner := shadows err.
+func NewL2Client(rpcURL string, cfg *config.Config) (_ *L2Client, err error) {
 	client, err := ethclient.Dial(rpcURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial L2 RPC: %w", err)
