@@ -121,12 +121,18 @@ func (cks *BatchData) TxsPayloadV2() []byte {
 
 func (cks *BatchData) BlockNum() uint16 { return cks.blockNum }
 
+// Zstd can expand incompressible input. ZSTD_COMPRESSBOUND(n) is at most
+// n + n/256 + 64; near the limit, measure the actual frame used for sealing.
+func fitsZstdBound(size, limit int) bool {
+	return size+size/256+64 <= limit
+}
+
 func (cks *BatchData) EstimateCompressedSizeWithNewPayload(txPayload []byte, maxBlobCount int) (bool, error) {
 	limit := maxBlobCount * blob.MaxBlobBytesSize
-	blobBytes := append(cks.txsPayload, txPayload...)
-	if len(blobBytes) <= limit {
+	if fitsZstdBound(len(cks.txsPayload)+len(txPayload), limit) {
 		return false, nil
 	}
+	blobBytes := append(cks.txsPayload, txPayload...)
 	compressed, err := blob.CompressBatchBytes(blobBytes)
 	if err != nil {
 		return false, err
@@ -134,25 +140,19 @@ func (cks *BatchData) EstimateCompressedSizeWithNewPayload(txPayload []byte, max
 	return len(compressed) > limit, nil
 }
 
-func (cks *BatchData) combinePayloads(newBlockContext, newTxPayload []byte) []byte {
-	totalLength := len(cks.blockContexts) + len(newBlockContext) + len(cks.txsPayload) + len(newTxPayload)
-	combined := make([]byte, totalLength)
-	copy(combined, cks.blockContexts)
-	copy(combined[len(cks.blockContexts):], newBlockContext)
-	copy(combined[len(cks.blockContexts)+len(newBlockContext):], cks.txsPayload)
-	copy(combined[len(cks.blockContexts)+len(newBlockContext)+len(cks.txsPayload):], newTxPayload)
-	return combined
-}
-
 // WillExceedCompressedSizeLimit checks if the size of the combined block contexts
 // and transaction payloads (after compression) exceeds the maximum allowed size.
 func (cks *BatchData) WillExceedCompressedSizeLimit(newBlockContext, newTxPayload []byte, maxBlobCount int) (bool, error) {
 	limit := maxBlobCount * blob.MaxBlobBytesSize
-	// Combine the existing and new block contexts and transaction payloads
-	combinedBytes := cks.combinePayloads(newBlockContext, newTxPayload)
-	if len(combinedBytes) <= limit {
+	size := len(cks.blockContexts) + len(newBlockContext) + len(cks.txsPayload) + len(newTxPayload)
+	if fitsZstdBound(size, limit) {
 		return false, nil
 	}
+	combinedBytes := make([]byte, 0, size)
+	combinedBytes = append(combinedBytes, cks.blockContexts...)
+	combinedBytes = append(combinedBytes, newBlockContext...)
+	combinedBytes = append(combinedBytes, cks.txsPayload...)
+	combinedBytes = append(combinedBytes, newTxPayload...)
 	compressed, err := blob.CompressBatchBytes(combinedBytes)
 	if err != nil {
 		return false, fmt.Errorf("compression failed: %w", err)
