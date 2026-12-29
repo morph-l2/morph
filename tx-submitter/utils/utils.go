@@ -6,8 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"reflect"
-	"regexp"
-	"strconv"
 	"time"
 
 	"morph-l2/bindings/bindings"
@@ -200,30 +198,6 @@ func ParseMethod(tx *types.Transaction, a *abi.ABI) string {
 		return "finalizeBatch"
 	} else {
 		return ""
-	}
-}
-
-func ParseNonce(s string) (uint64, uint64, error) {
-	re := regexp.MustCompile(`\d+`)
-
-	// Find all matches
-	matches := re.FindAllString(s, -1)
-
-	if len(matches) >= 2 {
-		// Convert strings to integers
-		n1, err := strconv.Atoi(matches[0])
-		if err != nil {
-			return 0, 0, fmt.Errorf("convert nonce err: %w", err)
-		}
-
-		n2, err := strconv.Atoi(matches[1])
-		if err != nil {
-			return 0, 0, fmt.Errorf("convert nonce err: %w", err)
-		}
-
-		return uint64(n1), uint64(n2), nil
-	} else {
-		return 0, 0, fmt.Errorf("expect 2 nonce")
 	}
 }
 

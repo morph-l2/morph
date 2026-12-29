@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"github.com/urfave/cli"
+
+	"morph-l2/tx-submitter/constants"
 )
 
 const envVarPrefix = "TX_SUBMITTER_"
@@ -173,8 +175,8 @@ var (
 	// rollup tx gas base
 	RollupTxGasBase = cli.Uint64Flag{
 		Name:   "rollup_tx_gas_base",
-		Usage:  "The base fee for a rollup transaction",
-		Value:  530000,
+		Usage:  "Base gas for rough rollup estimates, floored at 900000 before the gas limit buffer",
+		Value:  constants.MinRollupTxGasBase,
 		EnvVar: prefixEnvVar("ROLLUP_TX_GAS_BASE"),
 	}
 	// rollup tx gas per l1msg
@@ -316,6 +318,12 @@ var (
 		Value:  6,
 		EnvVar: prefixEnvVar("MAX_BLOB_COUNT"),
 	}
+	MaxL1MessagesPerBatchFlag = cli.Uint64Flag{
+		Name:   "max_l1_messages_per_batch",
+		Usage:  "Maximum L1 messages per locally sealed batch (0 disables the configured limit)",
+		Value:  0,
+		EnvVar: prefixEnvVar("MAX_L1_MESSAGES_PER_BATCH"),
+	}
 
 	// batch v2 upgrade time
 	BatchV2UpgradeTimeFlag = cli.Uint64Flag{
@@ -383,6 +391,7 @@ var optionalFlags = []cli.Flag{
 
 	SealBatch,
 	MaxBlobCountFlag,
+	MaxL1MessagesPerBatchFlag,
 	BatchV2UpgradeTimeFlag,
 }
 

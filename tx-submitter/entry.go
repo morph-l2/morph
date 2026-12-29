@@ -66,6 +66,7 @@ func Main() func(ctx *cli.Context) error {
 			"submitter_addr", cfg.SubmitterAddress,
 			"batch_block_interval", cfg.BatchBlockInterval,
 			"batch_timeout", cfg.BatchTimeout,
+			"max_l1_messages_per_batch", cfg.MaxL1MessagesPerBatch,
 			"fee_limit", cfg.TxFeeLimit,
 			"finalize_enable", cfg.Finalize,
 			"rollup_interval", cfg.RollupInterval.String(),
@@ -125,6 +126,10 @@ func Main() func(ctx *cli.Context) error {
 			return err
 		}
 		log.Root().SetHandler(log.LvlFilterHandler(logLevel, logHandler))
+		if !cfg.SealBatch && cfg.MaxL1MessagesPerBatch > 0 {
+			log.Warn("max_l1_messages_per_batch is ignored when seal_batch is disabled",
+				"max_l1_messages_per_batch", cfg.MaxL1MessagesPerBatch)
+		}
 
 		// Connect to L1 and L2 providers. Perform these last since they are the
 		// most expensive.

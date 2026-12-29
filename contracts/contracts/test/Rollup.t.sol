@@ -1343,13 +1343,7 @@ contract RollupCommitStateTest is L1MessageBaseTest {
 
     /// @dev Mutual exclusion: (1) commitBatch reverts when stored blob hash exists; (2) commitState reverts when no stored hash (see test_commitState_reverts_when_no_stored_blob_hash).
     function test_commitState_commitBatch_mutual_exclusion() public {
-        bytes memory batchHeader0 = _genesisBatchHeader();
-        hevm.prank(multisig);
-        rollup.importGenesisBatch(batchHeader0);
-
-        // When there IS stored blob hash for batch 1, commitBatch must revert
-        _setLegacyStoredBlobHash(1, 1);
-        batchDataInput = IRollup.BatchDataInput(0, batchHeader0, 1, 0, stateRoot, stateRoot, bytes32(uint256(4)));
+        _setupCommitStatePrecondition();
         hevm.prank(alice);
         hevm.expectRevert("commitBatch requires no stored blob hash");
         rollup.commitBatch(batchDataInput);
@@ -1560,13 +1554,14 @@ contract RollupCommitStateTest is L1MessageBaseTest {
         input.version = 1;
         _expectBothRecommitsToFail(input, "recommit must keep batch version");
 
-        // Even the highest uint64 block number must not overlap the count or the version.
-        (, , uint256 lastBlock, ) = rollup.batchDataStore(2);
-        assertEq(lastBlock, type(uint64).max);
         input.version = 2;
         hevm.prank(alice);
         rollup.commitState(input);
         assertEq(rollup.committedBatches(2), keccak256(header));
+
+        // Reverted ring entries are hidden. Check the full height once the batch is visible again.
+        (, , uint256 lastBlock, ) = rollup.batchDataStore(2);
+        assertEq(lastBlock, type(uint64).max);
     }
 
     function test_recommit_v0_and_zero_messages_are_not_missing_metadata() public {
@@ -1642,6 +1637,7 @@ contract RollupCommitStateTest is L1MessageBaseTest {
     }
 
     function test_revertBatch_recovers_legacy_metadata_from_authenticated_header() public {
+        _useLegacyBatchStorage();
         _enqueueMessages(2);
         IRollup.BatchDataInput memory input = _batchInput(1, _commitFirstBatch(), 200, ROOT_BATCH_1, ROOT_BATCH_2);
         input.numL1Messages = 1;
@@ -1660,6 +1656,7 @@ contract RollupCommitStateTest is L1MessageBaseTest {
     }
 
     function test_revertBatch_requires_each_legacy_header_before_erasing_its_hash() public {
+        _useLegacyBatchStorage();
         bytes memory header1 = _commitFirstBatch();
         IRollup.BatchDataInput memory second = _batchInput(1, header1, 200, ROOT_BATCH_1, ROOT_BATCH_2);
         _enqueueMessages(1);
@@ -1686,6 +1683,7 @@ contract RollupCommitStateTest is L1MessageBaseTest {
     }
 
     function test_already_reverted_legacy_batch_needs_proof_and_keeps_height() public {
+        _useLegacyBatchStorage();
         IRollup.BatchDataInput memory input = _batchInput(1, _commitFirstBatch(), 200, ROOT_BATCH_1, ROOT_BATCH_2);
         _setLegacyStoredBlobHash(2, 200);
         hevm.prank(alice);
@@ -1782,6 +1780,7 @@ contract RollupCommitStateTest is L1MessageBaseTest {
     }
 
     function test_revertBatch_recovers_legacy_v2_metadata_from_authenticated_header() public {
+        _useLegacyBatchStorage();
         _enqueueMessages(2);
         IRollup.BatchDataInput memory input = _batchInput(2, _commitFirstBatch(), 200, ROOT_BATCH_1, ROOT_BATCH_2);
         input.numL1Messages = 1;
@@ -1839,6 +1838,8 @@ contract RollupSubmitterUpgradeTest is L1MessageBaseTest {
     function test_initialize4IsAtomicThroughProxyAdminAndRunsOnce() public {
         uint256 expectedCutoverBatchIndex = 7;
         Rollup nextImplementation = new Rollup(layer2ChainID);
+        // A deployment that has not gone through the Submitter cutover predates the batch ring too.
+        hevm.store(address(rollup), bytes32(BATCH_RING_STATE_SLOT), bytes32(0));
         bytes32 batchDataBase = keccak256(abi.encode(uint256(0), BATCH_DATA_STORE_SLOT));
         bytes32 legacyOwnerSlot = bytes32(uint256(batchDataBase) + 3);
         bytes32 legacyValue = bytes32(uint256(0xAABBCC));

@@ -33,7 +33,7 @@ func TestRollupWithProof(t *testing.T) {
 	}
 	testDB := openTestKV(t)
 
-	cache := NewBatchCache(nil, nil, 2, globalBlockIntervalForTest, globalBatchTimeoutForTest, l1Client, &SingleL2Client{C: l2Client}, rollupContract, l2Gov, testDB)
+	cache := NewBatchCache(nil, nil, 2, 0, globalBlockIntervalForTest, globalBatchTimeoutForTest, l1Client, &SingleL2Client{C: l2Client}, rollupContract, l2Gov, testDB)
 	err := cache.InitFromRollupByRange()
 	require.NoError(t, err)
 

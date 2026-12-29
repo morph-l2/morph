@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/urfave/cli"
@@ -110,6 +111,8 @@ type Config struct {
 	SealBatch bool
 	// max blob count per batch
 	MaxBlobCount int
+	// Maximum L1 messages per locally sealed batch (0 disables the configured limit).
+	MaxL1MessagesPerBatch uint64
 	// unix timestamp at which V2 multi-blob batch format is activated (0 = disabled)
 	BatchV2UpgradeTime uint64
 }
@@ -178,15 +181,18 @@ func NewConfig(ctx *cli.Context) (Config, error) {
 		// BlockNotIncreasedThreshold
 		BlockNotIncreasedThreshold: ctx.GlobalInt64(flags.BlockNotIncreasedThreshold.Name),
 		// SealBatch
-		SealBatch: ctx.GlobalBool(flags.SealBatch.Name),
-		// MaxBlobCount
-		MaxBlobCount: ctx.GlobalInt(flags.MaxBlobCountFlag.Name),
+		SealBatch:             ctx.GlobalBool(flags.SealBatch.Name),
+		MaxBlobCount:          ctx.GlobalInt(flags.MaxBlobCountFlag.Name),
+		MaxL1MessagesPerBatch: ctx.GlobalUint64(flags.MaxL1MessagesPerBatchFlag.Name),
 		// BatchV2UpgradeTime
 		BatchV2UpgradeTime: ctx.GlobalUint64(flags.BatchV2UpgradeTimeFlag.Name),
 	}
 
 	if err := validateBatchSealingConfig(cfg.BatchBlockInterval, cfg.BatchTimeout); err != nil {
 		return Config{}, err
+	}
+	if cfg.MaxL1MessagesPerBatch > math.MaxUint16 {
+		return Config{}, fmt.Errorf("max_l1_messages_per_batch must not exceed %d, got %d", math.MaxUint16, cfg.MaxL1MessagesPerBatch)
 	}
 
 	return cfg, nil

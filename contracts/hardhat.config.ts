@@ -143,7 +143,17 @@ module.exports = {
                 },
             },
         ],
-        // compileUsingRemoteVersion: 'v0.8.23+commit.69122e07',
+        // Keep the deployable Rollup below EIP-170 without changing other artifacts.
+        overrides: {
+            'contracts/l1/rollup/Rollup.sol': {
+                version: '0.8.24',
+                settings: {
+                    metadata: { bytecodeHash: 'none' },
+                    optimizer: { enabled: true, runs: 200 },
+                    evmVersion: 'cancun',
+                },
+            },
+        },
     },
     // gasReporter: {
     //     enabled: true,

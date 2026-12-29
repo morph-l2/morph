@@ -11,10 +11,12 @@ import (
 	"github.com/morph-l2/go-ethereum/core"
 	ethtypes "github.com/morph-l2/go-ethereum/core/types"
 	"github.com/morph-l2/go-ethereum/crypto"
+	"github.com/morph-l2/go-ethereum/eth"
 	"github.com/stretchr/testify/require"
 
 	"morph-l2/bindings/bindings"
 	"morph-l2/common/batch"
+	"morph-l2/tx-submitter/db"
 	"morph-l2/tx-submitter/iface"
 	"morph-l2/tx-submitter/metrics"
 	"morph-l2/tx-submitter/mock"
@@ -98,6 +100,213 @@ func setupTestRollup(t *testing.T) (*Rollup, *mock.L1ClientWrapper, *mock.L2Clie
 	rollup.reorgDetector = mockReorgDetector
 
 	return rollup, l1Mock, l2Mock, mockRollup
+}
+
+func setupFinalizeRetry(t *testing.T, priorPending bool) (*Rollup, *mock.L1ClientWrapper, *mock.MockRollup) {
+	t.Helper()
+	r := setupSplitRollup(t)
+	rc := r.Rollup.(*mock.MockRollup)
+	rc.SetLastCommittedBatchIndex(big.NewInt(12))
+	rc.SetBatchExists(true)
+	r.batchCacheLegacy.Set(11, &eth.RPCRollupBatch{ParentBatchHeader: headerWithBatchIndex(10)})
+	r.batchCacheLegacy.Set(12, &eth.RPCRollupBatch{ParentBatchHeader: headerWithBatchIndex(11)})
+	if priorPending {
+		rc.SetLastFinalizedBatchIndex(big.NewInt(9))
+		require.NoError(t, r.finalize())
+	}
+	rc.SetLastFinalizedBatchIndex(big.NewInt(10))
+	require.NoError(t, r.finalize())
+	require.True(t, r.finalizeAcc.pendingTxs.ExistedFinalizeIndex(11))
+	return r, r.L1Client.(*mock.L1ClientWrapper), rc
+}
+
+type finalizeNonceClient struct {
+	iface.Client
+	nonce uint64
+}
+
+func (c *finalizeNonceClient) PendingNonceAt(context.Context, common.Address) (uint64, error) {
+	return c.nonce, nil
+}
+
+func TestFinalizeRetryIgnoresNonceInErrorText(t *testing.T) {
+	r, l1, rc := setupFinalizeRetry(t, true)
+	rc.SetLastFinalizedBatchIndex(big.NewInt(11))
+	r.batchCacheLegacy.Set(13, &eth.RPCRollupBatch{ParentBatchHeader: headerWithBatchIndex(12)})
+	pool := r.finalizeAcc.pendingTxs
+	previousNonce := pool.GetNonce()
+
+	// A provider may include an error code before the actual nonce values.
+	l1.SendTxErr = errors.New("-32000: nonce too low: next nonce 14, tx nonce 2")
+	require.ErrorContains(t, r.finalize(), l1.SendTxErr.Error())
+	require.Equal(t, previousNonce, pool.GetNonce())
+	require.False(t, pool.ExistedFinalizeIndex(12))
+
+	l1.SendTxErr = nil
+	r.L1Client = &finalizeNonceClient{Client: l1, nonce: 15}
+	require.NoError(t, r.finalize())
+	require.True(t, pool.ExistedFinalizeIndex(12))
+	require.Equal(t, uint64(15), pool.GetNonce())
+}
+
+func TestFinalizeRetryAfterRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		missing      bool
+		priorPending bool
+	}{
+		{"pending with earlier nonce", false, true},
+		{"missing with earlier nonce", true, true},
+		{"pending with later nonce", false, false},
+		{"missing with later nonce", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, l1, rc := setupFinalizeRetry(t, tc.priorPending)
+			acc := r.finalizeAcc
+			pending := acc.pendingTxs.GetAll()
+			child := pending[len(pending)-1]
+			rc.SetLastFinalizedBatchIndex(big.NewInt(9))
+			l1.ClearReceipts()
+			l1.MockReorg = tc.missing
+			require.NoError(t, r.handleReorg(2))
+			require.NoError(t, r.processSingleTx(acc, child))
+			require.Same(t, child, acc.pendingTxs.GetTxRecord(child.Tx.Hash()))
+
+			// Finalize(10) may already be queued behind finalize(11) before timeout.
+			require.NoError(t, r.finalize())
+			require.True(t, acc.pendingTxs.ExistedFinalizeIndex(10))
+			child.SendTime = 1
+			child.QueryTimes = 4
+			require.NoError(t, r.processSingleTx(acc, child))
+			require.Zero(t, r.rollupAcc.pendingTxs.Len())
+			require.Equal(t, 2, acc.pendingTxs.Len())
+			if tc.priorPending {
+				require.Same(t, child, acc.pendingTxs.GetTxRecord(child.Tx.Hash()))
+				return
+			}
+			require.False(t, acc.pendingTxs.ExistedFinalizeIndex(11))
+			cancel := acc.pendingTxs.GetAll()[0].Tx
+			require.Equal(t, child.Tx.Nonce(), cancel.Nonce())
+			require.Empty(t, cancel.Data())
+			rc.SetLastFinalizedBatchIndex(big.NewInt(10))
+			require.NoError(t, r.finalize())
+			require.True(t, acc.pendingTxs.ExistedFinalizeIndex(11))
+		})
+	}
+}
+
+type finalizeRetrySigner struct {
+	ethtypes.Signer
+	signed []*ethtypes.Transaction
+}
+
+func (s *finalizeRetrySigner) Hash(tx *ethtypes.Transaction) common.Hash {
+	s.signed = append(s.signed, tx)
+	return s.Signer.Hash(tx)
+}
+
+func TestObsoleteFinalizeCancelsOnce(t *testing.T) {
+	for _, state := range []string{"pending", "missing"} {
+		t.Run(state, func(t *testing.T) {
+			r, l1, rc := setupFinalizeRetry(t, false)
+			acc := r.finalizeAcc
+			record := acc.pendingTxs.GetAll()[0]
+			signer := &finalizeRetrySigner{Signer: acc.signer}
+			acc.signer = signer
+			rc.SetLastFinalizedBatchIndex(big.NewInt(11))
+			l1.ClearReceipts()
+			l1.MockReorg = state == "missing"
+			l1.SendTxErr = errors.New("replacement transaction underpriced")
+			if l1.MockReorg {
+				for i := 0; i < 4; i++ {
+					require.NoError(t, r.processSingleTx(acc, record))
+				}
+				require.Empty(t, signer.signed)
+			}
+			require.ErrorContains(t, r.processSingleTx(acc, record), "underpriced")
+			require.Len(t, signer.signed, 1)
+			require.Empty(t, signer.signed[0].Data())
+			require.Zero(t, record.QueryTimes)
+			require.Same(t, record, acc.pendingTxs.GetTxRecord(record.Tx.Hash()))
+			l1.SendTxErr = core.ErrNonceTooLow
+			record.QueryTimes = 4
+			require.NoError(t, r.processSingleTx(acc, record))
+			require.Zero(t, acc.pendingTxs.Len())
+		})
+	}
+}
+
+func TestFinalizeCleanupAfterConfirmations(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		seal, failed, late bool
+	}{
+		{"sealed reorg", true, false, false},
+		{"sealed failed", true, true, false},
+		{"sealed late receipt", true, false, true},
+		{"legacy reorg", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, l1, _ := setupFinalizeRetry(t, false)
+			acc := r.finalizeAcc
+			record := acc.pendingTxs.GetAll()[0]
+			ldb, err := db.New(t.TempDir())
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, ldb.Close()) })
+			r.ldb = ldb
+			r.cfg.SealBatch = tc.seal
+			storage := batch.NewBatchStorage(ldb)
+			if tc.seal {
+				r.batchCache = batch.NewBatchCache(nil, nil, 6, 0, 100, 0, l1,
+					&iface.L2Clients{Clients: r.L2Clients}, r.Rollup, nil, ldb)
+				for i := uint64(9); i <= 11; i++ {
+					header := batch.BatchHeaderBytes(headerWithBatchIndex(i))
+					require.NoError(t, storage.StoreSealedBatchAndHeader(i, &eth.RPCRollupBatch{}, &header))
+				}
+			} else {
+				r.batchCacheLegacy = types.NewBatchCacheLegacy(nil)
+				r.batchCacheLegacy.Set(10, &eth.RPCRollupBatch{})
+				r.batchCacheLegacy.Set(11, &eth.RPCRollupBatch{})
+			}
+			checkCache := func(cleaned bool) {
+				t.Helper()
+				if tc.seal {
+					for i := uint64(9); i <= 11; i++ {
+						_, err := storage.LoadSealedBatchHeader(i)
+						if cleaned && i < 11 {
+							require.ErrorIs(t, err, batch.ErrKeyNotFound)
+						} else {
+							require.NoError(t, err)
+						}
+					}
+				} else {
+					_, ok := r.batchCacheLegacy.Get(10)
+					require.Equal(t, !cleaned, ok)
+					_, ok = r.batchCacheLegacy.Get(11)
+					require.True(t, ok)
+				}
+			}
+			receipt := &ethtypes.Receipt{TxHash: record.Tx.Hash(), BlockNumber: big.NewInt(100), Status: ethtypes.ReceiptStatusSuccessful}
+			if tc.failed {
+				receipt.Status = ethtypes.ReceiptStatusFailed
+			}
+			if !tc.late {
+				l1.AddReceipt(receipt)
+				l1.Block = ethtypes.NewBlockWithHeader(&ethtypes.Header{Number: big.NewInt(105)})
+				require.NoError(t, r.processSingleTx(acc, record))
+				checkCache(false)
+				l1.SimulateReorg()
+				require.NoError(t, r.handleReorg(6))
+				require.NoError(t, r.processSingleTx(acc, record))
+				checkCache(false)
+			}
+			l1.AddReceipt(receipt)
+			l1.Block = ethtypes.NewBlockWithHeader(&ethtypes.Header{Number: big.NewInt(106)})
+			require.NoError(t, r.processSingleTx(acc, record))
+			checkCache(!tc.failed)
+			require.Zero(t, acc.pendingTxs.Len())
+		})
+	}
 }
 
 func TestPreCheckUsesSubmitterActivity(t *testing.T) {

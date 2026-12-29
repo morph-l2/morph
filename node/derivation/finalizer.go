@@ -19,13 +19,12 @@ import (
 //
 // The lookup is intentionally driven by L2 block numbers (not batch
 // indices) so it doesn't depend on Rollup.BatchDataStore being populated
-// for arbitrarily-old batches. The contract clears
-//
-//	delete batchDataStore[_batchIndex - 1];
-//
-// on every finalize, so an older batchIndex returns zero -- but the
-// LATEST committed batch index (queried at the L1 finalized block) is
-// always populated, since at that block its delete has not yet happened.
+// for arbitrarily-old batches. The contract reports batch data only for
+// the batches from lastFinalizedBatchIndex to lastCommittedBatchIndex:
+// the data of an older batch is cleared (legacy mappings) or overwritten
+// by a later batch (batch ring), so an older batchIndex returns zero --
+// but the LATEST committed batch index (queried at the L1 finalized
+// block) is always populated, since at that block it is still in range.
 // Pinning both contract calls to the L1 finalized block makes the read
 // reliable, and from there the math becomes a number comparison against
 // the local safe head.
@@ -45,9 +44,9 @@ func (d *Derivation) finalizerTick() {
 
 	// 2. Pin the rollup queries to the L1 finalized block. At that block,
 	// `lastCommittedBatchIndex` always references a batch whose
-	// `batchDataStore` slot is still populated: the on-chain GC only
-	// deletes `batchIndex - 1` on each finalizeBatch call, so for any
-	// batchIndex >= lastFinalizedBatchIndex@thatBlock the slot is intact
+	// `batchDataStore` is still reported: the contract only drops the
+	// data of batches older than the last finalized one, so for any
+	// batchIndex >= lastFinalizedBatchIndex@thatBlock the data is intact
 	// at that block's state. Using the same `BlockNumber: finHeader.Number`
 	// for both calls is what makes the lookup reliable.
 	callOpts := &bind.CallOpts{

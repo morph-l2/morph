@@ -1,4 +1,4 @@
-use crate::abi::rollup_abi::{CommitBatchCall, Rollup};
+use crate::abi::rollup_abi::{Rollup, RollupCalls};
 use crate::metrics::METRICS;
 use crate::util::read_env_var;
 use crate::util::{self, read_parse_env};
@@ -16,7 +16,7 @@ use std::error::Error;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{Instant, sleep, timeout};
 use transaction::eip2718::TypedTransaction;
 
 #[derive(Serialize)]
@@ -153,7 +153,7 @@ impl ChallengeHandler {
             METRICS.wallet_balance.set(ethers::utils::format_ether(balance).parse().unwrap_or(0.0));
 
             // Step2. detect challenge events from the past 3 days.
-            let batch_index = match detecte_challenge_event(latest, l1_rollup, l1_provider).await {
+            let batch_index = match detect_challenge_event(latest, l1_rollup).await {
                 Some(value) => value,
                 None => {
                     METRICS.detected_batch_index.set(0i64);
@@ -164,15 +164,15 @@ impl ChallengeHandler {
             METRICS.detected_batch_index.set(batch_index as i64);
 
             // Step3. query challenged batch info.
-            let (challenged_rollup_hash, batch_hash) = match query_batch_tx(latest, l1_rollup, batch_index, l1_provider).await {
+            let (commit_tx_hash, parent_hash) = match query_batch_tx(latest, l1_rollup, batch_index).await {
                 Some(value) => value,
                 None => continue,
             };
 
-            let mut batch_info = match batch_inspect(l1_rollup, l1_provider, batch_index, challenged_rollup_hash).await {
+            let mut batch_info = match batch_inspect(latest, l1_rollup, batch_index, commit_tx_hash).await {
                 Some(mut b) => {
                     b.batch_index = batch_index;
-                    b.parent_batch_hash = batch_hash.as_bytes().try_into().unwrap_or_default();
+                    b.parent_batch_hash = parent_hash.into();
                     b
                 }
                 None => continue,
@@ -343,61 +343,63 @@ async fn query_proof(batch_index: u64) -> Option<ProveResult> {
     Some(prove_result)
 }
 
-async fn query_batch_tx(latest: U64, l1_rollup: &RollupType, batch_index: u64, l1_provider: &Provider<Http>) -> Option<(H256, H256)> {
-    let query_period: u64 = read_env_var("HANDLER_L1_LOGS_PERIOD", 7200 * 3);
-
-    let start = if latest > U64::from(query_period) {
-        // Depends on challenge period
-        latest - U64::from(query_period)
-    } else {
-        U64::from(1)
-    };
-
-    let challenged_hash = query_tx_hash(l1_rollup, start, batch_index, l1_provider).await.or_else(|| {
-        log::warn!("challenged_hash is none");
-        None
-    })?;
-
-    let batch_hash: [u8; 32] = l1_rollup.committed_batches(U256::from(batch_index - 1)).await.unwrap_or_default();
-    Some((challenged_hash, H256::from_slice(&batch_hash)))
+async fn committed_hash(latest: U64, l1_rollup: &Rollup<impl Middleware>, index: u64) -> Option<H256> {
+    match l1_rollup.committed_batches(index.into()).block(latest).call().await {
+        Ok(hash) if hash != [0; 32] => Some(hash.into()),
+        Ok(_) => {
+            log::warn!("batch {index} is not committed at L1 block {latest}");
+            None
+        }
+        Err(e) => {
+            log::error!("failed to read committedBatches({index}) at L1 block {latest}: {e:?}");
+            None
+        }
+    }
 }
 
-async fn query_tx_hash(l1_rollup: &RollupType, start: U64, batch_index: u64, l1_provider: &Provider<Http>) -> Option<H256> {
+async fn query_batch_tx(latest: U64, l1_rollup: &Rollup<impl Middleware>, batch_index: u64) -> Option<(H256, H256)> {
+    // Reverting a batch clears its hash but leaves the old successful commit in the logs.
+    // Read both hashes and bound the log search at the same L1 height.
+    let parent_index = batch_index.checked_sub(1)?;
+    let current_hash = committed_hash(latest, l1_rollup, batch_index).await?;
+    let tx_hash = query_tx_hash(latest, l1_rollup, batch_index, current_hash).await?;
+    let parent_hash = committed_hash(latest, l1_rollup, parent_index).await?;
+    Some((tx_hash, parent_hash))
+}
+
+async fn query_tx_hash(latest: U64, l1_rollup: &Rollup<impl Middleware>, batch_index: u64, batch_hash: H256) -> Option<H256> {
+    let query_period: u64 = read_env_var("HANDLER_L1_LOGS_PERIOD", 7200 * 3);
+    let start = latest.as_u64().saturating_sub(query_period).max(1);
+    let index = H256::from_low_u64_be(batch_index);
+    let l1_provider = l1_rollup.client();
     let filter = l1_rollup
         .commit_batch_filter()
         .filter
         .from_block(start)
-        .topic1(U256::from(batch_index))
+        .to_block(latest)
+        .topic1(index)
+        .topic2(batch_hash)
         .address(l1_rollup.address());
-    let logs: Vec<Log> = match l1_provider.get_logs(&filter).await {
+    let mut logs = match l1_provider.get_logs(&filter).await {
         Ok(logs) => logs,
         Err(e) => {
             log::error!("l1_rollup.commit_batch.get_logs error: {:#?}", e);
             return None;
         }
     };
-    if logs.is_empty() {
-        log::error!("no commit_batch log of {:?}, commit_batch logs is empty", batch_index);
-        return None;
-    }
-    for log in logs {
-        if log.topics[1].to_low_u64_be() != batch_index {
+    // A recommit can even reproduce the same hash. Do not rely on RPC response order.
+    logs.sort_by_key(|log| (log.block_number, log.transaction_index, log.log_index));
+    for log in logs.into_iter().rev() {
+        if log.removed == Some(true) || log.topics.get(1) != Some(&index) || log.topics.get(2) != Some(&batch_hash) {
             continue;
         }
-        let tx_hash = log.transaction_hash.unwrap();
-        let receipt = l1_provider.get_transaction_receipt(tx_hash).await.unwrap();
-        match receipt {
-            Some(tr) => {
-                match tr.status.unwrap_or_default().as_u64() {
-                    1 => return Some(tx_hash),
-                    _ => {
-                        log::warn!("commit_batch receipt is fail: {:#?}", tr);
-                        continue;
-                    }
-                };
-            }
-            None => {
-                log::warn!("no commit_batch receipt, batch index = {:?}, tx_hash = {:?}", batch_index, tx_hash);
+        let Some(tx_hash) = log.transaction_hash else { continue };
+        match l1_provider.get_transaction_receipt(tx_hash).await {
+            Ok(Some(receipt)) if receipt.status == Some(1.into()) => return Some(tx_hash),
+            Ok(_) => log::warn!("missing or failed commit receipt for batch {batch_index}: {tx_hash:?}"),
+            Err(e) => {
+                log::error!("failed to fetch commit receipt for {tx_hash:?}: {e:?}");
+                return None;
             }
         }
     }
@@ -406,16 +408,16 @@ async fn query_tx_hash(l1_rollup: &RollupType, start: U64, batch_index: u64, l1_
     None
 }
 
-async fn detecte_challenge_event(latest: U64, l1_rollup: &RollupType, l1_provider: &Provider<Http>) -> Option<u64> {
+async fn detect_challenge_event(latest: U64, l1_rollup: &Rollup<impl Middleware>) -> Option<u64> {
     let query_period: u64 = read_env_var("HANDLER_L1_LOGS_PERIOD", 7200 * 3);
-    let start = if latest > U64::from(query_period) {
-        // Depends on challenge period
-        latest - U64::from(query_period)
-    } else {
-        U64::from(1)
-    };
-    let filter = l1_rollup.challenge_state_filter().filter.from_block(start).address(l1_rollup.address());
-    let mut logs: Vec<Log> = match l1_provider.get_logs(&filter).await {
+    let start = latest.as_u64().saturating_sub(query_period).max(1);
+    let filter = l1_rollup
+        .challenge_state_filter()
+        .filter
+        .from_block(start)
+        .to_block(latest)
+        .address(l1_rollup.address());
+    let mut logs: Vec<Log> = match l1_rollup.client().get_logs(&filter).await {
         Ok(logs) => logs,
         Err(e) => {
             log::error!("l1_rollup.challenge_state.get_logs error: {:#?}", e);
@@ -436,14 +438,14 @@ async fn detecte_challenge_event(latest: U64, l1_rollup: &RollupType, l1_provide
 
     for log in logs {
         let batch_index: u64 = log.topics[1].to_low_u64_be();
-        let batch_in_challenge: bool = match l1_rollup.batch_in_challenge(U256::from(batch_index)).await {
+        let batch_in_challenge = match l1_rollup.batch_in_challenge(batch_index.into()).block(latest).call().await {
             Ok(x) => x,
             Err(e) => {
                 log::info!("query l1_rollup.batch_in_challenge error, batch index = {:#?}, {:#?}", batch_index, e);
                 return None;
             }
         };
-        let is_batch_finalized: bool = match l1_rollup.is_batch_finalized(U256::from(batch_index)).await {
+        let is_batch_finalized = match l1_rollup.is_batch_finalized(batch_index.into()).block(latest).call().await {
             Ok(x) => x,
             Err(e) => {
                 log::info!("query l1_rollup.is_batch_finalized error, batch index = {:#?}, {:#?}", batch_index, e);
@@ -475,17 +477,16 @@ struct BatchInfo {
     parent_batch_hash: [u8; 32],
 }
 
-async fn batch_inspect(l1_rollup: &RollupType, l1_provider: &Provider<Http>, batch_index: u64, hash: TxHash) -> Option<BatchInfo> {
-    let prev_batch_last_bn: U256 = match l1_rollup.batch_data_store(U256::from(batch_index - 1)).await {
-        Ok(s) => s.2,
+async fn batch_inspect(latest: U64, l1_rollup: &Rollup<impl Middleware>, batch_index: u64, hash: TxHash) -> Option<BatchInfo> {
+    let parent = l1_rollup.batch_data_store(batch_index.checked_sub(1)?.into()).block(latest);
+    let prev_batch_last_bn = match parent.call().await {
+        Ok(s) => u64::try_from(s.2).ok()?,
         Err(e) => {
             log::error!("l1_rollup.batch_data_store err: {:#?}", e);
             return None;
         }
     };
-    //Step1.  Get transaction
-    let result = l1_provider.get_transaction(hash).await;
-    let tx = match result {
+    let tx = match l1_rollup.client().get_transaction(hash).await {
         Ok(Some(tx)) => tx,
         Ok(None) => {
             log::error!("l1_provider.get_transaction is none");
@@ -497,46 +498,33 @@ async fn batch_inspect(l1_rollup: &RollupType, l1_provider: &Provider<Http>, bat
         }
     };
 
-    //Step2. Parse transaction data
-    let data = tx.input;
-    if data.is_empty() {
-        log::warn!("batch inspect: tx.input is empty, tx_hash =  {:#?}", hash);
+    // All three entry points emit CommitBatch and carry the same BatchDataInput.
+    let batch = match RollupCalls::decode(tx.input) {
+        Ok(RollupCalls::CommitBatch(call)) => call.batch_data_input,
+        Ok(RollupCalls::CommitState(call)) => call.batch_data_input,
+        Ok(RollupCalls::CommitBatchWithProof(call)) => call.batch_data_input,
+        _ => {
+            log::error!("batch inspect: invalid commit calldata, tx_hash = {hash:?}");
+            return None;
+        }
+    };
+    if batch.last_block_number <= prev_batch_last_bn {
+        log::error!("batch inspect: invalid block range for batch {batch_index}, tx_hash = {hash:?}");
         return None;
     }
-    let param = if let Ok(_param) = CommitBatchCall::decode(&data) {
-        _param
-    } else {
-        log::error!("batch inspect: decode tx.input error, tx_hash =  {:#?}", hash);
-        return None;
-    };
-
-    let version: u8 = param.batch_data_input.version;
-    let prev_state_root: [u8; 32] = param.batch_data_input.prev_state_root;
-    let post_state_root: [u8; 32] = param.batch_data_input.post_state_root;
-    let withdrawal_root: [u8; 32] = param.batch_data_input.withdrawal_root;
-    let last_block_number: u64 = param.batch_data_input.last_block_number;
-    let num_l1_messages = param.batch_data_input.num_l1_messages;
-    log::info!("======> batch inspect: decode tx.input, version =  {:#?}", version);
-    log::info!("======> batch inspect: decode tx.input, param =  {:#?}", param);
-
-    let mut batch_info = BatchInfo {
-        version,
-        prev_state_root,
-        post_state_root,
-        withdrawal_root,
-        start_block: prev_batch_last_bn.as_u64() + 1,
-        end_block: last_block_number,
-        l1_message_popped: num_l1_messages as u64,
+    let prev_total = u64::from_be_bytes(batch.parent_batch_header.get(17..25)?.try_into().ok()?);
+    let l1_message_popped = u64::from(batch.num_l1_messages);
+    Some(BatchInfo {
+        version: batch.version,
+        prev_state_root: batch.prev_state_root,
+        post_state_root: batch.post_state_root,
+        withdrawal_root: batch.withdrawal_root,
+        start_block: prev_batch_last_bn + 1,
+        end_block: batch.last_block_number,
+        l1_message_popped,
+        total_l1_message_popped: prev_total.checked_add(l1_message_popped)?,
         ..Default::default()
-    };
-
-    // prev_batch_header
-    let prev_batch_header: Bytes = param.batch_data_input.parent_batch_header;
-    let prev_total_l1_message = prev_batch_header.get(17..25).unwrap_or_default();
-    let post_total_l1_message = u64::from_be_bytes(prev_total_l1_message.try_into().unwrap()) + batch_info.l1_message_popped;
-    batch_info.total_l1_message_popped = post_total_l1_message;
-
-    Some(batch_info)
+    })
 }
 
 impl BatchInfo {
@@ -641,4 +629,163 @@ pub fn contract_error<M: Middleware>(e: ContractError<M>) -> String {
         format!("error: {:?}", e)
     };
     error_msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::rollup_abi::{BatchDataInput, ChallengeStateFilter, CommitBatchFilter};
+    use ethers::abi::AbiEncode;
+
+    fn commit_log(hash: H256, block: u64, index: u64, tx: u64) -> Log {
+        Log {
+            topics: vec![CommitBatchFilter::signature(), H256::from_low_u64_be(7), hash],
+            block_number: Some(block.into()),
+            transaction_index: Some(index.into()),
+            transaction_hash: Some(H256::from_low_u64_be(tx)),
+            ..Default::default()
+        }
+    }
+
+    fn receipt(tx: u64, status: u64) -> TransactionReceipt {
+        TransactionReceipt {
+            transaction_hash: H256::from_low_u64_be(tx),
+            status: Some(status.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn challenge_detection_does_not_read_past_the_commit_snapshot() {
+        let (provider, mock) = Provider::mocked();
+        let rollup = Rollup::new(Address::zero(), Arc::new(provider));
+        let latest = U64::from(1);
+        let log = Log {
+            topics: vec![ChallengeStateFilter::signature(), H256::from_low_u64_be(7)],
+            block_number: Some(latest),
+            ..Default::default()
+        };
+        mock.push::<Bytes, _>(Bytes::from(false.encode())).unwrap();
+        mock.push::<Bytes, _>(Bytes::from(true.encode())).unwrap();
+        mock.push::<Vec<Log>, _>(vec![log]).unwrap();
+        assert_eq!(detect_challenge_event(latest, &rollup).await, Some(7));
+
+        let filter = rollup
+            .challenge_state_filter()
+            .filter
+            .from_block(1u64)
+            .to_block(latest)
+            .address(rollup.address());
+        mock.assert_request("eth_getLogs", [filter]).unwrap();
+        mock.assert_request("eth_call", (rollup.batch_in_challenge(7.into()).tx, latest)).unwrap();
+        mock.assert_request("eth_call", (rollup.is_batch_finalized(7.into()).tx, latest)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn selects_latest_successful_commit_for_the_current_batch_hash() {
+        let (provider, mock) = Provider::mocked();
+        let rollup = Rollup::new(Address::zero(), Arc::new(provider));
+        let parent = H256::repeat_byte(6);
+        let current = H256::repeat_byte(7);
+        let stale = H256::repeat_byte(8);
+        let logs = vec![
+            commit_log(stale, 90, 0, 1),
+            commit_log(current, 94, 0, 5),
+            commit_log(current, 95, 2, 3),
+            commit_log(current, 95, 1, 2),
+            commit_log(stale, 96, 0, 4),
+        ];
+        // The mock returns RPC responses in reverse order.
+        mock.push(parent).unwrap();
+        mock.push(receipt(3, 1)).unwrap();
+        mock.push::<Vec<Log>, _>(logs).unwrap();
+        mock.push(current).unwrap();
+
+        let result = query_batch_tx(100.into(), &rollup, 7).await;
+        assert_eq!(result, Some((H256::from_low_u64_be(3), parent)));
+        mock.assert_request("eth_call", (rollup.committed_batches(7.into()).tx, U64::from(100)))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn skips_removed_incomplete_and_failed_commits() {
+        let (provider, mock) = Provider::mocked();
+        let rollup = Rollup::new(Address::zero(), Arc::new(provider));
+        let current = H256::repeat_byte(7);
+        let logs = vec![
+            Log {
+                removed: Some(true),
+                ..commit_log(current, 99, 0, 4)
+            },
+            Log {
+                topics: vec![],
+                ..commit_log(current, 98, 0, 3)
+            },
+            Log {
+                transaction_hash: None,
+                ..commit_log(current, 97, 0, 2)
+            },
+            commit_log(current, 96, 0, 1),
+            commit_log(current, 95, 0, 5),
+        ];
+        mock.push(receipt(5, 1)).unwrap();
+        mock.push(receipt(1, 0)).unwrap();
+        mock.push::<Vec<Log>, _>(logs).unwrap();
+
+        let tx = query_tx_hash(100.into(), &rollup, 7, current).await;
+        assert_eq!(tx, Some(H256::from_low_u64_be(5)));
+    }
+
+    #[tokio::test]
+    async fn inspects_all_commit_selectors() {
+        let (provider, mock) = Provider::mocked();
+        let rollup = Rollup::new(Address::zero(), Arc::new(provider));
+        let mut header = vec![0; 257];
+        header[17..25].copy_from_slice(&42u64.to_be_bytes());
+        let batch = BatchDataInput {
+            version: 2,
+            parent_batch_header: header.into(),
+            last_block_number: 107,
+            num_l1_messages: 3,
+            prev_state_root: [1; 32],
+            post_state_root: [2; 32],
+            withdrawal_root: [3; 32],
+        };
+        for call in [
+            rollup.commit_batch(batch.clone()),
+            rollup.commit_state(batch.clone()),
+            rollup.commit_batch_with_proof(batch, vec![1].into(), vec![2].into()),
+        ] {
+            let input = call.calldata().unwrap();
+            mock.push(Transaction { input, ..Default::default() }).unwrap();
+            let store = (U256::zero(), U256::zero(), U256::from(100), Address::zero()).encode();
+            mock.push::<Bytes, _>(Bytes::from(store)).unwrap();
+            let info = batch_inspect(100.into(), &rollup, 7, H256::zero()).await.expect(&call.function.name);
+            assert_eq!((info.version, info.start_block, info.end_block), (2, 101, 107));
+            assert_eq!((info.l1_message_popped, info.total_l1_message_popped), (3, 45));
+            assert_eq!(info.prev_state_root, [1; 32]);
+            assert_eq!(info.post_state_root, [2; 32]);
+            assert_eq!(info.withdrawal_root, [3; 32]);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_batch_inputs() {
+        let (provider, mock) = Provider::mocked();
+        let rollup = Rollup::new(Address::zero(), Arc::new(provider));
+        let short_header = BatchDataInput {
+            last_block_number: 1,
+            ..Default::default()
+        };
+        let invalid_range = BatchDataInput {
+            parent_batch_header: vec![0; 257].into(),
+            ..Default::default()
+        };
+        for call in [rollup.commit_batch(short_header), rollup.commit_state(invalid_range)] {
+            let input = call.calldata().unwrap();
+            mock.push(Transaction { input, ..Default::default() }).unwrap();
+            mock.push::<Bytes, _>(Bytes::from(vec![0; 128])).unwrap();
+            assert!(batch_inspect(100.into(), &rollup, 7, H256::zero()).await.is_none());
+        }
+    }
 }

@@ -88,7 +88,7 @@ func initCacheWithGlobalGenesisHeader(cache *BatchCache) error {
 func TestBatchCacheInitWithGlobalGenesisHeader(t *testing.T) {
 	testDB := openTestKV(t)
 	a := func(uint64) bool { return true }
-	cache := NewBatchCache(nil, a, 3, globalBlockIntervalForTest, globalBatchTimeoutForTest, l1Client, &SingleL2Client{C: l2Client}, rollupContract, l2Gov, testDB)
+	cache := NewBatchCache(nil, a, 3, 0, globalBlockIntervalForTest, globalBatchTimeoutForTest, l1Client, &SingleL2Client{C: l2Client}, rollupContract, l2Gov, testDB)
 
 	var batchCacheSyncMu sync.Mutex
 	done := make(chan error, 1)
