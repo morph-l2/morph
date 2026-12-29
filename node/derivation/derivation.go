@@ -59,7 +59,6 @@ type Derivation struct {
 	cancel context.CancelFunc
 
 	startHeight         uint64
-	baseHeight          uint64
 	fetchBlockRange     uint64
 	pollInterval        time.Duration
 	logProgressInterval time.Duration
@@ -160,7 +159,6 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 		cancel:                cancel,
 		stop:                  make(chan struct{}),
 		startHeight:           cfg.StartHeight,
-		baseHeight:            cfg.BaseHeight,
 		fetchBlockRange:       cfg.FetchBlockRange,
 		pollInterval:          cfg.PollInterval,
 		logProgressInterval:   cfg.LogProgressInterval,
@@ -195,19 +193,6 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 		}
 		logger.Info("derivation startHeight defaulted to latest L1 confirmed block", "height", blockNumber, "confirmations", d.confirmations)
 		d.startHeight = blockNumber
-	}
-	// First-run baseHeight default: baseHeight is the L2 height below which
-	// stateRoot checks are skipped (snapshot-imported nodes set this to the
-	// snapshot height). When unset, pin to the current L2 head so derivation
-	// only verifies blocks it actually produces from this point forward —
-	// otherwise it would re-verify historical blocks against an empty rollup
-	// cursor and fail.
-	if d.baseHeight == 0 {
-		l2Number, err := d.l2Client.BlockNumber(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch l2 block number: %w", err)
-		}
-		d.baseHeight = l2Number
 	}
 
 	return d, nil
@@ -568,9 +553,6 @@ func (d *Derivation) derivationBlock(ctx context.Context) {
 			return
 		}
 
-		if lastHeader.Number.Uint64() <= d.baseHeight {
-			continue
-		}
 		d.metrics.SetL1SyncHeight(lg.BlockNumber)
 
 		// SPEC-005 section 4.7.3: a content-verified batch advances safe.

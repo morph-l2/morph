@@ -227,7 +227,6 @@ func TestFaultDetectionJudgesBloblessCommit(t *testing.T) {
 		stateRoot         common.Hash
 		withdrawalRoot    common.Hash
 		withdrawalRootErr error
-		baseHeight        uint64
 		wantFaulty        bool
 		wantCached        bool
 	}{
@@ -264,12 +263,6 @@ func TestFaultDetectionJudgesBloblessCommit(t *testing.T) {
 			withdrawalRootErr: nodeError,
 			wantFaulty:        true,
 		},
-		{
-			name:           "last block at baseHeight is not monitored",
-			stateRoot:      faultTestWrongRoot,
-			withdrawalRoot: faultTestWrongRoot,
-			baseHeight:     42,
-		},
 	}
 
 	for _, verifyMode := range []string{VerifyModeLayer1, VerifyModeLocal} {
@@ -278,7 +271,6 @@ func TestFaultDetectionJudgesBloblessCommit(t *testing.T) {
 				env := newFaultTestEnv(t, verifyMode, faultTestCommitState(t, test.stateRoot, test.withdrawalRoot))
 				env.api.logs = []eth.Log{env.commitLog(0, batchIndex)}
 				env.withdrawalRootErr = test.withdrawalRootErr
-				env.d.baseHeight = test.baseHeight
 
 				env.d.derivationBlock(context.Background())
 
@@ -660,8 +652,7 @@ func TestFaultDetectionCursorRewind(t *testing.T) {
 	})
 }
 
-// A restart restores the persisted state and sets the gauge from it. Records
-// are kept whatever baseHeight the new run uses.
+// A restart restores the persisted state and sets the gauge from it.
 func TestLoadFaultDetector(t *testing.T) {
 	t.Run("restores persisted state", func(t *testing.T) {
 		db := newSelectorCursorTestDB()
@@ -672,7 +663,6 @@ func TestLoadFaultDetector(t *testing.T) {
 		gauge := generic.NewGauge("batch_root_exception")
 		d := newBlockLossTestDerivation(db)
 		d.metrics.BatchStatus = gauge
-		d.baseHeight = 1_000_000
 
 		d.loadFaultDetector()
 

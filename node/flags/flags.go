@@ -175,12 +175,6 @@ var (
 		EnvVar: prefixEnvVar("DERIVATION_START_HEIGHT"),
 	}
 
-	DerivationBaseHeight = cli.Uint64Flag{
-		Name:   "derivation.baseHeight",
-		Usage:  "The starting height of l2 derive, usually the node snapshot or other trusted starting height, before which stateRoot will not be checked",
-		EnvVar: prefixEnvVar("DERIVATION_BASE_HEIGHT"),
-	}
-
 	DerivationPollInterval = cli.DurationFlag{
 		Name:   "derivation.pollInterval",
 		Usage:  "Frequency at which we query for rollup data",
@@ -344,7 +338,7 @@ var (
 
 	DerivationFaultDetection = cli.BoolTFlag{
 		Name:   "derivation.fault-detection",
-		Usage:  "Compare the state root and withdrawal root of every unfinalized batch commit on L1 with the local execution result, and report the first faulty batch index through the morphnode_derivation_batch_root_exception metric. Works in every verify mode. On by default; set it to false to turn it off, and then no roots are compared and the metric stays 0. An archive L2 execution client is strongly recommended: the withdrawal root is read from state at each batch's last block, and without that state only the state root is compared. Setting a non-zero --derivation.baseHeight is recommended so the monitored range does not change across restarts.",
+		Usage:  "Compare the state root and withdrawal root of every unfinalized batch commit on L1 with the local execution result, and report the first faulty batch index through the morphnode_derivation_batch_root_exception metric. Works in every verify mode. On by default; set it to false to turn it off, and then no roots are compared and the metric stays 0. An archive L2 execution client is strongly recommended: the withdrawal root is read from state at each batch's last block, and without that state only the state root is compared.",
 		EnvVar: prefixEnvVar("DERIVATION_FAULT_DETECTION"),
 	}
 	// Logger
@@ -432,7 +426,6 @@ var Flags = []cli.Flag{
 	// derivation
 	RollupContractAddress,
 	DerivationStartHeight,
-	DerivationBaseHeight,
 	DerivationPollInterval,
 	DerivationLogProgressInterval,
 	DerivationFetchBlockRange,

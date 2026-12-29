@@ -235,9 +235,6 @@ func (d *Derivation) checkUnderivedCommit(ctx context.Context, faults *FaultDete
 			"batchIndex", batchIndex, "txHash", lg.TxHash)
 		return nil
 	}
-	if batch.LastBlockNumber <= d.baseHeight {
-		return nil
-	}
 	return d.judgeCommit(ctx, faults, batchCommit{
 		batchIndex:      batchIndex,
 		batchHash:       batchHash,
