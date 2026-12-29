@@ -44,6 +44,23 @@ import (
 //     Rollup contract state at the poll's last L1 block (initFaultDetector).
 //     With detection off the state is deleted at startup, so turning it on
 //     again initializes from scratch instead of trusting stale records.
+//
+// Limits. None of them stops derivation; they only make the report less
+// accurate, and no code tries to repair them.
+//
+//   - The L2 execution client should be an archive node. The withdrawal root
+//     is read from state at the batch's last block. Without that state only
+//     the state root is compared, so a commit whose only wrong root is the
+//     withdrawal root goes unreported. This also applies when the cursor is
+//     moved back: such a fault is dropped with the other records above the
+//     new cursor, and replay cannot judge it again once the state is pruned.
+//   - An L1 reorg deeper than --derivation.confirmations is outside what
+//     detection covers, as it is for the safe head. After one, a record
+//     removed by a RevertBatch or FinalizeBatch that no longer exists on the
+//     new chain is not restored, and cached local roots can belong to blocks
+//     that were replaced. Whatever is wrong for a batch lasts until that batch
+//     is reverted or finalized. Restarting once with detection off and then
+//     on rebuilds the state from the contract.
 
 var (
 	revertBatchEventTopicHash   = crypto.Keccak256Hash([]byte("RevertBatch(uint256,bytes32)"))
