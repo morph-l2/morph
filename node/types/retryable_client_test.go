@@ -9,6 +9,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestNewGethBackOffIsPerCall(t *testing.T) {
+	a := newGethBackOff()
+	b := newGethBackOff()
+	require.NotSame(t, a, b)
+	require.Equal(t, GethRetryMaxElapsedTime, a.MaxElapsedTime)
+	require.Equal(t, GethRetryMaxElapsedTime, b.MaxElapsedTime)
+}
+
 func TestRetryableError(t *testing.T) {
 	cases := []struct {
 		name      string

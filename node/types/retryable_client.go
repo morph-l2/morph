@@ -57,20 +57,24 @@ const GethRetryMaxElapsedTimeSequencer = 1 * time.Minute
 type RetryableClient struct {
 	authClient *authclient.Client
 	ethClient  *ethclient.Client
-	b          backoff.BackOff
 	logger     tmlog.Logger
 }
 
 func NewRetryableClient(authClient *authclient.Client, ethClient *ethclient.Client, logger tmlog.Logger) *RetryableClient {
 	logger = logger.With("module", "retryClient")
-	bo := backoff.NewExponentialBackOff()
-	bo.MaxElapsedTime = GethRetryMaxElapsedTime
 	return &RetryableClient{
 		authClient: authClient,
 		ethClient:  ethClient,
-		b:          bo,
 		logger:     logger,
 	}
+}
+
+// newGethBackOff is created per RPC call. Retry resets the backoff, and
+// ExponentialBackOff is not safe to share across goroutines.
+func newGethBackOff() *backoff.ExponentialBackOff {
+	bo := backoff.NewExponentialBackOff()
+	bo.MaxElapsedTime = GethRetryMaxElapsedTime
+	return bo
 }
 
 func (rc *RetryableClient) AssembleL2Block(ctx context.Context, number *big.Int, transactions eth.Transactions) (ret *catalyst.ExecutableL2Data, err error) {
@@ -86,7 +90,7 @@ func (rc *RetryableClient) AssembleL2Block(ctx context.Context, number *big.Int,
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
@@ -104,7 +108,7 @@ func (rc *RetryableClient) ValidateL2Block(ctx context.Context, executableL2Data
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return false, retryErr
 	}
 	return
@@ -123,7 +127,7 @@ func (rc *RetryableClient) NewL2Block(ctx context.Context, executableL2Data *cat
 			err = respErr
 		}
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return retryErr
 	}
 	return
@@ -144,7 +148,7 @@ func (rc *RetryableClient) NewL2BlockV2(ctx context.Context, executableL2Data *c
 		}
 		header = respHeader
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
@@ -162,7 +166,7 @@ func (rc *RetryableClient) NewSafeL2Block(ctx context.Context, safeL2Data *catal
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
@@ -180,7 +184,7 @@ func (rc *RetryableClient) BlockNumber(ctx context.Context) (ret uint64, err err
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return 0, retryErr
 	}
 	return
@@ -199,7 +203,7 @@ func (rc *RetryableClient) HeaderByNumber(ctx context.Context, blockNumber *big.
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
@@ -218,7 +222,7 @@ func (rc *RetryableClient) BlockByNumber(ctx context.Context, blockNumber *big.I
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
@@ -236,7 +240,7 @@ func (rc *RetryableClient) CallContract(ctx context.Context, call ethereum.CallM
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
@@ -254,7 +258,7 @@ func (rc *RetryableClient) CodeAt(ctx context.Context, contract common.Address, 
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
@@ -271,7 +275,7 @@ func (rc *RetryableClient) SetBlockTags(ctx context.Context, safeBlockHash commo
 			err = respErr
 		}
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return retryErr
 	}
 	return
@@ -329,7 +333,7 @@ func (rc *RetryableClient) AssembleL2BlockV2(ctx context.Context, parentHash com
 		}
 		ret = resp
 		return nil
-	}, rc.b); retryErr != nil {
+	}, newGethBackOff()); retryErr != nil {
 		return nil, retryErr
 	}
 	return
