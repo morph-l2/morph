@@ -2,12 +2,14 @@ package batch
 
 import (
 	"bytes"
+	"fmt"
 	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/morph-l2/go-ethereum/common"
 	eth "github.com/morph-l2/go-ethereum/core/types"
+	"github.com/morph-l2/go-ethereum/crypto/kzg4844"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,4 +121,35 @@ func TestParsingTxsSupportsMorphTxV2(t *testing.T) {
 	require.Empty(t, l1TxHashes)
 	require.Zero(t, totalL1MessagePopped)
 	require.Equal(t, 1, l2TxNum)
+}
+
+func TestRetrieveBlobBytesRejectsNonZeroHighOrderByte(t *testing.T) {
+	// The decoded payload is 31 bytes per field element, so it is shorter than
+	// the blob. Field elements from 3968 on start past its end, which is where
+	// the error must still be returned rather than a panic.
+	for _, element := range []int{0, 3967, 3968, 4095} {
+		var blob kzg4844.Blob
+		blob[element*32] = 0x5a
+
+		var (
+			data []byte
+			err  error
+		)
+		require.NotPanics(t, func() { data, err = RetrieveBlobBytes(&blob) }, "field element %d", element)
+		require.Nil(t, data, "field element %d", element)
+		require.EqualError(t, err, fmt.Sprintf("invalid blob, found non-zero high order byte 5a of field element %d", element))
+	}
+}
+
+func TestRetrieveBlobBytesRoundTrip(t *testing.T) {
+	payload := make([]byte, MaxBlobBytesSize)
+	for i := range payload {
+		payload[i] = byte(i*7 + 1)
+	}
+	blob, err := MakeBlobCanonical(payload)
+	require.NoError(t, err)
+
+	got, err := RetrieveBlobBytes(blob)
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
 }
