@@ -2,14 +2,29 @@ package batch
 
 import (
 	"bytes"
+	"fmt"
 	"math/big"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/morph-l2/go-ethereum/common"
 	eth "github.com/morph-l2/go-ethereum/core/types"
+	"github.com/morph-l2/go-ethereum/crypto/kzg4844"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRetrieveBlobBytesNonZeroHighByteReturnsError(t *testing.T) {
+	// Element 3968 is the first index where a 32-byte stride walks off the 31-byte buffer.
+	for _, elem := range []int{0, 3968, 4095} {
+		blob := new(kzg4844.Blob)
+		blob[elem*32] = 0x7f
+		_, err := RetrieveBlobBytes(blob)
+		require.EqualError(t, err, fmt.Sprintf(
+			"invalid blob, found non-zero high order byte %x of field element %d",
+			blob[elem*32], elem,
+		))
+	}
+}
 
 func TestExtractInnerTxFullBytesRejectsOversizedDeclaration(t *testing.T) {
 	reader := bytes.NewReader([]byte{0xff, 0xff, 0xff, 0xff})
