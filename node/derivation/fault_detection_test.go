@@ -428,20 +428,33 @@ func TestFaultDetectionAbortedPollChangesNothing(t *testing.T) {
 		require.Empty(t, env.d.faultDetector.faultyBatches)
 		require.Equal(t, float64(0), env.gauge.Value())
 	})
+}
 
-	t.Run("transient failure reading the local withdrawal root", func(t *testing.T) {
-		env := newFaultTestEnv(t, VerifyModeLocal, faulty)
-		env.api.logs = []eth.Log{env.commitLog(0, 7)}
-		caller, err := bindings.NewL2ToL1MessagePasserCaller(predeploys.L2ToL1MessagePasserAddr, failingContractCaller{})
-		require.NoError(t, err)
-		env.d.L2ToL1MessagePasser = &bindings.L2ToL1MessagePasser{L2ToL1MessagePasserCaller: *caller}
+// A withdrawal root that cannot be read never holds the poll back, whatever
+// the failure looks like: the commit is judged on the state root alone.
+func TestFaultDetectionWithdrawalRootReadFailure(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		stateRoot  common.Hash
+		wantFaulty []uint64
+	}{
+		{name: "state root matches: no verdict", stateRoot: faultTestLocalStateRoot, wantFaulty: []uint64{}},
+		{name: "state root differs", stateRoot: faultTestWrongRoot, wantFaulty: []uint64{7}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			env := newFaultTestEnv(t, VerifyModeLocal, faultTestCommitState(t, test.stateRoot, faultTestWrongRoot))
+			env.api.logs = []eth.Log{env.commitLog(0, 7)}
+			caller, err := bindings.NewL2ToL1MessagePasserCaller(predeploys.L2ToL1MessagePasserAddr, failingContractCaller{})
+			require.NoError(t, err)
+			env.d.L2ToL1MessagePasser = &bindings.L2ToL1MessagePasser{L2ToL1MessagePasserCaller: *caller}
 
-		env.d.derivationBlock(context.Background())
+			env.d.derivationBlock(context.Background())
 
-		require.Nil(t, env.db.ReadLatestDerivationL1Height(), "the poll is retried instead of recording a verdict on partial data")
-		require.Empty(t, env.db.faultyBatches)
-		require.Empty(t, env.d.faultDetector.faultyBatches)
-	})
+			env.requireCursor(t, selectorCursorTestL1Height)
+			require.Equal(t, test.wantFaulty, storedFaultyIndexes(env.db))
+			require.Empty(t, env.db.localRoots, "only complete local roots are cached")
+		})
+	}
 }
 
 // failingContractCaller fails every call the way a dropped connection does:

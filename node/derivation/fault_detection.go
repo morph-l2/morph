@@ -13,7 +13,6 @@ import (
 	eth "github.com/morph-l2/go-ethereum/core/types"
 	"github.com/morph-l2/go-ethereum/crypto"
 	geth "github.com/morph-l2/go-ethereum/eth"
-	"github.com/morph-l2/go-ethereum/rpc"
 	tmlog "github.com/tendermint/tendermint/libs/log"
 
 	"morph-l2/node/db"
@@ -52,9 +51,10 @@ import (
 // accurate, and no code tries to repair them.
 //
 //   - The L2 execution client should be an archive node. The withdrawal root
-//     is read from state at the batch's last block. Without that state only
-//     the state root is compared, so a commit whose only wrong root is the
-//     withdrawal root goes unreported. This also applies when the cursor is
+//     is read from state at the batch's last block. When that read fails, for
+//     a pruned state or any other reason, it is not retried: only the state
+//     root is compared, so a commit whose only wrong root is the withdrawal
+//     root goes unreported. This also applies when the cursor is
 //     moved back: such a fault is dropped with the other records above the
 //     new cursor, and replay cannot judge it again once the state is pruned.
 //   - An L1 reorg deeper than --derivation.confirmations is outside what
@@ -265,8 +265,9 @@ func (d *Derivation) unpackCommitRoots(data []byte) (geth.RPCRollupBatch, bool) 
 // records the verdict. The two roots are compared separately: any root that
 // is known to differ makes the commit faulty; when the local data is
 // incomplete and nothing differs, there is no verdict and nothing is queued.
-// An error means the local data could not be read for a transient reason and
-// the poll must be retried.
+// An error means the L1 commit or the local last block could not be read and
+// the poll must be retried; a withdrawal root that cannot be read is never an
+// error.
 func (d *Derivation) judgeCommit(ctx context.Context, faults *FaultDetector, commit batchCommit, lastHeader *eth.Header) error {
 	local, complete, err := d.localBatchRoots(ctx, faults, commit, lastHeader)
 	if err != nil {
@@ -313,10 +314,11 @@ func (d *Derivation) judgeCommit(ctx context.Context, faults *FaultDetector, com
 // last block; otherwise they are read from the local last block.
 //
 // The result is nil when the local last block does not exist. complete is
-// false when the withdrawal root could not be read because the node answered
-// the call with an error, which is what a node without the historical state
-// does: only the state root is usable then. Any other failure is returned as
-// an error. Only complete roots are cached.
+// false when the withdrawal root could not be read, whatever the reason: only
+// the state root is usable then. An execution client that has pruned the
+// state at that block can never serve the call, so retrying the poll would
+// hold derivation back for a check it cannot make. Only complete roots are
+// cached.
 func (d *Derivation) localBatchRoots(ctx context.Context, faults *FaultDetector, commit batchCommit, lastHeader *eth.Header) (local *db.LocalBatchRoots, complete bool, err error) {
 	if lastHeader == nil {
 		if cached := faults.cachedRoots(commit.batchIndex); cached != nil && cached.LastBlockNumber == commit.lastBlockNumber {
@@ -341,10 +343,6 @@ func (d *Derivation) localBatchRoots(ctx context.Context, faults *FaultDetector,
 		Context:     ctx,
 	})
 	if err != nil {
-		var rpcErr rpc.Error
-		if !errors.As(err, &rpcErr) {
-			return nil, false, fmt.Errorf("read local withdrawal root at %d: %w", commit.lastBlockNumber, err)
-		}
 		// Tendermint's logger has no warning level; keep warning semantics
 		// as a structured info event.
 		d.logger.Info("fault detection: local withdrawal root unavailable; only the state root is compared",
