@@ -69,8 +69,9 @@ type Derivation struct {
 	// stay covered by retained batch records; see l2_block_loss.go.
 	batchRetentionBlocks uint64
 
-	// faultDetection is --derivation.fault-detection. faultDetector is nil
-	// while detection is off or not yet initialized; see fault_detection.go.
+	// faultDetection is --derivation.fault-detection (on by default).
+	// faultDetector is nil while detection is off or not yet initialized; see
+	// fault_detection.go.
 	faultDetection bool
 	faultDetector  *FaultDetector
 
@@ -173,6 +174,7 @@ func NewDerivationClient(ctx context.Context, cfg *Config, syncer *sync.Syncer, 
 		L2ToL1MessagePasser:   msgPasser,
 	}
 
+	logFaultDetectionMode(logger, cfg.FaultDetection)
 	// Rollup events are not followed while fault detection is off, so state
 	// left by an earlier run would be stale. Deleting it makes the next run
 	// with detection on initialize from scratch.

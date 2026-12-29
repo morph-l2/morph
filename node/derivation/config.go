@@ -95,9 +95,9 @@ type Config struct {
 	// ResetL1Height, when non-zero, overwrites the persisted derivation L1
 	// cursor at startup (--derivation.reset-l1-height). Zero leaves it alone.
 	ResetL1Height uint64 `json:"reset_l1_height,omitempty"`
-	// FaultDetection enables batch fault detection
-	// (--derivation.fault-detection); see fault_detector.go.
-	FaultDetection bool   `json:"fault_detection,omitempty"`
+	// FaultDetection is batch fault detection (--derivation.fault-detection),
+	// on unless the flag is set to false; see fault_detection.go.
+	FaultDetection bool   `json:"fault_detection"`
 	MetricsPort    uint64 `json:"metrics_port"`
 }
 
@@ -138,6 +138,7 @@ func DefaultConfig() *Config {
 		VerifyMode:           DefaultVerifyMode,
 		ReorgCheckDepth:      DefaultReorgCheckDepth,
 		BatchRetentionBlocks: DefaultBatchRetentionBlocks,
+		FaultDetection:       true,
 		L2:                   new(types.L2Config),
 	}
 }
@@ -241,7 +242,7 @@ func (c *Config) SetCliContext(ctx *cli.Context) error {
 	}
 
 	if ctx.GlobalIsSet(flags.DerivationFaultDetection.Name) {
-		c.FaultDetection = ctx.GlobalBool(flags.DerivationFaultDetection.Name)
+		c.FaultDetection = ctx.GlobalBoolT(flags.DerivationFaultDetection.Name)
 	}
 
 	l2EthAddr := ctx.GlobalString(flags.L2EthAddr.Name)

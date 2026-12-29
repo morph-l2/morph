@@ -14,11 +14,14 @@ import (
 	"github.com/morph-l2/go-ethereum/crypto"
 	geth "github.com/morph-l2/go-ethereum/eth"
 	"github.com/morph-l2/go-ethereum/rpc"
+	tmlog "github.com/tendermint/tendermint/libs/log"
 
 	"morph-l2/node/db"
+	"morph-l2/node/flags"
 )
 
-// Batch fault detection (--derivation.fault-detection).
+// Batch fault detection (--derivation.fault-detection, on by default; set the
+// flag to false to turn it off).
 //
 // A submitter declares the post state root and withdrawal root of every batch
 // it commits on L1, and Rollup accepts a commit without checking them. With
@@ -70,6 +73,10 @@ var (
 	faultDetectionCommitMethods = []string{"commitBatch", "commitState", "commitBatchWithProof"}
 )
 
+// faultDetectionMetric is the full name of the batch_root_exception gauge, for
+// messages addressed to operators.
+const faultDetectionMetric = "morphnode_derivation_batch_root_exception"
+
 // batchCommit is one batch commit on L1: where it is and what it declares.
 type batchCommit struct {
 	batchIndex      uint64
@@ -92,6 +99,25 @@ func rollupEventBatch(lg eth.Log) (uint64, common.Hash, bool) {
 		return 0, common.Hash{}, false
 	}
 	return index.Uint64(), lg.Topics[2], true
+}
+
+// logFaultDetectionMode says at startup whether fault detection runs. It is
+// on unless configured otherwise, so the line also names what its accuracy
+// depends on and how to turn it off.
+func logFaultDetectionMode(logger tmlog.Logger, enabled bool) {
+	flag := flags.DerivationFaultDetection
+	if !enabled {
+		logger.Info("batch fault detection is off: roots committed on L1 are not compared with local execution and "+faultDetectionMetric+" stays 0",
+			"flag", "--"+flag.Name+"=false")
+		return
+	}
+	// Tendermint's logger has no warning level; keep warning semantics as a
+	// structured info event.
+	logger.Info("batch fault detection is on; an archive L2 execution client is strongly recommended for accurate results",
+		"severity", "warning",
+		"reason", "the withdrawal root is read from state at each batch's last block; without that state only the state root is compared",
+		"metric", faultDetectionMetric,
+		"disable", "--"+flag.Name+"=false or "+flag.EnvVar+"=false")
 }
 
 // loadFaultDetector restores the persisted detection state at startup, if
