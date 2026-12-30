@@ -4,6 +4,7 @@ FROM ghcr.io/morph-l2/go-ubuntu-builder:go-1.24-ubuntu as builder
 # Cache module downloads before copying frequently changing source files.
 COPY go.work go.work.sum /morph/
 COPY bindings/go.mod bindings/go.sum /morph/bindings/
+COPY challenger/go.mod challenger/go.sum /morph/challenger/
 COPY common/go.mod common/go.sum /morph/common/
 COPY contracts/go.mod contracts/go.sum /morph/contracts/
 COPY node/go.mod node/go.sum /morph/node/
