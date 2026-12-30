@@ -160,6 +160,34 @@ func TestResetL1Height(t *testing.T) {
 	}
 }
 
+func TestFaultDetection(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		values map[string]string
+		env    string
+		want   bool
+	}{
+		{name: "on by default", want: true},
+		{name: "flag true", values: map[string]string{flags.DerivationFaultDetection.Name: "true"}, want: true},
+		{name: "flag false", values: map[string]string{flags.DerivationFaultDetection.Name: "false"}, want: false},
+		{name: "env false", env: "false", want: false},
+		{name: "env true", env: "true", want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.env != "" {
+				t.Setenv(flags.DerivationFaultDetection.EnvVar, test.env)
+			}
+			cfg := DefaultConfig()
+			if err := cfg.SetCliContext(newVerifyModeTestContext(t, test.values)); err != nil {
+				t.Fatalf("SetCliContext: %v", err)
+			}
+			if cfg.FaultDetection != test.want {
+				t.Fatalf("FaultDetection = %t, want %t", cfg.FaultDetection, test.want)
+			}
+		})
+	}
+}
+
 func TestBeaconRpcList(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -193,15 +221,20 @@ func newVerifyModeTestContext(t *testing.T, values map[string]string) *cli.Conte
 	t.Helper()
 
 	flagSet := flag.NewFlagSet(t.Name(), flag.ContinueOnError)
-	for _, f := range []cli.Flag{
+	// The app carries the flags too: that is where the context looks up
+	// which flags were set through their environment variable.
+	app := cli.NewApp()
+	app.Flags = []cli.Flag{
 		flags.LegacyValidatorMode,
 		flags.DerivationVerifyMode,
 		flags.MetricsPort,
 		flags.DerivationBatchRetentionBlocks,
 		flags.DerivationResetL1Height,
+		flags.DerivationFaultDetection,
 		flags.L1BeaconAddr,
 		flags.L2EngineJWTSecret,
-	} {
+	}
+	for _, f := range app.Flags {
 		f.Apply(flagSet)
 	}
 
@@ -220,5 +253,5 @@ func newVerifyModeTestContext(t *testing.T, values map[string]string) *cli.Conte
 		}
 	}
 
-	return cli.NewContext(cli.NewApp(), flagSet, nil)
+	return cli.NewContext(app, flagSet, nil)
 }

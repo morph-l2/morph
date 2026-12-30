@@ -85,7 +85,6 @@ type Config struct {
 	BeaconRpc             string          `json:"beacon_rpc"`
 	RollupContractAddress common.Address  `json:"rollup_contract_address"`
 	StartHeight           uint64          `json:"start_height"`
-	BaseHeight            uint64          `json:"base_height"`
 	PollInterval          time.Duration   `json:"poll_interval"`
 	LogProgressInterval   time.Duration   `json:"log_progress_interval"`
 	FetchBlockRange       uint64          `json:"fetch_block_range"`
@@ -95,7 +94,10 @@ type Config struct {
 	// ResetL1Height, when non-zero, overwrites the persisted derivation L1
 	// cursor at startup (--derivation.reset-l1-height). Zero leaves it alone.
 	ResetL1Height uint64 `json:"reset_l1_height,omitempty"`
-	MetricsPort   uint64 `json:"metrics_port"`
+	// FaultDetection is batch fault detection (--derivation.fault-detection),
+	// on unless the flag is set to false; see fault_detection.go.
+	FaultDetection bool   `json:"fault_detection"`
+	MetricsPort    uint64 `json:"metrics_port"`
 }
 
 // BeaconRpcList splits the configured beacon RPC endpoint(s) on commas and
@@ -135,6 +137,7 @@ func DefaultConfig() *Config {
 		VerifyMode:           DefaultVerifyMode,
 		ReorgCheckDepth:      DefaultReorgCheckDepth,
 		BatchRetentionBlocks: DefaultBatchRetentionBlocks,
+		FaultDetection:       true,
 		L2:                   new(types.L2Config),
 	}
 }
@@ -169,10 +172,6 @@ func (c *Config) SetCliContext(ctx *cli.Context) error {
 		if c.StartHeight == 0 {
 			return errors.New("invalid DerivationStartHeight")
 		}
-	}
-
-	if ctx.GlobalIsSet(flags.DerivationBaseHeight.Name) {
-		c.BaseHeight = ctx.GlobalUint64(flags.DerivationBaseHeight.Name)
 	}
 
 	if ctx.GlobalIsSet(flags.DerivationPollInterval.Name) {
@@ -235,6 +234,10 @@ func (c *Config) SetCliContext(ctx *cli.Context) error {
 
 	if ctx.GlobalIsSet(flags.DerivationResetL1Height.Name) {
 		c.ResetL1Height = ctx.GlobalUint64(flags.DerivationResetL1Height.Name)
+	}
+
+	if ctx.GlobalIsSet(flags.DerivationFaultDetection.Name) {
+		c.FaultDetection = ctx.GlobalBoolT(flags.DerivationFaultDetection.Name)
 	}
 
 	l2EthAddr := ctx.GlobalString(flags.L2EthAddr.Name)

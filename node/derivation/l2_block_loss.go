@@ -64,14 +64,25 @@ func findDerivationBatch(batches []*db.DerivationBatch, blockNumber uint64) *db.
 }
 
 // commitProgress advances the L1 cursor to l1Height, recording the batches
-// derived in this poll in the same write.
-func (d *Derivation) commitProgress(l1Height uint64, derived []*db.DerivationBatch) {
-	if len(derived) == 0 {
-		d.db.WriteLatestDerivationL1Height(l1Height)
-		return
+// derived in this poll in the same write. faults, when not nil, is the fault
+// detector as this poll left it: its changes go into that write too, after
+// which it becomes the live detector and the gauge is updated.
+func (d *Derivation) commitProgress(l1Height uint64, derived []*db.DerivationBatch, faults *FaultDetector) {
+	// nil leaves the batch records as they are.
+	var batches []*db.DerivationBatch
+	if len(derived) > 0 {
+		batches = mergeDerivationBatches(d.db.ReadDerivationBatches(), derived, d.batchRetentionBlocks)
 	}
-	batches := mergeDerivationBatches(d.db.ReadDerivationBatches(), derived, d.batchRetentionBlocks)
-	d.db.WriteDerivationProgress(l1Height, batches)
+	switch {
+	case faults != nil:
+		d.db.WriteDerivationProgressWithFaults(l1Height, batches, faults.pendingUpdate())
+		d.faultDetector = faults
+		d.reportFirstFaultyBatch()
+	case batches != nil:
+		d.db.WriteDerivationProgress(l1Height, batches)
+	default:
+		d.db.WriteLatestDerivationL1Height(l1Height)
+	}
 }
 
 // recoverL2BlockLoss checks whether the execution client's head fell below the

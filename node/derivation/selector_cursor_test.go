@@ -29,10 +29,19 @@ type selectorCursorTestDB struct {
 	latestDerivation *uint64
 	derivationBlocks map[uint64]*nodedb.DerivationL1Block
 	batches          []*nodedb.DerivationBatch
+
+	// Fault detection state; faultyStored mirrors the presence of the
+	// persisted faulty batch list.
+	faultyStored  bool
+	faultyBatches []*nodedb.FaultyBatch
+	localRoots    map[uint64]*nodedb.LocalBatchRoots
 }
 
 func newSelectorCursorTestDB() *selectorCursorTestDB {
-	return &selectorCursorTestDB{derivationBlocks: make(map[uint64]*nodedb.DerivationL1Block)}
+	return &selectorCursorTestDB{
+		derivationBlocks: make(map[uint64]*nodedb.DerivationL1Block),
+		localRoots:       make(map[uint64]*nodedb.LocalBatchRoots),
+	}
 }
 
 func (db *selectorCursorTestDB) ReadLatestDerivationL1Height() *uint64 {
@@ -84,6 +93,39 @@ func (db *selectorCursorTestDB) WriteDerivationProgress(l1Height uint64, batches
 	db.WriteLatestDerivationL1Height(l1Height)
 }
 
+func (db *selectorCursorTestDB) ReadFaultyBatches() ([]*nodedb.FaultyBatch, bool) {
+	return append([]*nodedb.FaultyBatch(nil), db.faultyBatches...), db.faultyStored
+}
+
+func (db *selectorCursorTestDB) ReadLocalBatchRoots() []*nodedb.LocalBatchRoots {
+	all := make([]*nodedb.LocalBatchRoots, 0, len(db.localRoots))
+	for _, roots := range db.localRoots {
+		all = append(all, roots)
+	}
+	return all
+}
+
+func (db *selectorCursorTestDB) WriteDerivationProgressWithFaults(l1Height uint64, batches []*nodedb.DerivationBatch, update *nodedb.FaultDetectionUpdate) {
+	if batches != nil {
+		db.batches = append([]*nodedb.DerivationBatch(nil), batches...)
+	}
+	db.faultyStored = true
+	db.faultyBatches = append([]*nodedb.FaultyBatch(nil), update.FaultyBatches...)
+	for _, roots := range update.LocalRoots {
+		db.localRoots[roots.BatchIndex] = roots
+	}
+	for _, batchIndex := range update.PrunedLocalRoots {
+		delete(db.localRoots, batchIndex)
+	}
+	db.WriteLatestDerivationL1Height(l1Height)
+}
+
+func (db *selectorCursorTestDB) DeleteFaultDetectionState() {
+	db.faultyStored = false
+	db.faultyBatches = nil
+	db.localRoots = make(map[uint64]*nodedb.LocalBatchRoots)
+}
+
 func (*selectorCursorTestDB) ReadLatestSyncedL1Height() *uint64 { return nil }
 
 func (*selectorCursorTestDB) ReadL1MessagesInRange(uint64, uint64) []nodetypes.L1Message {
@@ -106,6 +148,11 @@ type selectorCursorEthAPI struct {
 	from          common.Address
 	rollupAddress common.Address
 	header        *eth.Header
+
+	// logs, when set, replaces the default of one bare CommitBatch log per tx.
+	logs []eth.Log
+	// call, when set, answers eth_call; the default returns the word 1.
+	call func(data []byte) (hexutil.Bytes, error)
 }
 
 func (api *selectorCursorEthAPI) BlockNumber(context.Context) (hexutil.Uint64, error) {
@@ -113,6 +160,9 @@ func (api *selectorCursorEthAPI) BlockNumber(context.Context) (hexutil.Uint64, e
 }
 
 func (api *selectorCursorEthAPI) GetLogs(context.Context, map[string]interface{}) ([]eth.Log, error) {
+	if api.logs != nil {
+		return api.logs, nil
+	}
 	logs := make([]eth.Log, 0, len(api.txs))
 	for _, tx := range api.txs {
 		logs = append(logs, eth.Log{
@@ -126,7 +176,14 @@ func (api *selectorCursorEthAPI) GetLogs(context.Context, map[string]interface{}
 	return logs, nil
 }
 
-func (*selectorCursorEthAPI) Call(context.Context, map[string]interface{}, string) (hexutil.Bytes, error) {
+func (api *selectorCursorEthAPI) Call(_ context.Context, args map[string]interface{}, _ string) (hexutil.Bytes, error) {
+	if api.call != nil {
+		for _, field := range []string{"input", "data"} {
+			if encoded, ok := args[field].(string); ok {
+				return api.call(hexutil.MustDecode(encoded))
+			}
+		}
+	}
 	// Rollup.lastCommittedBatchIndex() == 1.
 	return common.LeftPadBytes([]byte{1}, 32), nil
 }
@@ -306,6 +363,18 @@ func newMultiTxSelectorCursorTestDerivation(
 	calldatas [][]byte,
 ) (*Derivation, *selectorCursorTestDB) {
 	t.Helper()
+	d, db, _ := newSelectorCursorTestEnv(t, verifyMode, calldatas)
+	return d, db
+}
+
+// newSelectorCursorTestEnv also returns the fake L1/L2 RPC backend, so a test
+// can adjust what it serves before running a poll.
+func newSelectorCursorTestEnv(
+	t *testing.T,
+	verifyMode string,
+	calldatas [][]byte,
+) (*Derivation, *selectorCursorTestDB, *selectorCursorEthAPI) {
+	t.Helper()
 
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -334,13 +403,14 @@ func newMultiTxSelectorCursorTestDerivation(
 		Time:       1,
 		Extra:      []byte{},
 	}
-	server := rpc.NewServer()
-	require.NoError(t, server.RegisterName("eth", &selectorCursorEthAPI{
+	api := &selectorCursorEthAPI{
 		txs:           txs,
 		from:          from,
 		rollupAddress: rollupAddress,
 		header:        header,
-	}))
+	}
+	server := rpc.NewServer()
+	require.NoError(t, server.RegisterName("eth", api))
 	rpcClient := rpc.DialInProc(server)
 	t.Cleanup(rpcClient.Close)
 	t.Cleanup(server.Stop)
@@ -365,5 +435,5 @@ func newMultiTxSelectorCursorTestDerivation(
 	d.verifyMode = verifyMode
 	d.reorgCheckDepth = 10
 
-	return d, db
+	return d, db, api
 }

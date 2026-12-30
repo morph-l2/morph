@@ -186,18 +186,18 @@ func TestCommitProgress(t *testing.T) {
 	db := newSelectorCursorTestDB()
 	d := newBlockLossTestDerivation(db)
 
-	d.commitProgress(100, nil)
+	d.commitProgress(100, nil, nil)
 	require.Equal(t, uint64(100), *db.ReadLatestDerivationL1Height())
 	require.Empty(t, db.batches)
 
-	d.commitProgress(200, []*nodedb.DerivationBatch{testBatch(150, 1, 1, 100)})
-	d.commitProgress(300, []*nodedb.DerivationBatch{testBatch(250, 2, 101, 300)})
+	d.commitProgress(200, []*nodedb.DerivationBatch{testBatch(150, 1, 1, 100)}, nil)
+	d.commitProgress(300, []*nodedb.DerivationBatch{testBatch(250, 2, 101, 300)}, nil)
 	require.Equal(t, uint64(300), *db.ReadLatestDerivationL1Height())
 	require.Equal(t, []*nodedb.DerivationBatch{testBatch(250, 2, 101, 300)}, db.batches,
 		"batch 2 alone covers more than the retention window")
 
 	// A poll without batches moves the cursor and keeps the records.
-	d.commitProgress(400, nil)
+	d.commitProgress(400, nil, nil)
 	require.Equal(t, uint64(400), *db.ReadLatestDerivationL1Height())
 	require.Len(t, db.batches, 1)
 }

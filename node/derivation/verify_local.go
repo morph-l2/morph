@@ -22,14 +22,14 @@ import (
 // bytes, and compares the resulting versioned hashes against the values
 // declared by the L1 commitBatch tx (carried in BatchInfo.blobHashes).
 //
-// State / withdrawal root verification (verify.go::verifyBatchRoots) is
-// independent of this path and runs after success.
+// State / withdrawal root comparison (fault_detection.go) is independent of
+// this path and runs after success when fault detection is on.
 //
 // On versioned_hash_mismatch the spec (SPEC-005 §4.3) calls for a
 // single-batch self-heal: pull the real blob from beacon, decode + derive
 // the batch via the layer1 engine API path (which would replace the
-// locally divergent blocks via EL forkchoice), then re-run the shared
-// verifyBatchRoots. That self-heal is **currently TODO** and not wired
+// locally divergent blocks via EL forkchoice). That self-heal is
+// **currently TODO** and not wired
 // up here -- it is blocked on the EL number-continuity check (`params.Number
 // == latestNumber + 1` in morph-reth `crates/engine-api/src/builder.rs`
 // and go-ethereum `eth/catalyst/l2_api.go`) being relaxed in a separate
@@ -42,7 +42,7 @@ import (
 // fetchBatchInfoOutline pulls the L1 commitBatch tx, decodes its calldata,
 // and populates a BatchInfo using only the calldata + tx blob hashes -- no
 // beacon blob fetch. Returned BatchInfo is sufficient for
-// verifyBatchContentLocal and verifyBatchRoots.
+// verifyBatchContentLocal and fault detection.
 //
 // Only the new commitBatch ABI (rollupABI commitBatch / commitBatchWithProof)
 // is supported. lastBlockNumber comes from batch.LastBlockNumber and
@@ -123,8 +123,7 @@ func (d *Derivation) fetchBatchInfoOutline(ctx context.Context, txHash common.Ha
 //
 //   - kind=blob_count_mismatch wraps ErrBatchVerifyDivergence, but this
 //     function's call site in derivation.go only logs and retries -- it
-//     does not read the sentinel. BatchStatus=stateException is set only
-//     on verifyBatchRoots failures (state / withdrawal root vs L1).
+//     does not read the sentinel.
 //
 // All other kinds are plain errors. When you add a new kind, decide
 // deliberately whether it represents "verifier could not run" (no
@@ -238,7 +237,7 @@ func hashesHexCSV(hs []common.Hash) string {
 
 // fetchLocalLastHeader returns the local L2 header at
 // batchInfo.lastBlockNumber. Used by local verify after content verification
-// succeeds, to feed verifyBatchRoots.
+// succeeds; the header advances safe and feeds fault detection.
 func (d *Derivation) fetchLocalLastHeader(ctx context.Context, batchInfo *BatchInfo) (*eth.Header, error) {
 	header, err := d.l2Client.HeaderByNumber(ctx, big.NewInt(int64(batchInfo.lastBlockNumber)))
 	if err != nil {

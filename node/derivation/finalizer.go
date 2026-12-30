@@ -110,8 +110,7 @@ func (d *Derivation) finalizerTick() {
 		}
 		// Rewind by reorgCheckDepth from the current cursor so the next
 		// derivationBlock poll re-fetches recent batches and re-verifies.
-		// Persistent breakage will resurface as verifyBatchRoots failure on
-		// re-derivation; transient state-client weirdness self-heals.
+		// Transient state-client weirdness self-heals on re-derivation.
 		var rewindTo uint64
 		if cur := d.db.ReadLatestDerivationL1Height(); cur != nil {
 			if *cur > d.reorgCheckDepth {

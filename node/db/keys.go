@@ -13,6 +13,14 @@ var (
 	// (see DerivationBatch). A single key, not a prefix: the list only spans
 	// --derivation.batch-retention-blocks L2 blocks, i.e. a handful of entries.
 	derivationBatchesKey = []byte("DerivationBatches")
+
+	// faultyBatchesKey holds the RLP list of faulty batch commits (see
+	// FaultyBatch). The key exists, possibly with an empty list, once fault
+	// detection has been initialized.
+	faultyBatchesKey = []byte("DerivationFaultyBatches")
+	// localBatchRootsPrefix + batchIndex holds the locally executed roots of
+	// one monitored batch (see LocalBatchRoots).
+	localBatchRootsPrefix = []byte("derivLocalRoots")
 )
 
 // encodeBlockNumber encodes an L1 enqueue index as big endian uint64
@@ -38,4 +46,9 @@ func BatchBlockNumberKey(batchIndex uint64) []byte {
 // detect a divergence and rewind the cursor.
 func DerivationL1BlockKey(l1Height uint64) []byte {
 	return append(derivationL1BlockPrefix, encodeEnqueueIndex(l1Height)...)
+}
+
+// LocalBatchRootsKey = localBatchRootsPrefix + batchIndex (uint64 big endian).
+func LocalBatchRootsKey(batchIndex uint64) []byte {
+	return append(localBatchRootsPrefix, encodeEnqueueIndex(batchIndex)...)
 }

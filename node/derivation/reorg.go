@@ -31,8 +31,9 @@ import (
 // reorg replaces a committed batch with different content, derivation will
 // re-derive on the next poll: if the L2 blocks come out identical (the
 // common case -- same calldata, deterministic decoder), nothing further
-// happens; if they differ, verifyBatchRoots fails and derivation halts at
-// that batch with an error log, requiring operator intervention to re-sync.
+// happens; if they differ, the roots committed on L1 no longer match the local
+// chain, which fault detection (fault_detection.go) reports when it is on.
+// Derivation itself does not stop on a root mismatch.
 
 // detectReorg checks recent L1 blocks for hash mismatches indicating a reorg.
 // Returns the earliest L1 height where a mismatch was found, or nil if
@@ -110,13 +111,15 @@ func (d *Derivation) handleL1Reorg(reorgAtL1Height uint64) error {
 // Both situations are recovered by the same op-stack-style "reset to a known
 // good parent and re-derive forward" pattern: the next derivationBlock poll
 // re-fetches L1 commit batch logs from the rewound cursor, re-runs Path A or
-// local verify verification, and re-populates safe via advanceSafe. Persistent
-// problems surface naturally when verifyBatchRoots fails on re-derivation.
+// local verify verification, and re-populates safe via advanceSafe.
 //
 // L2 chain rollback is intentionally NOT performed here -- the same commit
 // tx typically gets re-included with identical content, so L2 blocks remain
-// valid. If they don't, derivation halts at the offending batch with an
-// error log, requiring operator intervention (SPEC-005 §3 non-goal).
+// valid. If they don't, the committed roots differ from the local ones, which
+// fault detection reports when it is on (SPEC-005 §3 non-goal).
+//
+// With fault detection running, the fault records of commits above the new
+// cursor are dropped in the same write and judged again on replay.
 //
 // finalized is intentionally NOT cleared -- L1 finalized is monotonic, so
 // the previous finalized value remains valid.
@@ -140,9 +143,23 @@ func (d *Derivation) rewindAndReset(rewindToL1Height uint64) {
 	for kept > 0 && batches[kept-1].L1BlockNumber >= rewindToL1Height {
 		kept--
 	}
+	// nil leaves the batch records as they are.
+	var keptBatches []*db.DerivationBatch
 	if kept < len(batches) {
-		d.db.WriteDerivationProgress(cursor, batches[:kept])
-	} else {
+		keptBatches = batches[:kept]
+	}
+	switch {
+	case d.faultDetector != nil:
+		// Fault records of commits above the new cursor may belong to L1
+		// blocks that no longer exist. They go in the same write as the
+		// cursor and are judged again when the range is replayed. The local
+		// roots stay: replay overwrites them.
+		d.faultDetector.dropAfterL1(cursor)
+		d.db.WriteDerivationProgressWithFaults(cursor, keptBatches, d.faultDetector.pendingUpdate())
+		d.reportFirstFaultyBatch()
+	case keptBatches != nil:
+		d.db.WriteDerivationProgress(cursor, keptBatches)
+	default:
 		d.db.WriteLatestDerivationL1Height(cursor)
 	}
 
