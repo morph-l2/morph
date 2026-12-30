@@ -682,3 +682,136 @@ func TestLoadFaultDetector(t *testing.T) {
 		require.Equal(t, float64(0), gauge.Value())
 	})
 }
+
+// A derived commit whose roots diverge still advances safe and reports the
+// batch; a subsequent RevertBatch and fine commitState clear the report while
+// keeping safe at the derived height.
+func TestFaultDetectionDerivedCommitInLoopAndRevertRecovery(t *testing.T) {
+	fine := faultTestCommitState(t, faultTestLocalStateRoot, faultTestLocalWithdrawalRoot)
+	env := newFaultTestEnv(t, VerifyModeLocal, fine)
+	env.d.tagAdvancer = newTagAdvancer(&fakeTagL2Client{unsafe: 100}, env.d.metrics, env.d.logger)
+
+	lastHeader := &eth.Header{Number: big.NewInt(42), Root: faultTestLocalStateRoot}
+	commitLg := env.rollupLog(RollupEventTopicHash, 7, faultTestBatchHash(7), common.HexToHash("0x7701"))
+	faults := env.d.faultDetector.clone()
+	batchInfo := &BatchInfo{
+		batchIndex:      7,
+		lastBlockNumber: 42,
+		root:            faultTestWrongRoot,
+		withdrawalRoot:  faultTestLocalWithdrawalRoot,
+	}
+	env.d.tagAdvancer.advanceSafe(context.Background(), batchInfo.batchIndex, lastHeader)
+	require.NoError(t, env.d.checkDerivedCommit(context.Background(), faults, commitLg, batchInfo, lastHeader))
+	env.d.commitProgress(selectorCursorTestL1Height, nil, faults)
+
+	_, safeNum := env.d.tagAdvancer.Safe()
+	require.Equal(t, uint64(42), safeNum, "divergent root must not hold safe back")
+	require.Equal(t, float64(7), env.gauge.Value())
+	require.Equal(t, []uint64{7}, storedFaultyIndexes(env.db))
+	require.NotNil(t, env.d.faultDetector.cachedRoots(7))
+
+	env.db.latestDerivation = nil
+	env.api.logs = []eth.Log{env.revertLog(7), env.commitLog(0, 7)}
+	env.d.derivationBlock(context.Background())
+
+	require.Empty(t, env.db.faultyBatches)
+	require.Equal(t, float64(0), env.gauge.Value())
+	_, safeNumAfter := env.d.tagAdvancer.Safe()
+	require.Equal(t, uint64(42), safeNumAfter)
+}
+
+// When the local chain has not reached the batch's last block yet, the commit
+// is not flagged as faulty and no roots are cached, while any earlier faulty
+// record at or above that batch index is cleared.
+func TestFaultDetectionMissingLocalHeader(t *testing.T) {
+	faulty := faultTestCommitState(t, faultTestWrongRoot, faultTestLocalWithdrawalRoot)
+	env := newFaultTestEnv(t, VerifyModeLocal, faulty)
+	env.d.faultDetector = newFaultDetector(nil, []*nodedb.FaultyBatch{testFaultyBatch(7, 10)})
+	env.api.header = nil
+
+	faults := env.d.faultDetector.clone()
+	err := env.d.judgeCommit(context.Background(), faults, batchCommit{
+		batchIndex:      7,
+		batchHash:       faultTestBatchHash(7),
+		l1BlockNumber:   selectorCursorTestL1Height,
+		txHash:          common.HexToHash("0x7702"),
+		lastBlockNumber: 42,
+		stateRoot:       faultTestWrongRoot,
+		withdrawalRoot:  faultTestLocalWithdrawalRoot,
+	}, nil)
+	require.NoError(t, err)
+	require.Empty(t, faults.faultyBatches, "old faulty record at index 7 is cleared and no new fault is queued")
+	require.Nil(t, faults.cachedRoots(7), "missing local block must not cache roots")
+}
+
+// l1BlockAtTime binary-searches across blocks, and backfillFaults pages over
+// multiple fetchBlockRange windows while keeping the latest recommit log.
+func TestFaultDetectionBackfillPaginationAndBinarySearch(t *testing.T) {
+	faulty := faultTestCommitState(t, faultTestWrongRoot, faultTestLocalWithdrawalRoot)
+	fine := faultTestCommitState(t, faultTestLocalStateRoot, faultTestLocalWithdrawalRoot)
+	env := newFaultTestEnv(t, VerifyModeLocal, faulty, fine)
+	env.d.faultDetector = nil
+	env.db.faultyStored = false
+	env.d.fetchBlockRange = 2
+	env.lastFinalized, env.lastCommitted = 4, 5
+	env.batchHashes[5] = faultTestBatchHash(5)
+
+	// Two logs with the same (index, hash): the later recommit wins.
+	firstSameHash := env.commitLog(0, 5)
+	secondSameHash := env.commitLog(1, 5)
+	env.api.logs = []eth.Log{firstSameHash, secondSameHash}
+
+	found, err := env.d.l1BlockAtTime(context.Background(), 1, selectorCursorTestL1Height)
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), found)
+
+	foundFuture, err := env.d.l1BlockAtTime(context.Background(), 999, selectorCursorTestL1Height)
+	require.NoError(t, err)
+	require.Equal(t, selectorCursorTestL1Height, foundFuture, "timestamp above all blocks returns upTo")
+
+	env.d.derivationBlock(context.Background())
+	require.True(t, env.db.faultyStored)
+	require.Empty(t, env.db.faultyBatches, "the later fine recommit overwrote the earlier log")
+}
+
+// Starting with fault detection disabled clears any persisted state left by an
+// earlier run so re-enabling later initializes from scratch.
+func TestFaultDetectionDisabledStartupClearsPersistedState(t *testing.T) {
+	db := newSelectorCursorTestDB()
+	db.WriteDerivationProgressWithFaults(100, nil, &nodedb.FaultDetectionUpdate{
+		FaultyBatches: []*nodedb.FaultyBatch{testFaultyBatch(5, 90)},
+		LocalRoots:    []*nodedb.LocalBatchRoots{testLocalRoots(5)},
+	})
+	require.True(t, db.faultyStored)
+	require.NotEmpty(t, db.faultyBatches)
+
+	db.DeleteFaultDetectionState()
+	d := newBlockLossTestDerivation(db)
+	d.loadFaultDetector()
+
+	require.False(t, db.faultyStored)
+	require.Empty(t, db.faultyBatches)
+	require.Empty(t, db.localRoots)
+	require.Nil(t, d.faultDetector)
+}
+
+// When the last remaining faulty batch is finalized without being reverted,
+// the gauge resets from that batch index back to 0 and its cached roots are pruned.
+func TestFaultDetectionFinalizeLastFaultyResetsGaugeToZero(t *testing.T) {
+	fine := faultTestCommitState(t, faultTestLocalStateRoot, faultTestLocalWithdrawalRoot)
+	env := newFaultTestEnv(t, VerifyModeLocal, fine)
+	env.d.faultDetector = newFaultDetector(
+		[]*nodedb.LocalBatchRoots{testLocalRoots(7)},
+		[]*nodedb.FaultyBatch{testFaultyBatch(7, 10)},
+	)
+	env.d.reportFirstFaultyBatch()
+	require.Equal(t, float64(7), env.gauge.Value())
+
+	env.api.logs = []eth.Log{env.finalizeLog(7)}
+	env.d.derivationBlock(context.Background())
+
+	require.Empty(t, env.db.faultyBatches)
+	require.Empty(t, env.db.localRoots)
+	require.Equal(t, float64(0), env.gauge.Value(), "gauge must reset to 0 once the last faulty batch is finalized")
+}
+
