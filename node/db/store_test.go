@@ -6,6 +6,7 @@ import (
 
 	"github.com/morph-l2/go-ethereum/common"
 	eth "github.com/morph-l2/go-ethereum/core/types"
+	"github.com/morph-l2/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
 
 	"morph-l2/node/types"
@@ -53,6 +54,29 @@ func TestSyncedL1Messages(t *testing.T) {
 
 	msg = db.ReadL1MessageByIndex(200)
 	require.Nil(t, msg)
+}
+
+// A build that hashed L1 headers without their Amsterdam fields kept its
+// records under "derivL1Block". They are neither read nor removed.
+func TestDerivationL1BlocksOfEarlierBuildsAreLeftAlone(t *testing.T) {
+	db := NewMemoryStore()
+	const height = uint64(4_317_309)
+	earlierKey := append([]byte("derivL1Block"), encodeEnqueueIndex(height)...)
+	earlier, err := rlp.EncodeToBytes(&DerivationL1Block{Number: height, Hash: [32]byte{1}})
+	require.NoError(t, err)
+	require.NoError(t, db.db.Put(earlierKey, earlier))
+
+	require.Nil(t, db.ReadDerivationL1Block(height))
+	require.Empty(t, db.ReadDerivationL1BlockRange(height-64, height))
+
+	db.WriteDerivationL1Block(&DerivationL1Block{Number: height, Hash: [32]byte{2}})
+	require.Equal(t, [32]byte{2}, db.ReadDerivationL1Block(height).Hash)
+	db.DeleteDerivationL1BlocksFrom(height)
+	require.Nil(t, db.ReadDerivationL1Block(height))
+
+	left, err := db.db.Get(earlierKey)
+	require.NoError(t, err)
+	require.Equal(t, earlier, left)
 }
 
 func TestDerivationProgress(t *testing.T) {

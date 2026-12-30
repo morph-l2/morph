@@ -7,8 +7,14 @@ var (
 	L1MessagePrefix        = []byte("l1")
 	BatchBlockNumberPrefix = []byte("batch")
 
-	derivationL1HeightKey   = []byte("LastDerivationL1Height")
-	derivationL1BlockPrefix = []byte("derivL1Block")
+	derivationL1HeightKey = []byte("LastDerivationL1Height")
+	// The hash stored under this prefix is the one L1 reports for the block.
+	// Builds that hashed an L1 header without its Amsterdam fields
+	// (blockAccessListHash, slotNumber) stored theirs under "derivL1Block";
+	// those records are left where they are and never read here, so that they
+	// are not taken for a reorg, and an older build started on this database
+	// still finds them.
+	derivationL1BlockPrefix = []byte("derivL1BlockHash")
 	// derivationBatchesKey holds the RLP list of recently derived batches
 	// (see DerivationBatch). A single key, not a prefix: the list only spans
 	// --derivation.batch-retention-blocks L2 blocks, i.e. a handful of entries.

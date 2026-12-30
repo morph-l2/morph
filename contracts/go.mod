@@ -6,7 +6,7 @@ replace github.com/tendermint/tendermint => github.com/morph-l2/tendermint v0.3.
 
 require (
 	github.com/iden3/go-iden3-crypto v0.0.16
-	github.com/morph-l2/go-ethereum v1.10.14-0.20261201094446-830ffb64cb6e
+	github.com/morph-l2/go-ethereum v1.10.14-0.20261216140719-4c636c297631
 	github.com/stretchr/testify v1.10.0
 )
 
