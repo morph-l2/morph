@@ -814,4 +814,3 @@ func TestFaultDetectionFinalizeLastFaultyResetsGaugeToZero(t *testing.T) {
 	require.Empty(t, env.db.localRoots)
 	require.Equal(t, float64(0), env.gauge.Value(), "gauge must reset to 0 once the last faulty batch is finalized")
 }
-
