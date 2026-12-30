@@ -9,7 +9,7 @@ replace (
 )
 
 require (
-	github.com/morph-l2/go-ethereum v1.10.14-0.20261201094446-830ffb64cb6e
+	github.com/morph-l2/go-ethereum v1.10.14-0.20261216140719-4c636c297631
 	github.com/morph-l2/remote-signer-client/go v0.0.0-20260312080033-d078d86ddbe9
 	github.com/prometheus/client_golang v1.17.0
 	github.com/urfave/cli v1.22.17
