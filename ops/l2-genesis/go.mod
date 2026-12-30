@@ -2,7 +2,7 @@ module morph-l2/morph-deployer
 
 go 1.24.0
 
-replace github.com/tendermint/tendermint => github.com/morph-l2/tendermint v0.3.13
+replace github.com/tendermint/tendermint => github.com/morph-l2/tendermint v0.3.14-0.20261222083105-9f5725e6759f
 
 require (
 	github.com/holiman/uint256 v1.2.4
