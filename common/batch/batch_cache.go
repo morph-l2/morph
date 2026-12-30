@@ -2183,8 +2183,11 @@ func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 	if err != nil {
 		return err
 	}
-	if endBlockNum < bc.currentBlockNumber {
-		return fmt.Errorf("has reorg, should check block status current %v, now %v", bc.currentBlockNumber, endBlockNum)
+	// A previous attempt may have staged a proposal but failed before PackCurrentBlock.
+	// Only successfully packed blocks advance the retry cursor.
+	lastPacked := bc.lastPackedBlockHeight
+	if endBlockNum < lastPacked {
+		return fmt.Errorf("has reorg, should check block status current %v, now %v", lastPacked, endBlockNum)
 	}
 	startBlockNum := uint64(0)
 	if bc.parentBatchHeader == nil {
@@ -2210,9 +2213,8 @@ func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 			return err
 		}
 	}
-	currentBlockNum := bc.currentBlockNumber
-	if currentBlockNum < startBlockNum {
-		log.Error("invalid block number", "currentBlockNum", currentBlockNum, "startBlockNum", startBlockNum)
+	if lastPacked < startBlockNum {
+		log.Error("invalid block number", "lastPackedBlockHeight", lastPacked, "startBlockNum", startBlockNum)
 		return fmt.Errorf("invalid block number")
 	}
 	startBlockNum++
@@ -2225,7 +2227,7 @@ func (bc *BatchCache) AssembleCurrentBatchHeader() error {
 	progressState := batchPackProgressState{}
 
 	// Fetch blocks from L2 client in the specified range and accumulate to batch
-	for blockNum := currentBlockNum + 1; blockNum <= endBlockNum; blockNum++ {
+	for blockNum := lastPacked + 1; blockNum <= endBlockNum; blockNum++ {
 		callOpts.BlockNumber = new(big.Int).SetUint64(blockNum)
 		root, err := bc.l2Gov.GetTreeRoot(callOpts)
 		if err != nil {
